@@ -25,6 +25,7 @@
 namespace strix::h3::vae {
 
 namespace {
+constexpr unsigned kMaxPipelineSlots = 16U;
 void ck(hipError_t e, const char* what) {
     if (e != hipSuccess) throw std::runtime_error(std::string("h3 vae decoder: ") + what + ": " + hipGetErrorString(e));
 }
@@ -94,28 +95,69 @@ struct GpuDecoder::Dev {
     _Float16 *registers = nullptr, *ln_w = nullptr, *ln_b = nullptr;
     // activations, sized for the largest call (7 x 16 x 16 latents)
     static constexpr unsigned kMaxP = 7U * 16U * 16U, kMaxL = kMaxP + kSuffix, kMaxLp = (kMaxL + 63U) / 64U * 64U;
+    static constexpr unsigned kImageMaxP = 16U * 16U;
+    static constexpr unsigned kImageMaxL = kImageMaxP + kSuffix;
+    static constexpr unsigned kImageMaxLp = (kImageMaxL + 63U) / 64U * 64U;
+    static constexpr std::size_t kMaxTrueBatchBytes = 512ULL * 1024ULL * 1024ULL;
+    static constexpr std::size_t kImageInputCap = std::size_t(kLatentC) * kImageMaxP;
+    static constexpr std::size_t kImageRowsCap = std::size_t(kImageMaxP) * 768U;
+    static_assert(kMaxPipelineSlots * kImageRowsCap <= std::size_t(kMaxP) * kProj,
+                  "image pipeline slots must fit inside existing proj_out buffer");
     _Float16 *x = nullptr, *a = nullptr, *qkv = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr, *hb = nullptr,
              *g = nullptr, *proj_out = nullptr, *zin = nullptr, *rc = nullptr, *rs = nullptr;
+    // Optional true N=B image batch arena (allocated only when STRIX_H3_VAE_TRUE_BATCH=1).
+    // Shares rc/rs (homogeneous tile shape) and reuses proj_out for outputs.
+    _Float16 *bx = nullptr, *ba = nullptr, *bqkv = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr,
+             *bo = nullptr, *bhb = nullptr, *bg = nullptr, *bzin = nullptr;
+    unsigned true_batch_cap = 0;
+    hipEvent_t batch_ready = nullptr, batch_dl_done = nullptr;
+    bool batch_dl_done_recorded = false;
     std::map<std::tuple<int, int, int>, std::pair<H16, H16>> rope_cache;
     std::tuple<int, int, int> rope_uploaded{0, 0, 0};  // skip H2D re-upload across identical-shape tiles
     hipStream_t st = nullptr;
     hipEvent_t ev[4] = {};
-    // Opt-in STRIX_H3_VAE_PIPELINED=1: double-buffered pinned D2H staging for tiled image decodes.
-    std::uint16_t* pinned_rows[2] = {nullptr, nullptr};
-    hipEvent_t d2h_done[2] = {};
-    bool d2h_pending[2] = {false, false};
-    std::size_t pinned_cap = 0;
-    unsigned pipe_slot = 0;
+    hipStream_t download = nullptr;
+    struct Slot {
+        hipEvent_t ready = nullptr, done = nullptr;
+        _Float16* output = nullptr;
+        std::uint16_t* pinned = nullptr;  // input followed by projection rows
+        std::size_t pinned_cap = 0;
+        int ny = 0, nx = 0;
+        bool busy = false;
+        bool launched = false;
+
+        void allocate_staging(std::size_t elements) {
+            if (pinned && pinned_cap >= elements) return;
+            if (pinned) (void)hipHostFree(pinned);
+            pinned = nullptr;
+            pinned_cap = 0;
+            void* p = nullptr;
+            ck(hipHostMalloc(&p, elements * sizeof(std::uint16_t), hipHostMallocDefault), "VAE staging");
+            pinned = static_cast<std::uint16_t*>(p);
+            pinned_cap = elements;
+        }
+    } slots[kMaxPipelineSlots];
+    unsigned active_slots = 0;
+    static constexpr std::size_t input_cap = std::size_t(kLatentC) * kMaxP;
+    bool any_slot_busy() const noexcept {
+        for (const auto& s : slots) if (s.busy) return true;
+        return false;
+    }
+    bool failed = false;
     std::vector<void*> owned;
 
     ~Dev() {
         (void)hipDeviceSynchronize();
         for (void* p : owned) (void)hipFree(p);
         for (auto& e : ev) if (e) (void)hipEventDestroy(e);
-        for (int i = 0; i < 2; ++i) {
-            if (d2h_done[i]) (void)hipEventDestroy(d2h_done[i]);
-            if (pinned_rows[i]) (void)hipHostFree(pinned_rows[i]);
+        if (batch_ready) (void)hipEventDestroy(batch_ready);
+        if (batch_dl_done) (void)hipEventDestroy(batch_dl_done);
+        for (auto& slot : slots) {
+            if (slot.ready) (void)hipEventDestroy(slot.ready);
+            if (slot.done) (void)hipEventDestroy(slot.done);
+            if (slot.pinned) (void)hipHostFree(slot.pinned);
         }
+        if (download) (void)hipStreamDestroy(download);
         if (st) (void)hipStreamDestroy(st);
     }
     _Float16* alloc(std::size_t halves) {
@@ -192,6 +234,235 @@ GpuDecoder::~GpuDecoder() { delete d_; }
 
 H16 GpuDecoder::decode_call(const H16& dec_in, int nt, int ny, int nx, CallTiming* timing, H16* h_out, int stop_after,
                             const H16* h_in_override, H16* rows_out) {
+    if (d_->failed || d_->any_slot_busy())
+        throw std::logic_error("h3 vae decoder: unavailable during pending or failed transfer");
+    return run_call(dec_in, nt, ny, nx, timing, h_out, stop_after, h_in_override, rows_out, -1);
+}
+
+static bool pipeline_enabled() {
+    static const bool enabled = [] {
+        const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_PIPELINED");
+        return raw && raw[0] == '1' && raw[1] == '\0';
+    }();
+    return enabled;
+}
+
+// Opt-in async ring depth for H3 Image VAE tile decoding (STRIX_H3_VAE_BATCH_TILES=<B>, 1..16).
+// Unset defers to STRIX_H3_VAE_PIPELINED=1 (depth 2); explicit 1 disables the async ring.
+// Note: keeps the same per-tile kernels and launch order (strictly bitwise identical, zero extra device GTT
+// because all 16 image projection slices fit inside proj_out). True N=B fused kernels are a separate follow-up.
+static unsigned image_pipeline_depth() {
+    static const unsigned depth = [] {
+        const char* raw_batch = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_BATCH_TILES");
+        if (raw_batch && raw_batch[0] != '\0') {
+            const unsigned batch = strix::envcfg::number<unsigned>(
+                "STRIX_H3_VAE_BATCH_TILES", 8U, 1U, kMaxPipelineSlots);
+            return batch > 1U ? batch : 0U;
+        }
+        const char* raw_pipe = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_PIPELINED");
+        if (raw_pipe && raw_pipe[0] != '\0') return pipeline_enabled() ? 2U : 0U;
+        return 8U;
+    }();
+    return depth;
+}
+
+unsigned GpuDecoder::depth() const noexcept {
+    return d_ && d_->active_slots ? d_->active_slots : 2U;
+}
+
+// Opt-in true N=B batched tile execution for H3 Image VAE (STRIX_H3_VAE_TRUE_BATCH=1).
+// Default OFF until live GPU benchmark confirms speedup, byte-identical PNG, and GTT headroom.
+static bool true_batch_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_H3_VAE_TRUE_BATCH", false);
+    return enabled;
+}
+
+static std::size_t batch_arena_halves(unsigned batch, unsigned kDim, bool fused) {
+    const std::size_t L = 16U * 16U + kSuffix;
+    const std::size_t Lp = (L + 63U) / 64U * 64U;
+    const std::size_t P = 16U * 16U;
+    const std::size_t qkv = std::size_t(3) * kDim, ff = std::size_t(4) * kDim, ff2 = std::size_t(2) * ff;
+    std::size_t per_tile = L * (std::size_t(3) * kDim + qkv + ff) + std::size_t(3) * Lp * kDim + std::size_t(kLatentC) * P;
+    if (!fused) per_tile += L * ff2;
+    return std::size_t(batch) * per_tile;
+}
+
+ImageTilePipeline* GpuDecoder::image_pipeline() {
+    const unsigned slots_n = image_pipeline_depth();
+    if (!image_ || slots_n == 0) return nullptr;
+    if (d_->failed) throw std::runtime_error("image VAE: failed transfer stream");
+    if (!d_->download)
+        ck(hipStreamCreateWithFlags(&d_->download, hipStreamNonBlocking), "image download stream");
+    // Up to 16 disjoint single-frame image projections (16*16*768 halves each = 384 KiB) fit in
+    // the existing video-sized proj_out buffer (1792*3072 halves = 10.5 MiB) with zero extra GTT.
+    // Pinned host staging is ~396 KiB per slot (~3.1 MiB for B=8, ~6.2 MiB for B=16).
+    for (unsigned i = 0; i < slots_n; ++i) {
+        auto& slot = d_->slots[i];
+        slot.output = d_->proj_out + i * Dev::kImageRowsCap;
+        if (!slot.ready) ck(hipEventCreateWithFlags(&slot.ready, hipEventDisableTiming), "projection ready");
+        if (!slot.done) ck(hipEventCreateWithFlags(&slot.done, hipEventDisableTiming), "download done");
+        slot.allocate_staging(Dev::kImageInputCap + Dev::kImageRowsCap);
+    }
+    if (true_batch_enabled() && slots_n > 1U && d_->true_batch_cap == 0U) {
+        const unsigned kDim = unsigned(head_.x_embed.out);
+        const std::size_t arena_bytes = batch_arena_halves(slots_n, kDim, fused_) * sizeof(_Float16);
+        if (arena_bytes <= Dev::kMaxTrueBatchBytes) {
+            const std::size_t B = slots_n, L = Dev::kImageMaxL, Lp = Dev::kImageMaxLp, P = Dev::kImageMaxP;
+            const std::size_t kQkv = std::size_t(3) * kDim, kFf = std::size_t(4) * kDim, kFf2 = std::size_t(2) * kFf;
+            d_->bx = d_->alloc(B * L * kDim);
+            d_->ba = d_->alloc(B * L * kDim);
+            d_->bqkv = d_->alloc(B * L * kQkv);
+            d_->bq = d_->alloc(B * Lp * kDim);
+            d_->bk = d_->alloc(B * Lp * kDim);
+            d_->bv = d_->alloc(B * Lp * kDim);
+            d_->bo = d_->alloc(B * L * kDim);
+            if (!fused_) d_->bhb = d_->alloc(B * L * kFf2);
+            d_->bg = d_->alloc(B * L * kFf);
+            d_->bzin = d_->alloc(B * std::size_t(kLatentC) * P);
+            if (!d_->batch_ready) ck(hipEventCreateWithFlags(&d_->batch_ready, hipEventDisableTiming), "batch ready");
+            if (!d_->batch_dl_done) ck(hipEventCreateWithFlags(&d_->batch_dl_done, hipEventDisableTiming), "batch dl done");
+            d_->true_batch_cap = slots_n;
+        }
+    }
+    d_->active_slots = slots_n;
+    return this;
+}
+
+void GpuDecoder::enqueue(unsigned index, const std::vector<float>& input, int ny, int nx) {
+    if (index >= d_->active_slots || d_->failed || d_->slots[index].busy)
+        throw std::logic_error("image VAE: unavailable slot");
+    if (ny < 1 || nx < 1 || std::size_t(ny) * nx > Dev::kImageMaxP ||
+        input.size() != std::size_t(kLatentC) * ny * nx)
+        throw std::invalid_argument("image VAE: invalid tile dimensions");
+    auto& slot = d_->slots[index];
+    slot.busy = true;
+    slot.ny = ny;
+    slot.nx = nx;
+    for (std::size_t i = 0; i < input.size(); ++i) slot.pinned[i] = f2h(input[i]);
+    if (d_->true_batch_cap > 1U) {
+        slot.launched = false;
+        return;
+    }
+    slot.launched = true;
+    run_call({}, 1, ny, nx, nullptr, nullptr, -1, nullptr, nullptr, int(index));
+}
+
+std::vector<float> GpuDecoder::collect(unsigned index) {
+    if (index >= d_->active_slots || !d_->slots[index].busy) throw std::logic_error("image VAE: empty slot");
+    auto& slot = d_->slots[index];
+    if (!slot.launched) {
+        unsigned batch_idx[kMaxPipelineSlots];
+        unsigned batch_n = 0;
+        if (d_->true_batch_cap > 1U) {
+            const int ny = slot.ny, nx = slot.nx;
+            const unsigned max_n = std::min(d_->active_slots, d_->true_batch_cap);
+            for (unsigned off = 0; off < d_->active_slots && batch_n < max_n; ++off) {
+                const unsigned s = (index + off) % d_->active_slots;
+                const auto& cand = d_->slots[s];
+                if (!cand.busy || cand.launched) break;
+                if (off > 0 && (cand.ny != ny || cand.nx != nx)) break;
+                batch_idx[batch_n++] = s;
+            }
+        }
+        if (batch_n > 1U) {
+            run_batch(batch_idx, batch_n, slot.ny, slot.nx);
+        } else {
+            slot.launched = true;
+            run_call({}, 1, slot.ny, slot.nx, nullptr, nullptr, -1, nullptr, nullptr, int(index));
+        }
+    }
+    ck(hipEventSynchronize(slot.done), "image download");
+    const auto* rows = slot.pinned + Dev::kImageInputCap;
+    const auto pixels = precision::unpatchify<half_bits>(
+        H16(rows, rows + std::size_t(slot.ny) * slot.nx * 768), 1, slot.ny, slot.nx, 1);
+    std::vector<float> result(pixels.size());
+    for (std::size_t i = 0; i < pixels.size(); ++i) result[i] = h2f(pixels[i]);
+    slot.busy = false;
+    slot.launched = false;
+    return result;
+}
+
+void GpuDecoder::cancel() noexcept {
+    // A submission may have failed before either event was recorded.
+    const auto compute = hipStreamSynchronize(d_->st);
+    const auto copy = hipStreamSynchronize(d_->download);
+    if (compute != hipSuccess || copy != hipSuccess) d_->failed = true;
+    d_->rope_uploaded = {0, 0, 0};
+    d_->batch_dl_done_recorded = false;
+    for (auto& slot : d_->slots) {
+        slot.busy = false;
+        slot.launched = false;
+    }
+}
+
+void GpuDecoder::run_batch(const unsigned* slot_indices, unsigned batch_n, int ny, int nx) {
+    if (!image_ || batch_n < 2U || batch_n > d_->true_batch_cap)
+        throw std::invalid_argument("image VAE batch: invalid batch size");
+    const unsigned P = unsigned(ny * nx);
+    if (ny < 1 || nx < 1 || P > Dev::kImageMaxP)
+        throw std::invalid_argument("image VAE batch: tile box exceeds 16x16");
+    const unsigned kDim = unsigned(head_.x_embed.out), kQkv = 3U * kDim, kFf = 4U * kDim, kFf2 = 2U * kFf;
+    const unsigned heads = kDim / kHeadDim, pairs = kDim == 1024U ? 16U : 24U;
+    const unsigned L = P + kSuffix, Lp = (L + 63U) / 64U * 64U;
+    const unsigned ML = batch_n * L, MP = batch_n * P;
+    const std::size_t row_elems = std::size_t(P) * 768U;
+    if (std::size_t(batch_n) * row_elems > std::size_t(Dev::kMaxP) * kProj)
+        throw std::logic_error("image VAE batch: proj_out capacity exceeded");
+    const std::tuple<int, int, int> rope_key{1, ny, nx};
+    auto& rope = d_->rope_cache[rope_key];
+    if (rope.first.empty()) {
+        const RopeTable r = image_rope_table(ny, nx, false, int(pairs / 8U));
+        rope.first.resize(r.c.size()); rope.second.resize(r.s.size());
+        for (std::size_t i = 0; i < r.c.size(); ++i) { rope.first[i] = f2h(r.c[i]); rope.second[i] = f2h(r.s[i]); }
+    }
+    hipStream_t st = d_->st;
+    if (d_->batch_dl_done_recorded)
+        ck(hipStreamWaitEvent(st, d_->batch_dl_done, 0), "wait for previous batch download");
+    if (d_->rope_uploaded != rope_key) {
+        ck(hipMemcpyAsync(d_->rc, rope.first.data(), rope.first.size() * 2, hipMemcpyHostToDevice, st), "rope c");
+        ck(hipMemcpyAsync(d_->rs, rope.second.data(), rope.second.size() * 2, hipMemcpyHostToDevice, st), "rope s");
+        d_->rope_uploaded = rope_key;
+    }
+    const std::size_t in_elems = std::size_t(kLatentC) * P;
+    for (unsigned i = 0; i < batch_n; ++i) {
+        const auto& s = d_->slots[slot_indices[i]];
+        ck(hipMemcpyAsync(d_->bzin + std::size_t(i) * in_elems, s.pinned, in_elems * 2, hipMemcpyHostToDevice, st), "batch zin");
+    }
+    gpu::embed_batch(d_->bzin, d_->x_embed.w, d_->x_embed.b, d_->registers, d_->bx, P, batch_n, st, kDim);
+    for (int li = 0; li < layers_; ++li) {
+        const auto& w = d_->layers[std::size_t(li)];
+        gpu::rms_norm(d_->bx, w.norm1, d_->ba, ML, st, kDim);
+        gpu::gemm(d_->ba, kDim, w.qkv.w, w.qkv.b, d_->bqkv, kQkv, ML, kQkv, kDim, st);
+        gpu::rms_rope_batch(d_->bqkv, d_->rc, d_->rs, d_->bq, d_->bk, d_->bv, L, Lp, batch_n, st, heads, pairs);
+        gpu::attention_batch(d_->bq, d_->bk, d_->bv, d_->bo, L, Lp, batch_n, st, kDim);
+        gpu::gemm_residual(d_->bo, kDim, w.out.w, w.out.b, w.scale1, d_->bx, kDim, ML, kDim, kDim, st);
+        gpu::rms_norm(d_->bx, w.norm2, d_->ba, ML, st, kDim);
+        if (fused_) {
+            gpu::gemm_swiglu(d_->ba, kDim, w.w1.w, w.w1.b, d_->bg, kFf, ML, kFf2, kDim, st);
+        } else {
+            gpu::gemm(d_->ba, kDim, w.w1.w, w.w1.b, d_->bhb, kFf2, ML, kFf2, kDim, st);
+            gpu::swiglu(d_->bhb, d_->bg, ML, st, kFf);
+        }
+        gpu::gemm_residual(d_->bg, kFf, w.w2.w, w.w2.b, w.scale2, d_->bx, kDim, ML, kDim, kFf, st);
+    }
+    gpu::layer_norm_batch(d_->bx, d_->ln_w, d_->ln_b, d_->ba, P, L, P, batch_n, st, kDim);
+    gpu::gemm(d_->ba, kDim, d_->proj.w, d_->proj.b, d_->proj_out, 768U, MP, 768U, kDim, st);
+    ck(hipEventRecord(d_->batch_ready, st), "batch projection ready");
+    ck(hipStreamWaitEvent(d_->download, d_->batch_ready, 0), "wait for batch projection");
+    for (unsigned i = 0; i < batch_n; ++i) {
+        auto& s = d_->slots[slot_indices[i]];
+        ck(hipMemcpyAsync(s.pinned + Dev::kImageInputCap, d_->proj_out + std::size_t(i) * row_elems,
+                          row_elems * 2, hipMemcpyDeviceToHost, d_->download), "image batch projection rows");
+        ck(hipEventRecord(s.done, d_->download), "image batch download done");
+        s.launched = true;
+    }
+    ck(hipEventRecord(d_->batch_dl_done, d_->download), "batch download done");
+    d_->batch_dl_done_recorded = true;
+}
+
+H16 GpuDecoder::run_call(const H16& dec_in, int nt, int ny, int nx, CallTiming* timing, H16* h_out,
+                         int stop_after, const H16* h_in_override, H16* rows_out, int deferred_slot) {
+    auto* slot = deferred_slot < 0 ? nullptr : &d_->slots[deferred_slot];
     const int kDim = head_.x_embed.out, kQkv = 3 * kDim, kFf = 4 * kDim, kFf2 = 2 * kFf;
     const unsigned heads = unsigned(kDim / kHeadDim), pairs = kDim == 1024 ? 16U : 24U;
     const unsigned P = unsigned(nt * ny * nx), L = P + kSuffix, Lp = (L + 63U) / 64U * 64U;
@@ -199,7 +470,7 @@ H16 GpuDecoder::decode_call(const H16& dec_in, int nt, int ny, int nx, CallTimin
     if (nt < 1 || ny < 1 || nx < 1 || P > Dev::kMaxP) throw std::invalid_argument("h3 vae decoder: call box must be 1..7 x 1..16 x 1..16 (P <= 1792)");
     if (h_in_override) {
         if (h_in_override->size() != std::size_t(L) * kDim) throw std::invalid_argument("h3 vae decoder: residual input length != L x width");
-    } else if (dec_in.size() != std::size_t(kLatentC) * P) {
+    } else if (!slot && dec_in.size() != std::size_t(kLatentC) * P) {
         throw std::invalid_argument("h3 vae decoder: call input length != 24 x nt x ny x nx");
     }
     if (stop_after > layers_) throw std::invalid_argument("h3 vae decoder: stop_after beyond the loaded layers");
@@ -211,6 +482,8 @@ H16 GpuDecoder::decode_call(const H16& dec_in, int nt, int ny, int nx, CallTimin
         for (std::size_t i = 0; i < r.c.size(); ++i) { rope.first[i] = f2h(r.c[i]); rope.second[i] = f2h(r.s[i]); }
     }
     hipStream_t st = d_->st;
+    if (slot && d_->batch_dl_done_recorded)
+        ck(hipStreamWaitEvent(st, d_->batch_dl_done, 0), "wait for previous batch download");
     const auto t0 = std::chrono::steady_clock::now();
     if (d_->rope_uploaded != rope_key) {
         ck(hipMemcpyAsync(d_->rc, rope.first.data(), rope.first.size() * 2, hipMemcpyHostToDevice, st), "rope c");
@@ -221,7 +494,7 @@ H16 GpuDecoder::decode_call(const H16& dec_in, int nt, int ny, int nx, CallTimin
     if (h_in_override) {
         ck(hipMemcpyAsync(d_->x, h_in_override->data(), std::size_t(L) * kDim * 2, hipMemcpyHostToDevice, st), "h_in");
     } else {
-        ck(hipMemcpyAsync(d_->zin, dec_in.data(), std::size_t(kLatentC) * P * 2, hipMemcpyHostToDevice, st), "zin");
+        ck(hipMemcpyAsync(d_->zin, slot ? slot->pinned : dec_in.data(), std::size_t(kLatentC) * P * 2, hipMemcpyHostToDevice, st), "zin");
         gpu::embed(d_->zin, d_->x_embed.w, d_->x_embed.b, d_->registers, d_->x, P, st, unsigned(kDim));
     }
     if (timing) ck(hipEventRecord(d_->ev[1], st), "ev");
@@ -274,39 +547,25 @@ H16 GpuDecoder::decode_call(const H16& dec_in, int nt, int ny, int nx, CallTimin
     }
     gpu::layer_norm(d_->x, d_->ln_w, d_->ln_b, d_->a, P, st, unsigned(kDim));
     const unsigned projection = image_ ? 768U : kProj;
-    gpu::gemm(d_->a, kDim, d_->proj.w, d_->proj.b, d_->proj_out, projection, P, projection, kDim, st);
+    gpu::gemm(d_->a, kDim, d_->proj.w, d_->proj.b, slot ? slot->output : d_->proj_out, projection, P, projection, kDim, st);
     if (timing) ck(hipEventRecord(d_->ev[3], st), "ev");
-    static const bool vae_pipelined = [] {
-        const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_PIPELINED");
-        return raw && raw[0] == '1' && raw[1] == '\0';
-    }();
     const std::size_t row_elems = std::size_t(P) * projection;
+    if (slot) {
+        ck(hipEventRecord(slot->ready, st), "projection ready");
+        ck(hipStreamWaitEvent(d_->download, slot->ready, 0), "wait for projection");
+        ck(hipMemcpyAsync(slot->pinned + Dev::kImageInputCap, slot->output, row_elems * 2,
+                          hipMemcpyDeviceToHost, d_->download), "image projection rows");
+        ck(hipEventRecord(slot->done, d_->download), "image download done");
+        return {};
+    }
     H16 rows;
-    if (vae_pipelined && !h_out) {
-        if (d_->pinned_cap < row_elems) {
-            const std::size_t cap = std::size_t(Dev::kMaxP) * std::max<std::size_t>(projection, kProj);
-            for (int i = 0; i < 2; ++i) {
-                if (!d_->d2h_done[i]) ck(hipEventCreateWithFlags(&d_->d2h_done[i], hipEventDisableTiming), "d2h event");
-                if (d_->pinned_rows[i]) { (void)hipHostFree(d_->pinned_rows[i]); d_->pinned_rows[i] = nullptr; }
-                void* hp = nullptr;
-                ck(hipHostMalloc(&hp, cap * sizeof(std::uint16_t), hipHostMallocDefault), "pinned rows");
-                d_->pinned_rows[i] = static_cast<std::uint16_t*>(hp);
-                d_->d2h_pending[i] = false;
-            }
-            d_->pinned_cap = cap;
-        }
-        const unsigned slot = d_->pipe_slot & 1U;
-        d_->pipe_slot ^= 1U;
-        if (d_->d2h_pending[slot]) {
-            ck(hipEventSynchronize(d_->d2h_done[slot]), "d2h wait prev");
-            d_->d2h_pending[slot] = false;
-        }
-        ck(hipMemcpyAsync(d_->pinned_rows[slot], d_->proj_out, row_elems * 2, hipMemcpyDeviceToHost, st), "proj rows pinned");
-        ck(hipEventRecord(d_->d2h_done[slot], st), "d2h record");
-        d_->d2h_pending[slot] = true;
-        ck(hipEventSynchronize(d_->d2h_done[slot]), "d2h wait");
-        d_->d2h_pending[slot] = false;
-        rows.assign(d_->pinned_rows[slot], d_->pinned_rows[slot] + row_elems);
+    if (pipeline_enabled() && !h_out) {
+        // Direct callers still collect synchronously, including video.
+        auto& staging = d_->slots[0];
+        staging.allocate_staging(Dev::input_cap + std::size_t(Dev::kMaxP) * projection);
+        ck(hipMemcpyAsync(staging.pinned, d_->proj_out, row_elems * 2, hipMemcpyDeviceToHost, st), "proj rows pinned");
+        ck(hipStreamSynchronize(st), "sync");
+        rows.assign(staging.pinned, staging.pinned + row_elems);
     } else {
         rows.resize(row_elems);
         ck(hipMemcpyAsync(rows.data(), d_->proj_out, rows.size() * 2, hipMemcpyDeviceToHost, st), "proj rows");

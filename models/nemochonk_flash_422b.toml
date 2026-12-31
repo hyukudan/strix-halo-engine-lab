@@ -284,7 +284,7 @@ layer_weights = [
 
 [tierstream.policy]
 evict = "scored"
-seed = "none"
+seed = "auto"
 landings_per_lookahead = 16
 landing_ttl = 4
 disk_queue = "auto"

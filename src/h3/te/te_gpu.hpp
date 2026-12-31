@@ -117,6 +117,7 @@ class VisionTower {
 public:
     static std::unique_ptr<VisionTower> load(const std::string& pack_dir);
     ~VisionTower();
+    [[nodiscard]] static const char* requested_identity();
     [[nodiscard]] VisionOutput run(const Patches& p, double* ms = nullptr);
     [[nodiscard]] std::uint64_t device_bytes() const noexcept;
 

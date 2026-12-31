@@ -37,8 +37,7 @@ void indexer_select(const DsaSlot& slot, unsigned t, const float* qI, const floa
     const unsigned P = (t + 1) / kKpool;
     if (P > 0) {
         dense(x, w.weights_proj, WType::F16, kHidden, 0, kIdxHeads, wh, 1, s);
-        attn_core::scale_index_weights_kernel<256><<<1, 256, 0, s>>>(wh, kIdxHeads, kInvSqrt32);
-        attn_core::idx_score_kernel<DecodeLayout><<<(P + 255) / 256, 256, 0, s>>>(slot.pooled, P, qI, wh, scores, work);
+        attn_core::idx_score_scaled_kernel<DecodeLayout><<<(P + 255) / 256, 256, 0, s>>>(slot.pooled, P, qI, wh, kInvSqrt32, scores, work);
         ok(hipGetLastError(), "glm idx_score");
     }
     attn_core::idx_select_kernel<DecodeLayout><<<1, 1024, 0, s>>>(work, P, t, tokens, n);

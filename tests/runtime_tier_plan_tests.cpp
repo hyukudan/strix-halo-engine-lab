@@ -377,7 +377,7 @@ prior_pmin = 0.8
 
         const auto nc_pol = strix::nemochonk::tier_policy();
         require(nc_pol.evict == Evict::scored);
-        require(nc_pol.seed == SeedMode::none);
+        require(nc_pol.seed == SeedMode::auto_);
         require(nc_pol.landings_per_lookahead == 16U);
         require(nc_pol.landing_ttl == 4U);
         require(!nc_pol.disk_queue.has_value());

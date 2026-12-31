@@ -231,15 +231,15 @@ void option_tests() {
           "the EXACT layer pair keeps its inputs (no recorded override)");
     check(refused({"--slots", "8", "--pair-cut", "21", "--rank", "0", "--profile", "exact", "--prompt-rows", "2048"}),
           "the EXACT layer pair refuses prompt windows");
-    // No tier word is the model preset (FAST, models/hy4-flash.toml presets.default), as `strix run` resolves it.
+    // No tier word is the model preset (TURBO by default).
     const auto preset_pair = h::parse_options(std::vector<std::string>{
         "--slots", "8", "--pair-cut", "21", "--rank", "0", "--prompt-rows", "2048"});
-    check(preset_pair.profile.profile == strix::profile::Name::fast && preset_pair.prompt_rows == 2048U &&
+    check(preset_pair.profile.profile == strix::profile::Name::turbo && preset_pair.prompt_rows == 2048U &&
               head_setting(preset_pair) == "0",
-          "the layer pair without a tier word resolves the FAST preset: prompt windows with the exact head");
-    check(h::parse_options(std::vector<std::string>{}).profile.profile == strix::profile::Name::fast &&
+          "the layer pair without a tier word resolves the TURBO preset: prompt windows with the exact head");
+    check(h::parse_options(std::vector<std::string>{}).profile.profile == strix::profile::Name::turbo &&
               h::parse_options(std::vector<std::string>{"--profile=exact"}).profile.profile == strix::profile::Name::standard,
-          "an omitted tier is the FAST preset and an explicit tier is kept");
+          "an omitted tier is the TURBO preset and an explicit tier is kept");
     for (const char* tier : {"fast", "turbo"}) {
         const auto windows = h::parse_options(std::vector<std::string>{
             "--slots", "8", "--pair-cut", "21", "--rank", "1", "--profile", tier, "--prompt-rows", "2048"});
@@ -266,8 +266,8 @@ void option_tests() {
     check(tp_exact.tensor_pair && tp_exact.profile.profile == strix::profile::Name::standard && !tp_exact.prompt_rows &&
               !tp_exact.head_q8,
           "the EXACT tensor pair keeps the EXACT inputs");
-    check(h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"}).profile.profile == strix::profile::Name::fast,
-          "the tensor pair without a tier word resolves the FAST preset");
+    check(h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"}).profile.profile == strix::profile::Name::turbo,
+          "the tensor pair without a tier word resolves the TURBO preset");
     const auto tp_fast = h::parse_options(std::vector<std::string>{
         "--tp2", "--rank", "1", "--profile", "fast", "--prompt-rows", "4096", "--head-q8", "1", "--dfly", "off"});
     check(tp_fast.tensor_pair && tp_fast.profile.profile == strix::profile::Name::fast && tp_fast.prompt_rows == 4096U &&

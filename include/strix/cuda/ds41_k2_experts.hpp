@@ -67,7 +67,7 @@ private:
 };
 
 // The pack of a CUDA DS41 app: the --k2-experts value when given, else STRIX_DS41_K2_EXPERTS / STRIX_DS41_K2_PACK
-// (k2::pack_from_env); empty = off. A pack root that declares its source revision must match the model `gguf`'s
+// (k2::pack_from_env); empty = off. The pack root must declare a non-empty source revision matching the model `gguf`'s
 // (k2::require_source_revision).
 [[nodiscard]] std::filesystem::path k2_pack_from(const std::string& cli, const std::filesystem::path& gguf);
 

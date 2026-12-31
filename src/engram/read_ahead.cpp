@@ -90,7 +90,15 @@ ReadAhead::ReadAhead(RowReader& reader, SlabAllocator allocator, SlabReadyCallba
     : reader_(reader),
       allocator_(std::move(allocator)),
       default_on_ready_(std::move(on_ready)),
-      prefetcher_(kQueueDepth) {}
+      prefetcher_([this](const PrefetchKey& key) { run_block(key.tag); }, kQueueDepth,
+                  [this](const PrefetchKey& key) {
+                      // Publish the ticket only after the worker has accounted for this block.
+                      {
+                          std::lock_guard<std::mutex> lock(mutex_);
+                          blocks_.at(key.tag).done = true;
+                      }
+                      done_.notify_all();
+                  }) {}
 
 ReadAhead::~ReadAhead() {
     (void)prefetcher_.cancel(true);
@@ -304,7 +312,7 @@ std::uint64_t ReadAhead::submit(std::vector<RowRequest> requests, std::uint32_t 
             .tag = ticket,
         };
         try {
-            (void)prefetcher_.prefetch(key, [this, ticket](const PrefetchKey&) { run_block(ticket); });
+            (void)prefetcher_.prefetch(key);
         } catch (...) {
             Slab to_recycle{};
             {
@@ -366,7 +374,6 @@ void ReadAhead::run_block(std::uint64_t ticket) {
         Block& b = blocks_.at(ticket);
         b.error = error;
         b.signal_fired = true;
-        b.done = true;
         if (has_rows) {
             ++stats_.blocks;
             stats_.rows += requests.size();
@@ -376,7 +383,6 @@ void ReadAhead::run_block(std::uint64_t ticket) {
             ++stats_.ready_signals;
         }
     }
-    done_.notify_all();
 }
 
 std::span<const std::uint8_t> ReadAhead::buffer(std::uint64_t ticket) const {

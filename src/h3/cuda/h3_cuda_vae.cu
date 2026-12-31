@@ -231,6 +231,7 @@ std::vector<std::vector<float>> CudaVaeDecoder::decode_tiles_batch(
         B, np, L, I.d_x.as<std::uint16_t>());
 
     // 2. Run 24 ViT blocks batched across all B tiles simultaneously
+    const bool fuse_residual = strix::envcfg::h3_cuda_vae_residual_rms();
     for (const auto& l : I.layers) {
         vae_rmsnorm_f16_kernel<<<div_up(total_rows, 8), 256, 0, I.stream>>>(
             I.d_x.as<std::uint16_t>(), l.norm1.as<std::uint16_t>(), total_rows, kVaeDim, kVaeEps, I.d_h.as<std::uint16_t>());
@@ -245,11 +246,17 @@ std::vector<std::vector<float>> CudaVaeDecoder::decode_tiles_batch(
         launch_f16_mma_linear(I.d_ao.as<std::uint16_t>(), total_rows,
                               l.out_w.as<std::uint16_t>(), l.out_b.as<std::uint16_t>(),
                               kVaeDim, kVaeDim, I.d_o.as<std::uint16_t>(), I.stream);
-        vae_scaled_residual_f16_kernel<<<div_up(total_elems, 256), 256, 0, I.stream>>>(
-            I.d_x.as<std::uint16_t>(), I.d_o.as<std::uint16_t>(), l.scale1.as<std::uint16_t>(), total_rows, kVaeDim);
+        if (fuse_residual) {
+            vae_rmsnorm_f16_kernel<true><<<div_up(total_rows, 8), 256, 0, I.stream>>>(
+                I.d_x.as<std::uint16_t>(), l.norm2.as<std::uint16_t>(), total_rows, kVaeDim, kVaeEps,
+                I.d_h.as<std::uint16_t>(), I.d_o.as<std::uint16_t>(), l.scale1.as<std::uint16_t>());
+        } else {
+            vae_scaled_residual_f16_kernel<<<div_up(total_elems, 256), 256, 0, I.stream>>>(
+                I.d_x.as<std::uint16_t>(), I.d_o.as<std::uint16_t>(), l.scale1.as<std::uint16_t>(), total_rows, kVaeDim);
 
-        vae_rmsnorm_f16_kernel<<<div_up(total_rows, 8), 256, 0, I.stream>>>(
-            I.d_x.as<std::uint16_t>(), l.norm2.as<std::uint16_t>(), total_rows, kVaeDim, kVaeEps, I.d_h.as<std::uint16_t>());
+            vae_rmsnorm_f16_kernel<<<div_up(total_rows, 8), 256, 0, I.stream>>>(
+                I.d_x.as<std::uint16_t>(), l.norm2.as<std::uint16_t>(), total_rows, kVaeDim, kVaeEps, I.d_h.as<std::uint16_t>());
+        }
         launch_f16_mma_linear(I.d_h.as<std::uint16_t>(), total_rows,
                               l.w1_w.as<std::uint16_t>(), l.w1_b.as<std::uint16_t>(),
                               2U * kVaeFfn, kVaeDim, I.d_f1.as<std::uint16_t>(), I.stream);

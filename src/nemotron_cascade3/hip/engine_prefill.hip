@@ -2553,7 +2553,7 @@ struct Int4SoaPaddedSource {
     unsigned src_in;
     ::strix::core::iu4a4_rot::WeightRule rule;
 
-    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
         const std::uint8_t* w_row = data + static_cast<std::size_t>(col) * row_bytes;
         const std::uint16_t* s_row = scales + static_cast<std::size_t>(col) * scale_row_elems;
         const auto value = [&](unsigned i) {

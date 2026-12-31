@@ -66,6 +66,7 @@
 #include "../src/xport/hip_pipe_staging.hpp"
 #include "../src/xport/tp_gather_hip.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/spec/draft/fixed_depth.hpp"
 #include "strix/gguf_reader.hpp"
 #include "device/hip_cost_identity.hpp"
 
@@ -117,6 +118,8 @@ int main(int argc, char** argv) try {
     bool inspect = false;
     std::string model, dump, ids_arg = "1";
     HipDenseSpecArgs spec_args;  // the family's shared speculation flags (hip_dense_spec_costs.hpp)
+    bool duplex_state = false;
+    std::vector<strix::pair::layers::WindowCost> split_costs;
     PrefillFlags pf;  // prompt windows: engine defaults unless a width / row path is asked (prefill_windows.hpp)
     unsigned gen = 16, maxpos = 0, repeat = 1;
     // Stop ids (one sorted set): --stop-token ID[,ID...] (may repeat) or --stop-on-eos (the tokenizer EOS plus the
@@ -145,6 +148,16 @@ int main(int argc, char** argv) try {
         if (generation.read(a, next) || stop_options.read(a, next) || sampling.read(a, next)) continue;
         if (hip_profile::take_window_flag(hip_profile::App::decode, a, [&] { return strix::core::parse_u32(next()); }, pf)) {}
         else if (hip_profile::take_kv_flag(a, next, kv_flags)) {}
+        else if (a == "--tp-duplex-state") duplex_state = true;
+        else if (a == "--tp-window-us") {
+            const std::string_view times = next();
+            const auto comma = times.find(',');
+            if (comma == times.npos) throw std::invalid_argument("--tp-window-us expects US512,US256");
+            const auto wide_us = strix::core::parse_u32(times.substr(0, comma));
+            const auto narrow_us = strix::core::parse_u32(times.substr(comma + 1U));
+            if (!wide_us || !narrow_us) throw std::invalid_argument("--tp-window-us needs positive stage times");
+            split_costs = {{512U, wide_us / 1000.0}, {256U, narrow_us / 1000.0}};
+        }
         else if (a == "--dump-logits") { dump = next(); pf.dump = true; }
         else if (a == "--dump-window") pf.dump_window = true;  // wide path with --dump-logits: every row of the last wide window
         else if (a == "--tf-rows") pf.tf_rows = strix::core::parse_u32(next());  // wide path: the last N prompt tokens as <= 16-row windows (row path)
@@ -223,6 +236,10 @@ int main(int argc, char** argv) try {
     const bool looped = loop_setup.looped();
     const bool report_loop = loop_setup.reported();
     if (tp_rank > 1) throw std::invalid_argument("tensor pair requires rank 0 or 1");
+    if ((duplex_state || !split_costs.empty()) && (looped || tp_rank < 0))
+        throw std::invalid_argument("--tp-duplex-state and --tp-window-us require a native tensor pair");
+    if (!split_costs.empty() && (pf.width || pf.rows))
+        throw std::invalid_argument("--tp-window-us requires automatic prefill width");
     const bool loop_pair = looped && tp_rank >= 0;
     if (loop_pair && strix::core::dense_iu4::reference_flag())
         throw std::invalid_argument("--loop --tp-pair requires the IU4 column kernels, incompatible with --iu4-reference");
@@ -280,14 +297,9 @@ int main(int argc, char** argv) try {
     if (report_loop) std::printf("loop-plan %s\n", loop_json.c_str());
     hip_profile::apply_window(hip_profile::App::decode, profile, pf);  // the window the profile applied runs
     strix::session::kv_precision::emit_receipt(decode_kv.kv, stdout);
-    // Looped TP uses the leader's windows. Native TP independently selects the
-    // same verify windows on both ranks, so its speculation costs are the compiled
-    // table (identical bits on every rank; calibrated or learned walls are per rank and could differ). An explicit
-    // calibrated / learned request contradicts that and is refused; the default resolves to the table and says so.
-    if (!loop_pair && tp_rank >= 0 && spec_args.costs_explicit && spec_args.costs != HipDenseCostMode::table)
-        throw std::invalid_argument("--spec-costs calibrated|learned with --tp-rank: the ranks must agree on windows (use --spec-costs table)");
+    // Looped TP uses the leader's windows. Native TP independently selects with identical fixed prices.
     if (tp_rank >= 0) {
-        if (!loop_pair) spec_args.costs = HipDenseCostMode::table;
+        if (!loop_pair) spec_args.costs = hip_dense_tp_cost_mode(spec_args);
         // Read rate per rank: --tp-rates, else the topology declaration (memory_gbytes_ps of both nodes), else refused.
         std::vector<double> declared;
         if (!topo_cli.path.empty() || !strix::device::read_topology_environment().path.empty()) {
@@ -307,7 +319,7 @@ int main(int argc, char** argv) try {
                                     "[--presence-penalty X] [--frequency-penalty X] [--repetition-penalty X] "
                                     "[--loop off|N|auto] [--loop-spec MODEL.toml] [--loop-adapter FILE] [--loop-think OPEN,CLOSE|off] "
                                     "[--tp-pair --rank 0|1 --tp-rates G0,G1 [--transport usb4auto|tcp --peer HOST --pair-port N]] "
-                                    "[--rows 1..16 (row-path diagnostic)] [--dump-logits FILE] [--iu4-reference] [--mtp auto|off|F] [--draft-rows on|off] [--draft-pack F1,F2] [--spec-costs calibrated|table|learned] [--wide N | --wide-exact N] [--tf-rows N] [--dump-window] [--kv native|bf16|int8|int4|nvfp4|k8v4] [--kv-bf16-tail N] [--max-pos N] [--repeat N]; --prompt-ids @FILE reads the list from FILE");
+                                    "[--rows 1..16 (row-path diagnostic)] [--dump-logits FILE] [--iu4-reference] [--mtp auto|off|F] [--draft-rows on|off] [--draft-pack F1,F2] [--spec-costs calibrated|table|learned] [--wide N | --wide-exact N | --tp-window-us US512,US256] [--tp-duplex-state] [--tf-rows N] [--dump-window] [--kv native|bf16|int8|int4|nvfp4|k8v4] [--kv-bf16-tail N] [--max-pos N] [--repeat N]; --prompt-ids @FILE reads the list from FILE");
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
     strix::core::require_capacity(prompt.size(), gen, 0xFFFFFFFFULL);
     const auto required = prompt.size() + gen;
@@ -334,6 +346,7 @@ int main(int argc, char** argv) try {
     }
 
     HipEngineOptions opt;
+    opt.profile = profile.base_profile();
     opt.loop_adapter = looped;
     if (!looped) opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.base_profile());
     opt.decode_attn_core = !looped && strix::qwen35::decode_attn_core::resolve(profile.base_profile());
@@ -364,6 +377,10 @@ int main(int argc, char** argv) try {
     }
     std::vector<std::uint32_t> uprompt(prompt.begin(), prompt.end());
     std::unique_ptr<strix::xport::tp_gather::HipPairGather> tpg;
+    // Experimental split-only schedule. Costs are measured stage times on this deployment.
+    auto split_width = E->prefill_rows();
+    if (split_width == 512U && !split_costs.empty())
+        split_width = strix::pair::layers::two_stage_window_rows(uprompt.size(), split_costs);
     std::optional<strix::dist::OpenedTransport> tp_opened;
     std::optional<strix::dist::PairAbortOnUnwind> tp_abort;
     const bool channel = tp_rank >= 0 && strix::envcfg::flag("STRIX_TP_CHANNEL", true);
@@ -382,14 +399,31 @@ int main(int argc, char** argv) try {
             hello.model_sha256 = hip_loop_assets(model, loaded, loop_spec).bytes;
             bind_hip_loop_pair(hello, loop_setup, arithmetic,
                                {tp_rates, E->prefill_rows(), opt.wide_exact, channel, full_logits, !loop_spec.speculation_off});
-            const auto sampling_policy = sampling.policy();
-            bind_hip_loop_request(hello, {uprompt, stop_tokens, sampling_policy, penalties, pf, gen, repeat,
-                                          tp_force, tp_trip_us, tp_gap_us, loop_spec.costs});
         } else {
+            hello.contract = {
+                std::bit_cast<std::uint64_t>(tp_rates[0]), std::bit_cast<std::uint64_t>(tp_rates[1]),
+                strix::envcfg::flag("STRIX_TP_F16_GATHER", true),
+                strix::envcfg::flag("STRIX_TP_PREFILL_SPLIT", true),
+                strix::envcfg::flag("STRIX_QWEN27_PF_WINDOW_RING", false),
+                E->prefill_rows(),
+                strix::envcfg::flag("STRIX_TP_SPLIT_DRAFT", true),
+                strix::spec::draft::forced_fixed_depth(), strix::spec::draft::fixed_depth_priced(),
+                strix::spec::draft::fixed_depth()};
             hello.profile = profile.fingerprint();
+            if (duplex_state || !split_costs.empty())
+                hello.profile = strix::pair::layers::fnv(hello.profile, "split-v1|" + std::to_string(split_width) +
+                                                         (duplex_state ? "|duplex" : "|serial"));
             hello.model_sha256 = strix::sha256_file_content(model).bytes;
         }
-        (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { link.exchange(out, in); });
+        // Both protocols bind the prompt, stop set and generation policy before prefill.
+        const auto sampling_policy = sampling.policy();
+        bind_hip_loop_request(hello, {uprompt, stop_tokens, sampling_policy, penalties, pf, gen, repeat,
+                                      tp_force, tp_trip_us, tp_gap_us, looped ? loop_spec.costs : spec_args.costs});
+        constexpr std::string_view native_fields[] = {
+            "rank 0 rate", "rank 1 rate", "FP16 gather", "split prefill", "window ring", "prefill rows",
+            "split draft", "forced depth", "priced depth", "fixed depth"};
+        (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { link.exchange(out, in); },
+                                         looped ? std::span<const std::string_view>{} : std::span(native_fields));
     }
     const auto make_tpg = [&] {
         const std::size_t cap = gather_capacity(V);
@@ -510,8 +544,10 @@ int main(int argc, char** argv) try {
     // times instead of W), then every layer's state is handed to the other rank and the head stage returns the final
     // trunk rows the MTP chain reads. Each layer range runs the same launches as the whole range, so the state, the first
     // token and the drafter feed are the replicated prefill's, bit for bit. STRIX_TP_PREFILL_SPLIT=0 keeps the replicated one.
-    const bool split_prefill = !ring_prefill && !looped && tp_opened && strix::envcfg::flag("STRIX_TP_PREFILL_SPLIT", true) && repeat == 1U && resumed == 0U &&
-                               state_out.empty() && dump.empty() && !pplan.row_path && pf.tf_rows == 0U && E->config().layers >= 2U &&
+    const bool split_prefill = !ring_prefill && tp_opened &&
+                               !strix::pair::layers::tp_prefill_split_refusal(strix::envcfg::flag("STRIX_TP_PREFILL_SPLIT", true),
+                                                                            looped, E->config().layers, true) &&
+                               repeat == 1U && resumed == 0U && state_out.empty() && dump.empty() && !pplan.row_path && pf.tf_rows == 0U &&
                                strix::pair::layers::pipeline_prefill_wins(pplan.windows.size()) &&
                                pplan.windows.size() == strix::pair::layers::windows(uprompt.size(), E->prefill_rows()).size();
     if (tp_opened && !ring_prefill && !split_prefill) make_tpg();
@@ -562,6 +598,21 @@ int main(int argc, char** argv) try {
         ops.load = [&](const layers::Window& w, std::uint32_t l, std::span<const std::byte> in) {
             E->import_state_rows(l, w.start, w.start + w.rows, in.data());
         };
+        std::size_t max_ring_bytes = 0U;
+        for (std::uint32_t l = 0; l < L; ++l) {
+            max_ring_bytes = std::max(max_ring_bytes, E->state_row_bytes(l, wins.front().start, wins.front().start + wins.front().rows));
+            if (wins.back().rows != wins.front().rows)
+                max_ring_bytes = std::max(max_ring_bytes, E->state_row_bytes(l, wins.back().start, wins.back().start + wins.back().rows));
+        }
+        ops.allocator.allocate = [&hk](std::size_t bytes) -> std::byte* {
+            void* ptr = nullptr;
+            hk(hipHostMalloc(&ptr, bytes, hipHostMallocDefault), "window ring pinned slab alloc");
+            return static_cast<std::byte*>(ptr);
+        };
+        ops.allocator.deallocate = [](std::byte* ptr) {
+            if (ptr != nullptr) (void)hipHostFree(ptr);
+        };
+        ops.allocator.min_slab_bytes = max_ring_bytes;
         ring::Stats rs;
         {
             strix::pair::LinkMux mux([host](std::span<const std::byte> d) { host->send(d); },
@@ -571,7 +622,7 @@ int main(int argc, char** argv) try {
             const ring::Link lk{[&mux](std::span<const std::byte> d) { mux.send(0U, d); },
                                 [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
                                 [&mux](const std::string& why) { mux.abort(why); }};
-            rs = ring::prefill(wins, L, rank, identity, lk, ops);
+            rs = ring::prefill(wins, L, rank, identity, lk, ops, 16U);
             mux.close();
         }
         const double ring_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
@@ -619,7 +670,7 @@ int main(int argc, char** argv) try {
     }
     if (split_prefill) {
         namespace layers = strix::pair::layers;
-        const std::uint32_t L = E->config().layers, width = E->prefill_rows();
+        const std::uint32_t L = E->config().layers, width = split_width;
         const auto place = layers::pair_placement(L, std::uint32_t(tp_rank), strix::plan::uniform_rank_cut(L), tp_devices);
         const auto wins = layers::windows(uprompt.size(), width);
         const std::size_t row_bytes = E->hidden_row_bytes();
@@ -696,7 +747,13 @@ int main(int argc, char** argv) try {
             E->import_state(layer, layer + 1U, E->committed(), img.data());
         };
         rops.checksum = [](std::span<const std::byte> img) { return strix::dist::crc32c(img); };
-        const auto rs = layers::share_state(place, first_top, up, down, rops);
+        std::printf("prefill split state: %s, window %u rows\n", duplex_state ? "duplex" : "serial", width);
+        const auto rs = [&] {
+            if (!duplex_state) return layers::share_state(place, first_top, up, down, rops);
+            const strix::dist::PairAbortOnUnwind abort(host, place.stage);
+            return layers::share_state_duplex(place, first_top, peer, rops,
+                [host](auto tx, auto rx) { host->exchange(tx, rx); });
+        }();
         first_top = rs.token;
         const double handoff_at = ms_since_pf();
         std::uint64_t tail_bytes = 0;
@@ -852,13 +909,27 @@ int main(int argc, char** argv) try {
     // clock starts; discarded windows, the committed state is untouched.
     const bool scalar_x = strix::core::dense_iu4::scalar_x();
     HipDenseCosts costs = hip_dense_table_costs(scalar_x);
-    if (chain || (loop_pair && !plan.speculation_off)) {
+    const bool native_pair = tp_rank >= 0 && !loop_pair;
+    const bool room = maxpos - E->committed() >= HipEngine::max_rows();
+    const bool tp_calibrate = native_pair && plan.costs == HipDenseCostMode::calibrated && !plan.speculation_off;
+    if (native_pair) {
+        // Check before entering any optional verify gathers, including when placement kept both ranks local.
+        const std::uint32_t mine = (tp_calibrate ? 1U : 0U) |
+                                   (chain ? 2U : 0U) | (room ? 4U : 0U) | (tp_on ? 8U : 0U) | (scalar_x ? 16U : 0U);
+        std::uint32_t peer = 0;
+        tpg->exchange_control(&mine, &peer, sizeof(mine), control_step++);
+        if (mine != peer) throw strix::pair::ProtocolError("TP ranks disagree on speculation calibration settings");
+    }
+    if (chain || tp_calibrate || (loop_pair && !plan.speculation_off)) {
         const auto tc = std::chrono::steady_clock::now();
-        if (maxpos - E->committed() >= HipEngine::max_rows())
+        if (room) {
             costs = hip_dense_measure_costs(*E, plan.costs, scalar_x, first_top);
+            if (tp_calibrate)
+                costs = hip_dense_tp_agree_costs(costs, scalar_x, [&](double ms) { return tpg->agree_max(ms); });
+        }
         std::printf("spec costs: %s (%s), %.0f ms\n", hip_dense_cost_mode_name(plan.costs),
-                    costs.source == HipDenseCostSource::calibrated ? "measured on this device"
-                    : tp_rank >= 0 && !loop_pair                      ? "table (forced: ranks must agree)"
+                    costs.source == HipDenseCostSource::calibrated ? (native_pair ? "rank maximum" : "measured on this device")
+                    : plan.costs == HipDenseCostMode::table ? "compiled table"
                                                                       : "compiled table, FALLBACK",
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count());
     }

@@ -966,7 +966,7 @@ int main() {
         "qwen-hip: --attention-kv-storage int8 refused: exact requires native KV", "exact");
     rejects([] { (void)parse({"decoder", "m", "1", "--kv", "fp8"}); },
         "qwen-hip: --kv fp8 refused: this engine has no fp8 KV path (supported: bf16|int8; native bf16); "
-        "the HIP 8-bit KV form is --kv int8 (kv-int8-tok-v1)", "fast");
+        "the HIP 8-bit KV form is --kv int8 (kv-int8-tok-v1)", "turbo");
     rejects([] { (void)parse({"decoder", "m", "1", "--kv", "int8", "--attention-kv-storage", "bf16"}); },
         "duplicate attention KV storage option");
     rejects([] { (void)parse({"decoder", "m", "1", "--attention-kv-storage", "bf16", "--kv", "int8"}); },

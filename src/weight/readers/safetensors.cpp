@@ -134,12 +134,22 @@ std::uint64_t safetensors_dtype_bytes(std::string_view dtype) noexcept {
 }
 
 FormatId safetensors_format(std::string_view dtype) noexcept {
-    if(dtype=="F32")return {"plain.f32",1};if(dtype=="F16")return {"plain.f16",1};if(dtype=="BF16")return {"plain.bf16",1};
-    if(dtype=="F64")return {"typed.f64",1};if(dtype=="I8")return {"typed.i8",1};if(dtype=="U8")return {"typed.u8",1};
-    if(dtype=="I16")return {"typed.i16",1};if(dtype=="U16")return {"typed.u16",1};if(dtype=="I32")return {"typed.i32",1};
-    if(dtype=="U32")return {"typed.u32",1};if(dtype=="I64")return {"typed.i64",1};if(dtype=="U64")return {"typed.u64",1};
-    if(dtype=="BOOL")return {"typed.bool8",1};if(dtype=="F8_E4M3" || dtype=="F8_E4M3FN")return {"typed.e4m3fn",1};
+    if(dtype=="F32")return {"plain.f32",1};
+    if(dtype=="F16")return {"plain.f16",1};
+    if(dtype=="BF16")return {"plain.bf16",1};
+    if(dtype=="F64")return {"typed.f64",1};
+    if(dtype=="I8")return {"typed.i8",1};
+    if(dtype=="U8")return {"typed.u8",1};
+    if(dtype=="I16")return {"typed.i16",1};
+    if(dtype=="U16")return {"typed.u16",1};
+    if(dtype=="I32")return {"typed.i32",1};
+    if(dtype=="U32")return {"typed.u32",1};
+    if(dtype=="I64")return {"typed.i64",1};
+    if(dtype=="U64")return {"typed.u64",1};
+    if(dtype=="BOOL")return {"typed.bool8",1};
+    if(dtype=="F8_E4M3" || dtype=="F8_E4M3FN")return {"typed.e4m3fn",1};
     if(dtype=="F8_E8M0")return {"typed.e8m0",1};
-    if(dtype=="F8_E5M2")return {"typed.e5m2",1};return {{},0};
+    if(dtype=="F8_E5M2")return {"typed.e5m2",1};
+    return {{},0};
 }
 }

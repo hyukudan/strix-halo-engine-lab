@@ -126,6 +126,33 @@ Result run(bool fixed, const Node& node, double agreement, std::uint32_t n_token
 }  // namespace
 
 int main() {
+    {
+        q::HipDenseSpecArgs args;
+        using Mode = q::HipDenseCostMode;
+        HC_CHECK(q::hip_dense_tp_cost_mode(args) == Mode::table, "implicit TP table");
+        args.costs_explicit = true;
+        HC_CHECK(q::hip_dense_tp_cost_mode(args) == Mode::calibrated, "explicit TP calibration");
+        args.costs = Mode::learned;
+        bool refused = false;
+        try { (void)q::hip_dense_tp_cost_mode(args); } catch (const std::invalid_argument&) { refused = true; }
+        HC_CHECK(refused, "TP learned refusal");
+
+        const double walls[5] = {2, 4, 3, 6, 9};
+        const auto local = q::hip_dense_calibrated_costs(walls, 100, 50, 25, false);
+        const double peer[] = {0, 3, 3, 5, 7, 8, 2, 1, 2};
+        unsigned calls = 0;
+        const auto agreed = q::hip_dense_tp_agree_costs(local, false, [&](double v) {
+            HC_CHECK(calls < 9U, "extra agreement");
+            return std::max(v, peer[calls++]);
+        });
+        const double expected[] = {3, 4, 5, 7, 9};
+        for (unsigned i = 0; i < 5; ++i) HC_CHECK(agreed.bucket_ms[i] == expected[i], "TP bucket %u", i);
+        HC_CHECK(calls == 9 && agreed.draft_a == 2 && agreed.draft_b == 1 && agreed.catch_up == 2, "TP draft prices");
+        calls = 0;
+        const auto fallback = q::hip_dense_tp_agree_costs(local, false, [&](double) { ++calls; return 1.0; });
+        HC_CHECK(calls == 1 && fallback.source == q::HipDenseCostSource::table &&
+                 fallback.bucket_ms[0] == q::hip_dense_table_costs(false).bucket_ms[0], "peer fallback");
+    }
     // 1. model shape
     for (std::uint32_t r = 1; r <= 16; ++r) {
         const std::uint32_t b = q::hip_dense_row_bucket(r);

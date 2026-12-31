@@ -15,22 +15,30 @@ namespace strix::deepseek41::pair_defaults {
 
 inline constexpr std::array<strix::profile::Lever, 15> profile_table{{
     // The historical bundle and the individual arithmetic switches remain explicit experiments.
-    {"attention_f16wmma", "STRIX_DS41_FAST_ATTN", "", {}, "0", strix::profile::Kind::bit_changing,
-     {}, {true, true, true, true}, "", "0", "explicit FAST attention: 1 FP16 WMMA, 2 BF16 flash WMMA",
-     false, {}, false, {}, {{{"0", "v1"}, {"1", "ds41-attn-f16wmma-v1"}, {"2", "ds41-attn-bf16flash-v1"}}}},
-    {"moe_relaxed", "STRIX_DS41_FAST_MOE", "", {}, "0", strix::profile::Kind::bit_changing,
-     {}, {true, true, true, true}, "", "0", "explicit relaxed routed MoE (qualification in progress)",
-     false, {}, false, {}, {{{"0", "v1"}, {"1", "ds41-moe-relaxed-v1"}}}},
-    {"dense_f16", "STRIX_DS41_FAST_DENSE", "", {}, "0", strix::profile::Kind::bit_changing,
-     {}, {true, true, true, true}, "", "0", "explicit FAST FP16 dense",
-     false, {}, true, {}, {{{"0", "v1"}, {"1", "ds41-dense-f16-v1"}}}},
+    {.name = "attention_f16wmma", .env = "STRIX_DS41_FAST_ATTN", .option = "", .value = {}, .builtin = "0",
+     .kind = strix::profile::Kind::bit_changing, .ready = {}, .runnable = {true, true, true, true}, .target = "", .off = "0",
+     .source = "explicit FAST attention: 1 FP16 WMMA, 2 BF16 flash WMMA",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = false, .same_bits = {},
+     .identity = {{{"0", "v1"}, {"1", "ds41-attn-f16wmma-v1"}, {"2", "ds41-attn-bf16flash-v1"}}}},
+    {.name = "moe_relaxed", .env = "STRIX_DS41_FAST_MOE", .option = "", .value = {}, .builtin = "0",
+     .kind = strix::profile::Kind::bit_changing, .ready = {}, .runnable = {true, true, true, true}, .target = "", .off = "0",
+     .source = "explicit relaxed routed MoE (qualification in progress)",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = false, .same_bits = {},
+     .identity = {{{"0", "v1"}, {"1", "ds41-moe-relaxed-v1"}}}},
+    {.name = "dense_f16", .env = "STRIX_DS41_FAST_DENSE", .option = "", .value = {}, .builtin = "0",
+     .kind = strix::profile::Kind::bit_changing, .ready = {}, .runnable = {true, true, true, true}, .target = "", .off = "0",
+     .source = "explicit FAST FP16 dense",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{"0", "v1"}, {"1", "ds41-dense-f16-v1"}}}},
     {.name = "prompt_q8_f16", .env = "STRIX_DS41_PROMPT_Q8_F16", .option = "", .value = {}, .builtin = "0",
      .kind = strix::profile::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
      .source = "Explicit tiled Q8_0 FP16-operand prompt projections; quality and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "q8-prompt-f16-v1"}}}, .omit_builtin_ladder = true},
-    {"fast_prefill", "STRIX_DS41_FAST_PREFILL", "", {}, "0", strix::profile::Kind::bit_changing,
-     {}, {true, true, true, true}, "", "0", "explicit ds41-fast-pf-v1 bundle (attention, relaxed MoE, dense)",
-     false, {}, true, {}, {{{"0", "v1"}, {"1", "ds41-fast-pf-v1"}}}},
+    {.name = "fast_prefill", .env = "STRIX_DS41_FAST_PREFILL", .option = "", .value = {}, .builtin = "0",
+     .kind = strix::profile::Kind::bit_changing, .ready = {}, .runnable = {true, true, true, true}, .target = "", .off = "0",
+     .source = "explicit ds41-fast-pf-v1 bundle (attention, relaxed MoE, dense)",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{"0", "v1"}, {"1", "ds41-fast-pf-v1"}}}},
     {"dense_min_rows", "STRIX_DS41_FAST_DENSE_MIN_ROWS", "", {}, "128", strix::profile::Kind::bit_changing,
      {}, {true, true, true, true}, "", "", "FAST dense dispatch threshold", false, {}, true, {}, {{{"128", "v1"}}}},
     // One decision for the complete D1 composition, before replay so the replay receipt binds over D1. A benchmark outside the receipt must explicitly
@@ -58,15 +66,21 @@ inline constexpr std::array<strix::profile::Lever, 15> profile_table{{
      "dNLL +0.0010 se 0.0067, flips 0.42 x null). R=256 (explicit only) fails FAST in both bands",
      false, {false, false, false, false}, true, {},
      {{{"0", "v1"}, {"256", "ds41-replay-r256-v1"}, {"512", "ds41-replay-r512-v1"}, {"1024", "ds41-replay-r1024-v1"}}}},
-    {"engram_f16wmma", "STRIX_DS41_FAST_ENGRAM", "", {}, "0", strix::profile::Kind::bit_changing,
-     {}, {true, true, true, true}, "", "0", "explicit FAST FP16 Engram projection",
-     false, {}, true, {}, {{{"0", "v1"}, {"1", "ds41-engram-f16wmma-v1"}}}},
-    {"shared_f16", "STRIX_DS41_FAST_SHARED", "", {}, "0", strix::profile::Kind::bit_changing,
-     {}, {true, true, true, true}, "", "0", "explicit FAST FP16 shared expert",
-     false, {}, true, {}, {{{"0", "v1"}, {"1", "ds41-shared-f16-v1"}}}},
-    {"moe_f16wmma", "STRIX_DS41_FAST_MOE_F16", "", {}, "0", strix::profile::Kind::bit_changing,
-     {}, {true, true, true, true}, "", "0", "explicit FAST FP16 routed MoE down (requires relaxed MoE)",
-     false, {}, true, {}, {{{"0", "v1"}, {"1", "ds41-moe-f16wmma-v1"}}}},
+    {.name = "engram_f16wmma", .env = "STRIX_DS41_FAST_ENGRAM", .option = "", .value = {}, .builtin = "0",
+     .kind = strix::profile::Kind::bit_changing, .ready = {}, .runnable = {true, true, true, true}, .target = "", .off = "0",
+     .source = "explicit FAST FP16 Engram projection",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{"0", "v1"}, {"1", "ds41-engram-f16wmma-v1"}}}},
+    {.name = "shared_f16", .env = "STRIX_DS41_FAST_SHARED", .option = "", .value = {}, .builtin = "0",
+     .kind = strix::profile::Kind::bit_changing, .ready = {}, .runnable = {true, true, true, true}, .target = "", .off = "0",
+     .source = "explicit FAST FP16 shared expert",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{"0", "v1"}, {"1", "ds41-shared-f16-v1"}}}},
+    {.name = "moe_f16wmma", .env = "STRIX_DS41_FAST_MOE_F16", .option = "", .value = {}, .builtin = "0",
+     .kind = strix::profile::Kind::bit_changing, .ready = {}, .runnable = {true, true, true, true}, .target = "", .off = "0",
+     .source = "explicit FAST FP16 routed MoE down (requires relaxed MoE)",
+     .native_option = false, .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
+     .identity = {{{"0", "v1"}, {"1", "ds41-moe-f16wmma-v1"}}}},
     // Prefill only: routed experts as IU4 codes x A4 activations (gguf-iu4-direct-v1; the stored IQ2_XXS / Q2_K weights
     // are decoded inside the product, no pack). No profile selects it: on the pair prefill it is slower than the
     // relaxed MoE it replaces (source below). Explicit STRIX_DS41_FAST_I4=1 displaces the profile-selected relaxed MoE.
@@ -101,6 +115,17 @@ inline constexpr std::string_view kFastGateD1R512 =
     "0.0111 at 32,768, windows en32-a +0.117 / chat32-b +0.126; R=512 there +0.067 / +0.043, R=1,024 +0.0085 / +0.032).";
 inline constexpr strix::profile::FastGate fast_gates[] = {{"d1_prefill", "1", kFastGateD1},
                                                           {"decoder_replay", "512", kFastGateD1R512}};
+
+// Benchmark eligibility only. No timing or quality evidence is implied.
+// On the pair D1 already has a receipt from 4096, only replay needs the trial there.
+struct PendingPrefillBand {
+    unsigned world, first, last;
+};
+inline constexpr PendingPrefillBand pending_d1_r512[] = {
+    {2, 1024, 4095},
+    {2, 4096, 8127},
+    {1, 1024, 8192},
+};
 
 inline constexpr strix::profile::LadderRow ladder_rows[] = {
     // Band receipts (bind_band_receipts per request): the complete D1 composition (FAST) and, on top of it, the bounded

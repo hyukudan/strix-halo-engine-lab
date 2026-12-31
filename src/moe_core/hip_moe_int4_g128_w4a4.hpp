@@ -57,8 +57,9 @@ namespace g128 = ::strix::weight::int4_g128;
 
 inline constexpr const char* kContractIdentity = "moe-int4-g128-w4a4-iu4-s64-v1";
 inline constexpr unsigned kBlock = rot::kBlock;                    // 128
-inline constexpr unsigned kGroupA = rot::kGroupA;                  // 32
-inline constexpr unsigned kGroupsPerBlock = rot::kGroupsPerBlock;  // 4
+// This separate G128 image always stores 16 bytes per activation group.
+inline constexpr unsigned kGroupA = 32U;
+inline constexpr unsigned kGroupsPerBlock = kBlock / kGroupA;
 inline constexpr unsigned kTileCols = 16U;                         // WMMA N-tile width
 inline constexpr unsigned kBatchCap = 64U;                         // 4 x 16-row WMMA sub-batches
 inline constexpr unsigned kPhaseBlocks = 8U;                       // 8 x 128 = 1024/phase (36.25-36.50 KiB LDS -> 3 WGs/WGP = 12 w/SIMD, <=120 VGPRs, 0 spills)
@@ -1925,7 +1926,7 @@ void row_mask_tiles_range(
 
 // Multi-row union (R>=2) W4A8 decode GEMV directly from W4A4Matrix (reads each unique expert ONCE per <=8-row chunk).
 // Bit-identical (0 ULP) to gemv_w4a8_single_kernel for every (row, slot, col).
-template <unsigned Waves, bool IsProject, class Plan>
+template <unsigned Waves, bool IsProject, class Plan, unsigned ChunkRows = kDecodeChunkRows>
 __global__ __launch_bounds__(32U * Waves) void gemv_w4a8_union_kernel(
     W4A4Matrix m0,
     W4A4Matrix m1,
@@ -1949,9 +1950,9 @@ __global__ __launch_bounds__(32U * Waves) void gemv_w4a8_union_kernel(
         return;
     }
 
-    __shared__ __attribute__((aligned(16))) int s_codes[kDecodeChunkRows][kDecodeStageBlocks * kGroupsPerBlock][8U];
-    __shared__ float s_deltas[kDecodeChunkRows][kDecodeStageBlocks * kGroupsPerBlock];
-    __shared__ int s_sums[kDecodeChunkRows][kDecodeStageBlocks * kGroupsPerBlock];
+    __shared__ __attribute__((aligned(16))) int s_codes[ChunkRows][kDecodeStageBlocks * kGroupsPerBlock][8U];
+    __shared__ float s_deltas[ChunkRows][kDecodeStageBlocks * kGroupsPerBlock];
+    __shared__ int s_sums[ChunkRows][kDecodeStageBlocks * kGroupsPerBlock];
 
     const unsigned lane = threadIdx.x & 31U;
     const unsigned wave = threadIdx.x >> 5U;
@@ -1970,10 +1971,10 @@ __global__ __launch_bounds__(32U * Waves) void gemv_w4a8_union_kernel(
 
     unsigned job = 0U;
     while (job < tile.count) {
-        unsigned chunk_rows[kDecodeChunkRows];
-        unsigned chunk_slots[kDecodeChunkRows];
+        unsigned chunk_rows[ChunkRows];
+        unsigned chunk_slots[ChunkRows];
         unsigned chunk_n = 0U;
-        while (job < tile.count && chunk_n < kDecodeChunkRows) {
+        while (job < tile.count && chunk_n < ChunkRows) {
             unsigned r = 0U, sl = 0U;
             if (tile.assignment(job++, r, sl)) {
                 chunk_rows[chunk_n] = r;
@@ -1983,9 +1984,9 @@ __global__ __launch_bounds__(32U * Waves) void gemv_w4a8_union_kernel(
         }
         if (chunk_n == 0U) break;
 
-        float acc[kDecodeChunkRows];
+        float acc[ChunkRows];
 #pragma unroll
-        for (unsigned c = 0U; c < kDecodeChunkRows; ++c) acc[c] = 0.0F;
+        for (unsigned c = 0U; c < ChunkRows; ++c) acc[c] = 0.0F;
 
 #pragma unroll 1
         for (unsigned b0 = 0U; b0 < blocks; b0 += kDecodeStageBlocks) {
@@ -2017,7 +2018,7 @@ __global__ __launch_bounds__(32U * Waves) void gemv_w4a8_union_kernel(
                 const unsigned lg0 = lb * kGroupsPerBlock + h;
                 const unsigned lg1 = lb * kGroupsPerBlock + 2U + h;
 #pragma unroll
-                for (unsigned c = 0U; c < kDecodeChunkRows; ++c) {
+                for (unsigned c = 0U; c < ChunkRows; ++c) {
                     if (c >= chunk_n) break;
                     const int d0 = dot_w4a8_group_unpacked(u0e, u0o, s_codes[c][lg0]);
                     const int d1 = dot_w4a8_group_unpacked(u1e, u1o, s_codes[c][lg1]);
@@ -2442,7 +2443,9 @@ struct DecodeUnionArgs {
 // Executes multi-row union (R>=1) routed MoE decode/verify directly from W4A4ExpertBank (HIP-graph-capturable, 5 launches).
 // Bit-identical (0 ULP) to calling enqueue_decode_w4a8_row() for each row independently, both unsharded and under
 // EP2 expert-range sharding (`args.expert_range.active()`).
-inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStream_t stream) {
+template <unsigned ChunkRows>
+inline hipError_t enqueue_decode_w4a8_union_impl(const DecodeUnionArgs& args, hipStream_t stream) {
+    static_assert(ChunkRows == 4U || ChunkRows == kDecodeChunkRows);
     namespace grouped = ::strix::moe_core::expert_batch_decode;
     if (!args.bank || !args.input || !args.routes || !args.pout || !args.rawdots || !args.plan_buf ||
         !args.gate_status || !args.tok_a8.codes || !args.tok_a8.deltas || !args.tok_a8.sums ||
@@ -2528,12 +2531,12 @@ inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStre
     constexpr unsigned kWaves = 2U;
     constexpr unsigned kColsPerCta = kWaves * kTileCols;  // 32
     if (args.compact_plan) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, true, grouped::CompactOutput>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, true, grouped::CompactOutput, ChunkRows>),
                              dim3(bank.inter / kColsPerCta, 2U, tiles), dim3(32U * kWaves), 0, stream,
                              bank.gate, bank.up, compact_out, args.tok_a8, args.pout, args.gate_status,
                              bank.experts, args.top_k, bank.inter, bank.hidden);
     } else {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, true, const grouped::row_mask::Plan*>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, true, const grouped::row_mask::Plan*, ChunkRows>),
                              dim3(bank.inter / kColsPerCta, 2U, tiles), dim3(32U * kWaves), 0, stream,
                              bank.gate, bank.up, static_cast<const grouped::row_mask::Plan*>(mask_plan),
                              args.tok_a8, args.pout, args.gate_status, bank.experts, args.top_k, bank.inter, bank.hidden);
@@ -2570,17 +2573,24 @@ inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStre
     if ((e = hipGetLastError()) != hipSuccess) return e;
 
     if (args.compact_plan) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, false, grouped::CompactOutput>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, false, grouped::CompactOutput, ChunkRows>),
                              dim3(bank.hidden / kColsPerCta, tiles), dim3(32U * kWaves), 0, stream,
                              bank.down, bank.down, compact_out, args.inner_a8, args.rawdots, down_status,
                              bank.experts, args.top_k, bank.hidden, bank.inter);
     } else {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, false, const grouped::row_mask::Plan*>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, false, const grouped::row_mask::Plan*, ChunkRows>),
                              dim3(bank.hidden / kColsPerCta, tiles), dim3(32U * kWaves), 0, stream,
                              bank.down, bank.down, static_cast<const grouped::row_mask::Plan*>(mask_plan),
                              args.inner_a8, args.rawdots, down_status, bank.experts, args.top_k, bank.hidden, bank.inter);
     }
     return hipGetLastError();
+}
+
+inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStream_t stream) {
+    // Only the assignment capacity changes. Each output keeps its K traversal and lane reduction.
+    static const bool chunk4 = ::strix::envcfg::flag("STRIX_HY4_W4A8_CHUNK4", false);
+    if (chunk4 && args.rows <= 4U) return enqueue_decode_w4a8_union_impl<4U>(args, stream);
+    return enqueue_decode_w4a8_union_impl<kDecodeChunkRows>(args, stream);
 }
 
 #endif  // defined(__HIPCC__)

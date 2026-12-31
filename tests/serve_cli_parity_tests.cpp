@@ -298,7 +298,7 @@ void qwen27() {
               plan("draft.gguf", "0", complete).speculation_off && plan("none", nullptr, complete).speculation_off,
               "Qwen 27B: an explicit or environment opt-out disables lookup and MTP");
     }
-    // Full-attention decode on the shared prepared BF16 core: the CLI (decode / spec under the implicit FAST preset,
+    // Full-attention decode on the shared prepared BF16 core: the CLI (decode / spec with FAST,
     // cohort without a profile) and the HTTP server (no profile) resolve STRIX_QWEN35_DECODE_ATTN_CORE through the same
     // shared lever row; only an explicit EXACT / quality CLI profile refuses it.
     for (const char* raw : {static_cast<const char*>(nullptr), "0", "1", "true"}) {
@@ -315,8 +315,8 @@ void qwen27() {
             return {{{std::string(q::decode_attn_core::kEnv), r.admission.on ? "1" : "0"}}};
         };
         gate_request_levers("qwen27", levers(cli), levers(server));
-        const bool on = raw && std::string_view(raw) == "1";
-        check(cli.admission.on == on && server.admission.on == on, "Qwen decode attention core: only \"1\" turns it on");
+        const bool on = raw && (std::string_view(raw) == "1" || std::string_view(raw) == "true");
+        check(cli.admission.on == on && server.admission.on == on, "Qwen decode attention core: 1 and true turn it on");
         const auto exact = q::decode_attn_core::resolve_entry(strix::profile::Name::standard, env);
         check(!exact.admission.on && (exact.admission.refused != nullptr) == on,
               "Qwen decode attention core: EXACT stays on dense_decode (refused when requested)");
@@ -441,8 +441,8 @@ void glm() {
         const auto cli = rd::resolve(rd::scan(rd::with_model_preset(cli_args, none)), none, facts);
         const auto server = rd::resolve_serve(rd::with_model_preset(profile_request, none), !opt_out, none, facts);
         if (*profile == '\0')
-            check(cli.product->profile == strix::profile::Name::fast && server.product->profile == strix::profile::Name::fast,
-                  "GLM rank and serve apply the FAST preset when no tier is given");
+            check(cli.product->profile == strix::profile::Name::turbo && server.product->profile == strix::profile::Name::turbo,
+                  "GLM rank and serve apply the TURBO preset when no tier is given");
         const std::string expected = complete && !opt_out ? "1" : "0";
         check(cli.mtp_spec.value == expected && server.mtp_spec.value == expected &&
               cli.mtp.value == expected && server.mtp.value == expected && server.prefill == "gemv",

@@ -7,7 +7,6 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/moe/declared_exp.hpp"
 #include <hip/hip_runtime.h>
-#include <type_traits>
 
 namespace strix::moe_core::split_trellis {
 

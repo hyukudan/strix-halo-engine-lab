@@ -582,6 +582,11 @@ int main(int argc, char** argv) {
     mixed.cfg.rope_pairing = C::RopePairing::half;
     mixed.cfg.full_attention_layers = {false, true, false};
     cases.push_back(mixed);
+    Case d128{"d128-rms-swiglu-rope", tower(256, 2, 512, C::Norm::rmsnorm, C::Mlp::swiglu, C::Pos::rope2d, 14), 10, 10, 1, false};
+    d128.cfg.embed_norm = true;
+    d128.cfg.qkv_bias = d128.cfg.out_bias = d128.cfg.patch_bias = false;
+    d128.cfg.rope_pairing = C::RopePairing::adjacent;
+    cases.push_back(d128);
     if (forms) {
         try {
             // The split operand on every shape of the store (remainder tiles, tiled attention, clamp, gate order).

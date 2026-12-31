@@ -2,7 +2,7 @@
 // Contract dense-iu4a4-rot-v1: the rotated W4A4 class of the shared dense tall GEMM on integer WMMA (IU4 x IU4).
 // y[m][n] = sum_k x[m][k] w[n][k] is computed as (R x)[m] . (W R)[n] with R = H128 / sqrt(128) (a4_tiles::fwht128:
 // symmetric, orthogonal, block diagonal over 128 inputs), both operands quantised to int4 codes in [-7, 7]:
-//   Activations, per row m, groups of kGroupA = 32 rotated inputs:
+//   Activations, per row m, groups of kGroupA (32 or 64) rotated inputs:
 //     amax_g = max |y| over the group; amax_m = max_g amax_g; base_m = amax_m / (7 * kUMax) (FP32);
 //     u_g = 1 for amax_g == 0, else min(kUMax, max(1, ceil(amax_g / (7 * base_m)))) (an INTEGER relative scale);
 //     step_g = base_m * u_g; code = a4_code_f(y, step_g) (rint, clamp +-7, NaN -> 0).
@@ -27,7 +27,7 @@
 //     per block b: t = lead_b * C_before_b + sum_{g in b} e_g * C_after_g, where e_g = u_g - u_{g+1} (u past the
 //     block's last group = 0) and lead_b = -u_{first group of b}. By Abel summation t = sum_{g in b} u_g * P_g exactly
 //     (P_g = the group's integer dot), so the per-A-group scale costs one integer multiply-add per output element and
-//     no conversion. |t| <= 4 * 32 * 56 * kUMax < 2^24, so float(t) is exact;
+//     no conversion. |t| <= kBlock * 56 * kUMax < 2^24, so float(t) is exact;
 //     acc = fmaf(float(t), wstep[n][b], acc) in ascending b; y = acc * base_m.
 // Why this form (wave4 sd_i4 STATE (4)): with FP group scales every A group pays convert + scale product + FMA per
 // output element (measured 65 TOPS of 109 at a g32); here an A group pays 1 VALU op per element and a W block 2.
@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 #if defined(__HIPCC__)
 #define STRIX_ROT_HD __host__ __device__
@@ -47,15 +48,38 @@
 
 namespace strix::core::iu4a4_rot {
 inline constexpr const char* kIdentity = "dense-iu4a4-rot-v1";
-// Weight image rule (see the contract above): `amax` = v1 (the default of every binder), `mse_clip` = v2.
+// Weight image rule: amax = v1 (default), mse_clip = v2, mse_s16 = v3.
 enum class WeightRule : std::uint8_t { amax = 1, mse_clip = 2, mse_s16 = 3 };
 inline constexpr const char* identity(WeightRule rule) {
     return rule == WeightRule::mse_s16 ? "dense-iu4a4-rot-v3" : rule == WeightRule::mse_clip ? "dense-iu4a4-rot-v2" : kIdentity;
 }
+inline constexpr const char* identity_for_group(unsigned group_a, WeightRule rule = WeightRule::amax) noexcept {
+    if (group_a == 64U) {
+        return rule == WeightRule::mse_s16 ? "dense-iu4a4-rot-v3-g64"
+             : rule == WeightRule::mse_clip ? "dense-iu4a4-rot-v2-g64"
+                                            : "dense-iu4a4-rot-v1-g64";
+    }
+    return identity(rule);
+}
+// Opus S1 selective GROUP64 policy: use G64 + 0.9 activation clip everywhere except
+// ffn_down_shexp.weight and ffn_down.weight (which stay on G32 with unclipped 1.0f).
+inline constexpr float kS1Clip = 0.9f;
+[[nodiscard]] inline constexpr bool iu4a4_s1_uses_group64(std::string_view tensor_name) noexcept {
+    return !tensor_name.ends_with("ffn_down_shexp.weight") && !tensor_name.ends_with("ffn_down.weight");
+}
+[[nodiscard]] inline constexpr unsigned iu4a4_s1_group_a(std::string_view tensor_name) noexcept {
+    return iu4a4_s1_uses_group64(tensor_name) ? 64U : 32U;
+}
+[[nodiscard]] inline constexpr float iu4a4_s1_clip(std::string_view tensor_name) noexcept {
+    return iu4a4_s1_uses_group64(tensor_name) ? kS1Clip : 1.0f;
+}
 // Lowest weight code of a rule's image: -8 for the 16-level rule (v3), -7 otherwise.
 inline constexpr int weight_code_min(WeightRule rule) { return rule == WeightRule::mse_s16 ? -8 : -7; }
 inline constexpr unsigned kBlock = 128;   // Hadamard block = weight group
-inline constexpr unsigned kGroupA = 32;   // activation group
+#ifndef STRIX_HIP_IU4A4_GROUP64
+#define STRIX_HIP_IU4A4_GROUP64 0
+#endif
+inline constexpr unsigned kGroupA = STRIX_HIP_IU4A4_GROUP64 ? 64U : 32U;
 inline constexpr unsigned kGroupsPerBlock = kBlock / kGroupA;
 inline constexpr int kUMax = 255;
 inline constexpr unsigned kMaxInputs = 131072;  // keeps |C| < 2^23 (a signed 24-bit multiply operand)
@@ -67,11 +91,14 @@ static_assert(std::int64_t{kMaxInputs} * 56 < (std::int64_t{1} << 23), "cumulati
 static_assert(std::int64_t{kBlock} * 56 * kUMax < (std::int64_t{1} << 24), "a block's t must convert to FP32 exactly");
 
 // Activation side, one row of `in` inputs (in % kBlock == 0, in <= kMaxInputs). `y` holds the row and is rotated in
-// place; codes[in], u[in / kGroupA]. Returns base_m.
-STRIX_ROT_HD inline float quantise_row(float* y, unsigned in, std::int8_t* codes, std::uint8_t* u) {
+// place; codes[in], u[in / GroupA]. Returns base_m. `clip` scales only the group amax (row base is unchanged);
+// default 1.0f preserves contract v1 exactly, 0.9f implements Opus S1 clipping on G64 layers.
+template <unsigned GroupA = kGroupA>
+STRIX_ROT_HD inline float quantise_row(float* y, unsigned in, std::int8_t* codes, std::uint8_t* u, float clip = 1.0f) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
     float amax_m = 0.0f, bad = 0.0f;
     bool finite = true;
     for (unsigned b = 0; b < in; b += kBlock) a4_tiles::fwht128(y + b);
@@ -85,33 +112,41 @@ STRIX_ROT_HD inline float quantise_row(float* y, unsigned in, std::int8_t* codes
         }
     }
     const float base = finite ? amax_m / (7.0f * static_cast<float>(kUMax)) : bad;
-    for (unsigned g = 0; g < in / kGroupA; ++g) {
-        const float* v = y + g * kGroupA;
+    for (unsigned g = 0; g < in / GroupA; ++g) {
+        const float* v = y + g * GroupA;
         float amax = 0.0f;
-        for (unsigned i = 0; i < kGroupA; ++i) amax = a4_tiles::fabs_(v[i]) > amax ? a4_tiles::fabs_(v[i]) : amax;
+        for (unsigned i = 0; i < GroupA; ++i) amax = a4_tiles::fabs_(v[i]) > amax ? a4_tiles::fabs_(v[i]) : amax;
+        const float eff_amax = (clip == 1.0f) ? amax : (amax * clip);
         int ug = 1;
-        if (finite && base > 0.0f && amax > 0.0f) {
-            const float q = amax / (7.0f * base);
+        if (finite && base > 0.0f && eff_amax > 0.0f) {
+            const float q = eff_amax / (7.0f * base);
             ug = q >= static_cast<float>(kUMax) ? kUMax : static_cast<int>(::ceilf(q));
             ug = ug < 1 ? 1 : ug;
         }
         u[g] = static_cast<std::uint8_t>(ug);
         const float step = base * static_cast<float>(ug);
-        for (unsigned i = 0; i < kGroupA; ++i)
-            codes[g * kGroupA + i] = static_cast<std::int8_t>(finite && base > 0.0f ? integer_math::a4_code_f(v[i], step) : 0);
+        for (unsigned i = 0; i < GroupA; ++i)
+            codes[g * GroupA + i] = static_cast<std::int8_t>(finite && base > 0.0f ? integer_math::a4_code_f(v[i], step) : 0);
     }
     return base;
 }
 
-// Abel coefficients of one block of row m: e[0..3] and lead (see the header).
-struct BlockCoef {
-    int e[kGroupsPerBlock];
+// Abel coefficients of one block of row m: e[0..kGroups-1] and lead (see the header).
+template <unsigned GroupA = kGroupA>
+struct BlockCoefT {
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
+    static constexpr unsigned kGroups = kBlock / GroupA;
+    int e[kGroups];
     int lead;
 };
-STRIX_ROT_HD inline BlockCoef block_coef(const std::uint8_t* u_block) {
-    BlockCoef c{};
-    for (unsigned g = 0; g < kGroupsPerBlock; ++g)
-        c.e[g] = int(u_block[g]) - (g + 1U < kGroupsPerBlock ? int(u_block[g + 1U]) : 0);
+using BlockCoef = BlockCoefT<kGroupA>;
+template <unsigned GroupA = kGroupA>
+STRIX_ROT_HD inline BlockCoefT<GroupA> block_coef(const std::uint8_t* u_block) {
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
+    constexpr unsigned kGroups = kBlock / GroupA;
+    BlockCoefT<GroupA> c{};
+    for (unsigned g = 0; g < kGroups; ++g)
+        c.e[g] = int(u_block[g]) - (g + 1U < kGroups ? int(u_block[g + 1U]) : 0);
     c.lead = -int(u_block[0]);
     return c;
 }
@@ -214,8 +249,19 @@ STRIX_ROT_HD inline float pick_step(float amax, const float* err, WeightRule rul
     }
     return step;
 }
+STRIX_ROT_HD inline float scaled_candidate(float amax, unsigned c, WeightRule rule, int exponent) {
+    float s = weight_candidate(amax, c, rule);
+    // Score the step that can actually be stored, in the scaled block's units.
+    if (exponent < 0) {
+        s = ::scalbnf(::scalbnf(s, exponent), -exponent);
+    } else if (exponent > 0) {
+        const float limit = ::scalbnf(0x1.fffffep127f, -exponent);
+        if (a4_tiles::fabs_(s) > limit) s = ::copysignf(limit, s);
+    }
+    return s;
+}
 // The step of one rotated block under `rule` (contract above): amax / 7, or the least-error clip candidate.
-STRIX_ROT_HD inline float weight_step(const float (&v)[kBlock], WeightRule rule) {
+STRIX_ROT_HD inline float weight_step_scaled(const float (&v)[kBlock], WeightRule rule, int exponent) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -225,7 +271,7 @@ STRIX_ROT_HD inline float weight_step(const float (&v)[kBlock], WeightRule rule)
     if (rule == WeightRule::amax) return step;
     float best = 0.0f;
     for (unsigned c = 0; c < weight_candidates(rule); ++c) {
-        const float s = weight_candidate(amax, c, rule);
+        const float s = scaled_candidate(amax, c, rule, exponent);
         float err = 0.0f;
         for (unsigned i = 0; i < kBlock; ++i) {
             const float d = v[i] - s * static_cast<float>(weight_code(v[i], s, rule));
@@ -238,21 +284,125 @@ STRIX_ROT_HD inline float weight_step(const float (&v)[kBlock], WeightRule rule)
     }
     return step;
 }
+STRIX_ROT_HD inline float weight_step(const float (&v)[kBlock], WeightRule rule) {
+    return weight_step_scaled(v, rule, 0);
+}
 template <class Value>
 STRIX_ROT_HD inline float requantise_values(const Value& value, unsigned b, unsigned n, unsigned outputs, std::uint8_t* dst,
-                                            WeightRule rule = WeightRule::amax) {
+                                            WeightRule rule = WeightRule::amax, int exponent = 0) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
     float v[kBlock];
     for (unsigned i = 0; i < kBlock; ++i) v[i] = value(i);
     a4_tiles::fwht128(v);
-    const float step = weight_step(v, rule);
+    const float step = weight_step_scaled(v, rule, exponent);
     for (unsigned i = 0; i < kBlock; ++i) put_code(dst, b * kBlock + i, n, outputs, weight_code(v[i], step, rule));
-    return step;
+    return exponent == 0 ? step : ::scalbnf(step, exponent);
+}
+#if defined(__HIPCC__)
+// Explicit destination for a complete 16-lane group. Pointer destinations retain
+// the scalar contract, including callers outside the dense launch.
+struct WavePack {
+    std::uint8_t* codes;
+    static constexpr unsigned lanes = 16;
+};
+
+template <class Value>
+__device__ inline float requantise_values(const Value& value, unsigned b, unsigned n, unsigned outputs, WavePack dst,
+                                          WeightRule rule = WeightRule::amax, int exponent = 0) {
+#pragma clang fp contract(off)
+    constexpr unsigned lanes = WavePack::lanes;
+    const unsigned lane = threadIdx.x % lanes;
+    float v[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8; ++j) v[j] = value(lane * 8 + j);
+    a4_tiles::Emu<32U, true>::fwht(v);
+    float peak = 0.0f;
+#pragma unroll
+    for (float x : v) {
+        const float mag = a4_tiles::fabs_(x);
+        if (mag > peak) peak = mag;
+    }
+#pragma unroll
+    for (int d = 1; d < 16; d *= 2) {
+        const float other = __shfl_xor(peak, d, 16);
+        if (other > peak) peak = other;
+    }
+    float step = integer_math::a4_step_f(peak);
+    if (rule != WeightRule::amax) {
+        // Parallelise candidates, never the ordered FP32 error sum. All lanes
+        // participate in broadcasts even in the final partial candidate batch.
+        const unsigned count = weight_candidates(rule);
+        float best = 0.0f;
+        for (unsigned base = 0; base < count; base += lanes) {
+            const unsigned c = base + lane;
+            const float s = scaled_candidate(peak, c < count ? c : 0U, rule, exponent);
+            float err = 0.0f;
+            for (int owner = 0; owner < 16; ++owner) {
+#pragma unroll
+                for (float x : v) {
+                    const float y = __shfl(x, owner, 16);
+                    const float delta = y - s * static_cast<float>(weight_code(y, s, rule));
+                    err += delta * delta;
+                }
+            }
+            for (unsigned j = 0; j < lanes && base + j < count; ++j) {
+                const float score = __shfl(err, static_cast<int>(j), 16);
+                const float candidate = __shfl(s, static_cast<int>(j), 16);
+                if (base + j == 0 || score < best) {
+                    best = score;
+                    step = candidate;
+                }
+            }
+        }
+    }
+    auto* out = dst.codes + pack_byte(b * kBlock + lane * 8, n, outputs);
+#pragma unroll
+    for (unsigned j = 0; j < 8; j += 2) {
+        const unsigned lo = static_cast<unsigned>(weight_code(v[j], step, rule)) & 15U;
+        const unsigned hi = static_cast<unsigned>(weight_code(v[j + 1], step, rule)) & 15U;
+        out[j / 2] = static_cast<std::uint8_t>(lo | (hi << 4));
+    }
+    return exponent == 0 ? step : ::scalbnf(step, exponent);
+}
+#endif
+// src points at one BF16 block, b and n address its destination. Bypass the lossy g64 image.
+// For v3 only, move extreme blocks by an exact power of two before the butterfly and error
+// sum. Restore the exponent on the winning step, saturating if even the step exceeds FP32.
+STRIX_ROT_HD inline float requantise_bf16(const std::uint16_t* src, unsigned b, unsigned n, unsigned outputs,
+                                         auto dst, WeightRule rule = WeightRule::amax) {
+    const auto value = [src](unsigned i) { return onfly::bf16_bits_to_f32(src[i]); };
+    if (rule != WeightRule::mse_s16) return requantise_values(value, b, n, outputs, dst, rule);
+
+    unsigned peak = 0;
+    for (unsigned i = 0; i < kBlock; ++i) {
+        const unsigned mag = src[i] & 0x7fffU;
+        if (mag > peak) peak = mag;
+    }
+    // Keep zero (unit step), ordinary blocks and the existing nonfinite policy unchanged.
+    const int exponent = static_cast<int>(peak >> 7U) - 127;
+    if (peak == 0U || exponent == 128 || (exponent >= -48 && exponent <= 48))
+        return requantise_values(value, b, n, outputs, dst, rule);
+
+    const auto scaled = [&](unsigned i) { return ::scalbnf(value(i), -exponent); };
+    return requantise_values(scaled, b, n, outputs, dst, rule, exponent);
+}
+STRIX_ROT_HD inline float row_major_g64_value(const std::uint8_t* codes, const std::uint16_t* scales,
+                                               std::size_t k) {
+    const unsigned v = (codes[k / 2U] >> (4U * (k & 1U))) & 15U;
+    const int q = v < 8U ? int(v) : int(v) - 16;
+    return static_cast<float>(q) * onfly::f16_bits_to_f32(scales[k / 64U]);
+}
+STRIX_ROT_HD inline float requantise_row_major_g64(const std::uint8_t* codes, const std::uint16_t* scales, unsigned in,
+                                                  unsigned outputs, unsigned col, unsigned b, auto dst) {
+    const auto value = [&](unsigned i) {
+        return row_major_g64_value(codes, scales, std::size_t(col) * in + b * kBlock + i);
+    };
+    return requantise_values(value, b, col, outputs, dst);
 }
 STRIX_ROT_HD inline float requantise_codes(const std::uint8_t* src, const std::uint16_t* src_scales, unsigned in, unsigned outputs,
-                                          unsigned n, unsigned b, std::uint8_t* dst, WeightRule rule = WeightRule::amax) {
+                                          unsigned n, unsigned b, auto dst, WeightRule rule = WeightRule::amax) {
     const auto value = [&](unsigned i) {
         const unsigned k = b * kBlock + i;
         const float s = onfly::f16_bits_to_f32(src_scales[std::size_t(n) * (in / 64U) + k / 64U]);
@@ -267,19 +417,22 @@ STRIX_ROT_HD inline void requantise_block(const std::uint8_t* src, const std::ui
 }
 
 // The bit-defined dot of one output (row codes/u/base, rotated column n of the requantised pack).
+template <unsigned GroupA = kGroupA>
 STRIX_ROT_HD inline float dot(const std::int8_t* acodes, const std::uint8_t* u, float base, const std::uint8_t* wpack,
                              const float* wstep, unsigned in, unsigned outputs, unsigned n) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+    static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
+    constexpr unsigned kGroups = kBlock / GroupA;
     std::int32_t c = 0;
     float acc = 0.0f;
     for (unsigned b = 0; b < in / kBlock; ++b) {
-        const BlockCoef bc = block_coef(u + b * kGroupsPerBlock);
+        const BlockCoefT<GroupA> bc = block_coef<GroupA>(u + b * kGroups);
         std::int32_t t = bc.lead * c;
-        for (unsigned g = 0; g < kGroupsPerBlock; ++g) {
-            for (unsigned i = 0; i < kGroupA; ++i) {
-                const unsigned k = b * kBlock + g * kGroupA + i;
+        for (unsigned g = 0; g < kGroups; ++g) {
+            for (unsigned i = 0; i < GroupA; ++i) {
+                const unsigned k = b * kBlock + g * GroupA + i;
                 c += int(acodes[k]) * pack_code(wpack, k, n, outputs);
             }
             t += bc.e[g] * c;

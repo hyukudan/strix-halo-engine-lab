@@ -18,7 +18,7 @@ void checked(hipError_t error) {
 struct GemmaWeightSource {
     LinearView view;
 
-    __device__ float requantise(unsigned column, unsigned block, unsigned outputs, std::uint8_t* codes) const {
+    __device__ float requantise(unsigned column, unsigned block, unsigned outputs, auto codes) const {
         const auto first = block * core::iu4a4_rot::kBlock;
         const auto value = [&](unsigned k) { return gpu::coefficient(view, column, first + k); };
         return core::iu4a4_rot::requantise_values(value, block, column, outputs, codes);

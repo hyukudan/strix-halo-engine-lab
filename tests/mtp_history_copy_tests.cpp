@@ -116,6 +116,40 @@ void check_lookup() {
     check(expired, 8U, 4U, {});
 }
 
+void check_continuations() {
+    constexpr std::array anchor{1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+    constexpr std::array tail{21U, 22U, 23U, 24U, 25U};
+    for (unsigned k = 1; k <= tail.size(); ++k) {
+        for (unsigned available = 0; available <= k; ++available) {
+            HistoryCopyRing ring;
+            // The first continuation starts in the last physical slot.
+            for (unsigned i = 0; i < history_copy_capacity - anchor.size() - 1U; ++i)
+                ring.append(0U);
+            ring.append(anchor);
+            ring.append(std::span(tail).first(available));
+            ring.append(std::span(anchor).first(7));
+            require(!host_proposal(ring, 99U, k).count, "anchor miss");
+            const auto draft = host_proposal(ring, 8U, k);
+            require(draft.count == available &&
+                std::equal(draft.tokens, draft.tokens + draft.count, tail.begin()), "wrapped source EOF");
+            if (available != k) continue;
+
+            for (unsigned reject = 0; reject < k; ++reject) {
+                auto target = tail;
+                target[reject] = 99U;
+                const auto accepted = strix::spec::greedy_matching_prefix(
+                    std::span(draft.tokens).first(k), target);
+                auto committed = ring;
+                committed.append(8U);
+                committed.append(std::span(draft.tokens).first(accepted));
+                require(accepted == reject && committed.first == ring.first + 1U + reject &&
+                    committed.at(committed.size - 1U) == (reject ? tail[reject - 1U] : 8U),
+                    "rejected suffix and pending correction stay outside history");
+            }
+        }
+    }
+}
+
 void check_seed(std::uint32_t seed) {
     std::mt19937 random(seed);
     std::array<std::uint32_t, 24> cell{};
@@ -211,6 +245,7 @@ void check_admission_and_cancel() {
 } // namespace
 
 int main() try {
+    check_continuations();
     check_lookup();
     check_host_equals_reduction();
     check_admission_and_cancel();

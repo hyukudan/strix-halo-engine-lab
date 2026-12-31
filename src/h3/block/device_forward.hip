@@ -5,6 +5,9 @@
 #include <hip/hip_runtime.h>  // first: the device builtins used by the gemm reference header
 
 #include "h3/block/device_forward.hpp"
+#include "h3/block/accel_run.hpp"
+#include "h3/block/block_telemetry.hpp"
+#include <new>
 
 #include <algorithm>
 #include <chrono>
@@ -16,8 +19,11 @@
 #include "h3/block/glue.hpp"
 #include "h3/block/weights_device.hpp"
 #include "h3/gemm/api.hpp"
+#include "strix/env_flags.hpp"
 #include "core/bf16_wmma_rows.hpp"
 #include "h3/gemm/ref.hpp"
+#include "h3/block/graph_replay_bind.hpp"
+#include "h3/block/image_euler.hpp"
 #include "h3/levers/fbc/fbc.hpp"
 #include "h3/levers/lora/turbo.hpp"
 
@@ -50,7 +56,7 @@ public:
     }
     DevBuf(const DevBuf&) = delete;
     DevBuf& operator=(const DevBuf&) = delete;
-    DevBuf(DevBuf&& o) noexcept : p_(o.p_), n_(o.n_) {
+    DevBuf(DevBuf&& o) noexcept : p_(o.p_), n_(o.n_), generation_(o.generation_) {
         o.p_ = nullptr;
         o.n_ = 0;
     }
@@ -59,6 +65,7 @@ public:
             if (p_) static_cast<void>(hipFree(p_));
             p_ = o.p_;
             n_ = o.n_;
+            generation_ = o.generation_;
             o.p_ = nullptr;
             o.n_ = 0;
         }
@@ -70,12 +77,17 @@ public:
         p_ = nullptr;
         hip_check(hipMalloc(&p_, bytes ? bytes : 16), "hipMalloc");
         n_ = bytes;
+        generation_ = allocation_generation();
+    }
+    graph::Buffer binding() const {
+        return {reinterpret_cast<std::uintptr_t>(p_), n_, generation_};
     }
     template <class T> T* as() const { return static_cast<T*>(p_); }
 
 private:
     void* p_ = nullptr;
     std::size_t n_ = 0;
+    std::uint64_t generation_ = 0;
 };
 
 // Uploads complete before returning (the host vectors may be temporaries).
@@ -165,6 +177,7 @@ struct GemmDeviceLinear::Impl {
         bool fc1_fused = false;  // fc1 permuted for the SwiGLU epilogue (int8_convrot); else checkpoint order + K5
     };
     gemm::Workspace ws;
+    std::uint64_t generation = allocation_generation();
     std::map<std::uint32_t, BlockW> blocks;
     std::uint64_t bytes = 0;
     std::uint32_t max_rows = 0;
@@ -191,7 +204,8 @@ struct GemmDeviceLinear::Impl {
         bytes+=q.w.size()+4ULL*q.ws.size()+metadata;
     }
 };
-GemmDeviceLinear::GemmDeviceLinear(std::uint32_t max_rows, bool fused) : fused_(fused), impl_(std::make_unique<Impl>(max_rows)) {}
+GemmDeviceLinear::GemmDeviceLinear(std::uint32_t max_rows, bool fused, bool fuse_residual)
+    : fused_(fused), fuse_residual_(fuse_residual), impl_(std::make_unique<Impl>(max_rows)) {}
 GemmDeviceLinear::~GemmDeviceLinear() = default;
 void GemmDeviceLinear::prepare(const std::shared_ptr<const BlockWeights>& b) {
     if (prepared(b->index)) return;
@@ -226,8 +240,28 @@ void GemmDeviceLinear::set_max_rows(std::uint32_t max_rows) {
     if (!max_rows) throw std::invalid_argument("device linear: empty workspace");
     if (max_rows == impl_->max_rows && impl_->ws.max_rows()) return;
     impl_->ws = gemm::Workspace(max_rows, kFfn);
+    impl_->generation = allocation_generation();
     impl_->max_rows = max_rows;
     impl_->f1 = DevBuf{};  // sized by max_rows on first use
+}
+bool GemmDeviceLinear::try_qkv_vt(std::uint32_t block, const std::uint16_t* x, std::uint32_t rows,
+                                  std::uint16_t* qkv, std::uint16_t* vt, std::uint64_t pitch, void* stream) {
+    const auto& w = impl_->blocks.at(block).qkv;
+    if (w.dense || w.w.n != 3U * kInner) return false;
+    gemm::linear_impl<gemm::dev::Epi::qkv_vt>(x, kHidden, rows, w.w, impl_->ws, qkv, w.w.n,
+                                             static_cast<hipStream_t>(stream), vt, pitch);
+    return true;
+}
+bool GemmDeviceLinear::try_gated(std::uint32_t block, LinearKind kind, const std::uint16_t* input, std::uint32_t rows,
+    std::uint16_t* x, const std::uint32_t* mod_row, const std::uint16_t* gate, void* stream) {
+    if (!fuse_residual_ || (kind != LinearKind::out && kind != LinearKind::fc2)) return false;
+    const auto& d = impl_->blocks.at(block);
+    const auto& projection = kind == LinearKind::out ? d.out : d.fc2;
+    const auto pitch = kind == LinearKind::out ? kInner : kFfn;
+    if (projection.dense || projection.w.n != kHidden || projection.w.k != pitch) return false;
+    gemm::linear<gemm::dev::Epi::gated>(input, pitch, rows, projection.w, impl_->ws, x, kHidden,
+        static_cast<hipStream_t>(stream), {mod_row, gate});
+    return true;
 }
 void GemmDeviceLinear::run(std::uint32_t block, LinearKind kind, const std::uint16_t* d_x, std::uint32_t m, std::uint16_t* d_y, void* stream) {
     const Impl::BlockW& d = impl_->blocks.at(block);
@@ -259,6 +293,7 @@ void GemmDeviceLinear::run(std::uint32_t block, LinearKind kind, const std::uint
     }
 }
 std::uint64_t GemmDeviceLinear::flush_count(void* stream) { return impl_->ws.flush_count(static_cast<hipStream_t>(stream)); }
+const unsigned* GemmDeviceLinear::flush_source() const { return impl_->ws.flush(); }
 void GemmDeviceLinear::reset_flush_count(void* stream) { impl_->ws.reset_flush_count(static_cast<hipStream_t>(stream)); }
 std::uint64_t GemmDeviceLinear::resident_bytes() const { return impl_->bytes; }
 
@@ -312,6 +347,7 @@ std::uint64_t FlashDeviceAttention::bound_rows(void* stream) {
     hip_check(hipStreamSynchronize(static_cast<hipStream_t>(stream)), "sync");
     return v;
 }
+const unsigned* FlashDeviceAttention::bound_source() const { return impl_->counter.as<unsigned>(); }
 void FlashDeviceAttention::reset_bound_rows(void* stream) {
     if (impl_->counter.as<void>())
         hip_check(hipMemsetAsync(impl_->counter.as<void>(), 0, 16, static_cast<hipStream_t>(stream)), "bound_rows");
@@ -327,9 +363,15 @@ struct DeviceForward::Impl {
     bool strict_flush = false;
     double attn_score_limit = kAttnScoreLimit;
     // per-forward work buffers (grown on demand, reused across forwards)
+    DevBuf euler_state;
+    block::ImageEulerCursor euler_cursor;
     DevBuf w_x, w_h, w_o, w_qkv, w_q, w_k, w_vt, w_ao, w_sw, w_f1, w_ada, w_mod[6], w_vrows, w_arows, w_vdst, w_adst, w_temb, w_mrow;
     DevBuf w_fada, w_f, w_rows, w_vbw, w_vbb, w_abw, w_abb;  // hoisted final-layer & PDD bank buffers (no per-step hipMalloc/hipFree)
     std::uint64_t vt_bytes_zeroed = 0;
+    struct FreePinned {
+        void operator()(detail::BlockTelemetry* ptr) const { static_cast<void>(hipHostFree(ptr)); }
+    };
+    std::unique_ptr<detail::BlockTelemetry, FreePinned> telemetry;
     DevBuf w_nmax;  // [blocks][112] per-head max ||q||^2 / ||k||^2 (float bits), the attention contract check
     // rope table per layout (positions are fixed for a sampling run)
     std::vector<double> rope_pos;
@@ -340,7 +382,11 @@ struct DeviceForward::Impl {
     AccelOptions acc;
     std::unique_ptr<fbcv::FirstBlockCacheDevice> fbc;  // bound to `stream` (the only stream of this driver)
     DevBuf w_adelta, w_fdelta;
+    GraphReplayBind replay;
     explicit Impl(const GlobalWeights& gw) : g(gw) {
+        void* storage = nullptr;
+        hip_check(hipHostMalloc(&storage, sizeof(detail::BlockTelemetry), hipHostMallocDefault), "block telemetry");
+        telemetry.reset(::new (storage) detail::BlockTelemetry{});
         hip_check(hipStreamCreate(&stream), "stream");
         final_norm = upload(g.final_norm, stream);
         final_ada_w = upload(g.final_adaln.w, stream);
@@ -400,6 +446,7 @@ void DeviceForward::prepare(BlockSource& blocks, DeviceLinearOp& lin) {
     std::vector<std::uint32_t> todo;
     for (std::uint32_t i=0;i<blocks.num_blocks();++i)
         if (!lin.prepared(i) || impl_->blocks.count(i)==0) todo.push_back(i);
+    if (!todo.empty()) impl_->replay.invalidate();
     BlockReadAhead ahead(blocks, std::move(todo));
     while (const auto b=ahead.next()) {
         lin.prepare(b);
@@ -415,11 +462,12 @@ void DeviceForward::set_attn_score_limit(double limit) {
 }
 void DeviceForward::set_accel(const AccelOptions& o) {
     if (o.fbc && !(o.fbc_threshold >= 0.0)) throw std::invalid_argument("device forward: FBC threshold");
+    impl_->replay.invalidate();
     impl_->acc = o;
     if (!o.fbc) impl_->fbc.reset();
 }
 void DeviceForward::reset_accel_run() {
-    if (impl_->fbc) impl_->fbc->reset();
+    detail::reset_accel_run(*impl_);
 }
 
 StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, const ForwardPlan& p, const StreamInputs& in,
@@ -433,7 +481,20 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     // ---- embedding (patchify on the host, projections on the device)
     const auto tprep = std::chrono::steady_clock::now();
     std::vector<float> all_v, all_a;
-    embed_rows(L, in, all_v, all_a);
+    auto* euler = pdd ? pdd->euler : nullptr;
+    I.euler_cursor.begin(euler);
+    if (euler) {
+        if (g.audio_enabled || taps) throw std::invalid_argument("device Euler: audio or taps");
+        euler->validate(L, in);
+        if (euler->index == 0) {
+            const auto bytes = euler->rows.size() * sizeof(float);
+            I.euler_state.alloc(bytes);
+            I.w_vrows.alloc(bytes);
+            hip_check(hipMemcpyAsync(I.euler_state.as<float>(), euler->rows.data(), bytes, hipMemcpyHostToDevice, s), "Euler state");
+            hip_check(core::pointwise::elements(euler->rows.size(), block::ImageEuler{
+                I.euler_state.as<float>(), I.w_vrows.as<float>(), nullptr, 0, 0}, s), "Euler input");
+        }
+    } else embed_rows(L, in, all_v, all_a);
     std::vector<std::int32_t> vdst, adst;
     for (auto r : L.img_pos) vdst.push_back(static_cast<std::int32_t>(r));
     for (auto r : L.audio_pos) adst.push_back(static_cast<std::int32_t>(r));
@@ -445,7 +506,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
         b.alloc(bytes);
         if (bytes) hip_check(hipMemcpyAsync(b.as<void>(), src, bytes, hipMemcpyHostToDevice, s), "upload");
     };
-    up_into(I.w_vrows, all_v.data(), all_v.size() * 4);
+    if (!euler) up_into(I.w_vrows, all_v.data(), all_v.size() * 4);
     up_into(I.w_arows, all_a.data(), all_a.size() * 4);
     up_into(I.w_vdst, vdst.data(), vdst.size() * 4);
     up_into(I.w_adst, adst.data(), adst.size() * 4);
@@ -511,7 +572,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     if (!lin.fused_swiglu()) I.w_f1.alloc(static_cast<std::size_t>(S) * 2U * kFfn * 2);
     const std::uint64_t vt_bytes = static_cast<std::uint64_t>(kInner) * vtp * 2U;
     I.w_vt.alloc(vt_bytes);
-    // the pad columns [S, vtp) must read as zero: zero the buffer when its use changes (the transpose rewrites [0, S))
+    // the pad columns [S, vtp) must read as zero: zero the buffer when its use changes (both producers rewrite [0, S))
     if (I.vt_bytes_zeroed != vt_bytes + S) {
         hip_check(hipMemsetAsync(I.w_vt.as<void>(), 0, vt_bytes, s), "vt pad");
         I.vt_bytes_zeroed = vt_bytes + S;
@@ -536,6 +597,8 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     hip_check(hipMemsetAsync(I.w_nmax.as<void>(), 0, nmax_n * 4U, s), "nmax");
     const std::uint32_t nall = blocks.num_blocks();
     const std::uint32_t nblk = (taps && taps->stop_after_block < nall) ? taps->stop_after_block + 1U : nall;
+    const bool inspect_taps = taps && (taps->blocks || taps->h_in || taps->final_rows ||
+                                       taps->block_ms || taps->teacher || taps->stop_after_block < nall);
     fbcv::Action fbc_action = fbcv::Action::kFullNoCommit;
     if (I.acc.fbc) {
         if (nblk != nall) throw std::invalid_argument("device forward: FBC with a partial forward");
@@ -543,114 +606,109 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
         I.fbc->begin(x, S, s);  // h0 (throws on a row-count change without reset_accel_run)
     }
     if (sparse) sparse->begin_forward(L.find(SegKind::video).start);
-    for (std::uint32_t i = 0; i < nblk; ++i) {
-        if (!lin.prepared(i) || I.blocks.count(i) == 0) {
-            const auto b = blocks.block(i);
-            lin.prepare(b);
-            I.block_dev(*b);
-        }
-        BlockDev& bd = I.blocks.at(i);
-        const auto tb0 = std::chrono::steady_clock::now();
-        gpu::launch_linear_f64(d_temb.as<float>(), g.basis, nt, bd.ada_w.as<float>(), bd.ada_b.as<float>(), bd.ada_n, g.basis,
-            d_ada.as<float>(), sv);
-        if (turbo && turbo->has_adaln()) {
-            if (ada_out != bd.ada_n) throw std::runtime_error("device forward: Turbo adaLN width");
-            launch_add_f32(d_ada.as<float>(), I.w_adelta.as<float>() + static_cast<std::size_t>(i) * nt * ada_out, static_cast<std::uint64_t>(nt) * ada_out, s);
-        }
-        gpu::launch_mod_vectors(d_ada.as<float>(), rows, mod_ptr, sv);
-        // attention half
-        gpu::launch_rmsnorm_mod(x, bd.norm1.as<std::uint16_t>(), mr, mod_ptr[1], mod_ptr[0], S, kHidden, kNormEps, h, sv);
-        lin.run(i, LinearKind::qkv, h, S, d_qkv.as<std::uint16_t>(), sv);
-        if (turbo) turbo->device().apply(lv::Site::kQkv, i, h, kHidden, S, d_qkv.as<std::uint16_t>(), 3U * kInner, s);
-        gpu::launch_qk_norm_rope(d_qkv.as<std::uint16_t>(), S, bd.q_norm.as<std::uint16_t>(), bd.k_norm.as<std::uint16_t>(),
-            d_rc.as<std::uint16_t>(), d_rs.as<std::uint16_t>(), kNormEps, d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), sv,
-            I.w_nmax.as<std::uint32_t>() + static_cast<std::size_t>(i) * 2U * kHeads);
-        gpu::launch_transpose_v(d_qkv.as<std::uint16_t>(), S, d_vt.as<std::uint16_t>(), vtp, sv);
-        datt.run(d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), d_vt.as<std::uint16_t>(), vtp, S, S, sparse != nullptr, d_ao.as<std::uint16_t>(), sv);
-        lin.run(i, LinearKind::out, d_ao.as<std::uint16_t>(), S, o, sv);
-        if (turbo) turbo->device().apply(lv::Site::kOut, i, d_ao.as<std::uint16_t>(), kInner, S, o, kHidden, s);
-        gpu::launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, sv);
-        // MLP half
-        gpu::launch_rmsnorm_mod(x, bd.norm2.as<std::uint16_t>(), mr, mod_ptr[4], mod_ptr[3], S, kHidden, kNormEps, h, sv);
-        if (lin.fused_swiglu()) {
-            lin.run(i, LinearKind::fc1, h, S, d_sw.as<std::uint16_t>(), sv);
-        } else {
-            lin.run(i, LinearKind::fc1, h, S, d_f1.as<std::uint16_t>(), sv);
-            if (turbo) turbo->device().apply(lv::Site::kFc1, i, h, kHidden, S, d_f1.as<std::uint16_t>(), 2U * kFfn, s);
-            gpu::launch_swiglu(d_f1.as<std::uint16_t>(), S, kFfn, I.silu.as<std::uint16_t>(), d_sw.as<std::uint16_t>(), sv);
-        }
-        lin.run(i, LinearKind::fc2, d_sw.as<std::uint16_t>(), S, o, sv);
-        // step LoRAs: the run-time fc2 branch right after the int8 fc2 GEMM, before the gated residual
-        if (turbo && turbo->has_fc2()) turbo->device().apply(lv::Site::kFc2, i, d_sw.as<std::uint16_t>(), kFfn, S, o, kHidden, s);
-        gpu::launch_gate_residual(x, o, mr, mod_ptr[5], S, kHidden, sv);
-        if (i == 0 && I.acc.fbc) {
-            // FirstBlockCache: decide on the block-0 delta; the canonical key-block cut makes the fp64 sums (and so
-            // the decision) the same as on two nodes
-            const std::vector<fbcv::Sums> ch = I.fbc->after_block0(x, S, s);
-            fbcv::Decision dec;
-            if (!ch.empty()) {
-                const std::vector<std::uint32_t> cuts = key_cuts(S, true);
-                const std::uint32_t cut = cuts.size() > 2 ? cuts[1] : S;
-                dec = fbcv::decide(fbcv::split_block_sums(ch, S, cut), static_cast<std::uint64_t>(S) * kHidden, I.acc.fbc_threshold);
+    I.replay.dispatch(I, lin, att, L, p, nblk, taps, [&] {
+        for (std::uint32_t i = 0; i < nblk; ++i) {
+            if (!lin.prepared(i) || I.blocks.count(i) == 0) {
+                const auto b = blocks.block(i);
+                lin.prepare(b);
+                I.block_dev(*b);
             }
-            fbcv::Decision use = dec;
-            if (I.acc.fbc_observe) use.reuse = false;
-            fbc_action = I.fbc->resolve(use, x, s);
-            if (taps && taps->accel) {
-                taps->accel->fbc_cold = ch.empty();
-                taps->accel->fbc_score = dec.score;
-                taps->accel->fbc_would_reuse = !ch.empty() && dec.reuse;
-                taps->accel->fbc_action = static_cast<int>(fbc_action);
+            BlockDev& bd = I.blocks.at(i);
+            const auto tb0 = std::chrono::steady_clock::now();
+            gpu::launch_linear_f64(d_temb.as<float>(), g.basis, nt, bd.ada_w.as<float>(), bd.ada_b.as<float>(), bd.ada_n, g.basis,
+                d_ada.as<float>(), sv);
+            if (turbo && turbo->has_adaln()) {
+                if (ada_out != bd.ada_n) throw std::runtime_error("device forward: Turbo adaLN width");
+                launch_add_f32(d_ada.as<float>(), I.w_adelta.as<float>() + static_cast<std::size_t>(i) * nt * ada_out, static_cast<std::uint64_t>(nt) * ada_out, s);
             }
-            if (fbc_action == fbcv::Action::kReuse) {
-                if (sparse) sparse->abandon_forward();  // a reused call is not a counted model call
-                break;  // x = h1 + tail = h_last: on to the final layer
+            gpu::launch_mod_vectors(d_ada.as<float>(), rows, mod_ptr, sv);
+            // attention half
+            gpu::launch_rmsnorm_mod(x, bd.norm1.as<std::uint16_t>(), mr, mod_ptr[1], mod_ptr[0], S, kHidden, kNormEps, h, sv);
+            const bool direct_vt = !turbo && strix::envcfg::h3_direct_vt() &&
+                lin.try_qkv_vt(i, h, S, d_qkv.as<std::uint16_t>(), d_vt.as<std::uint16_t>(), vtp, sv);
+            if (!direct_vt) lin.run(i, LinearKind::qkv, h, S, d_qkv.as<std::uint16_t>(), sv);
+            if (turbo) turbo->device().apply(lv::Site::kQkv, i, h, kHidden, S, d_qkv.as<std::uint16_t>(), 3U * kInner, s);
+            gpu::launch_qk_norm_rope(d_qkv.as<std::uint16_t>(), S, bd.q_norm.as<std::uint16_t>(), bd.k_norm.as<std::uint16_t>(),
+                d_rc.as<std::uint16_t>(), d_rs.as<std::uint16_t>(), kNormEps, d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), sv,
+                I.w_nmax.as<std::uint32_t>() + static_cast<std::size_t>(i) * 2U * kHeads);
+            if (!direct_vt) gpu::launch_transpose_v(d_qkv.as<std::uint16_t>(), S, d_vt.as<std::uint16_t>(), vtp, sv);
+            datt.run(d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), d_vt.as<std::uint16_t>(), vtp, S, S, sparse != nullptr, d_ao.as<std::uint16_t>(), sv);
+            if (turbo || inspect_taps || !lin.try_gated(i, LinearKind::out, d_ao.as<std::uint16_t>(), S, x, mr, mod_ptr[2], sv)) {
+                lin.run(i, LinearKind::out, d_ao.as<std::uint16_t>(), S, o, sv);
+                if (turbo) turbo->device().apply(lv::Site::kOut, i, d_ao.as<std::uint16_t>(), kInner, S, o, kHidden, s);
+                gpu::launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, sv);
             }
-        }
-        if (taps && taps->block_ms) {
-            hip_check(hipStreamSynchronize(s), "sync");
-            taps->block_ms->push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count());
-        }
-        if (taps && taps->blocks) taps->blocks->push_back(download<std::uint16_t>(x, SH, s));
-        if (taps && taps->teacher && i < taps->teacher->size() && (*taps->teacher)[i].size() == SH) {
-            hip_check(hipMemcpyAsync(x, (*taps->teacher)[i].data(), SH * 2, hipMemcpyHostToDevice, s), "teacher");
-            hip_check(hipStreamSynchronize(s), "sync");
-        }
-    }
-    if (I.acc.fbc && fbc_action == fbcv::Action::kFullCommit) I.fbc->commit(x, S, s);
-    if (sparse && !(I.acc.fbc && fbc_action == fbcv::Action::kReuse)) sparse->end_forward(sv);  // throws on LUT contract violations
-    const std::uint64_t fl = lin.flush_count(sv);
-    if (taps) taps->flushed_groups = fl;
-    if (fl && I.strict_flush) throw std::runtime_error("device forward: " + std::to_string(fl) + " flushed rotation groups");
-    {
-        const std::vector<float> nm = download<float>(I.w_nmax.as<float>(), static_cast<std::size_t>(nblk) * 2U * kHeads, s);
-        double worst = 0.0;
-        std::uint32_t wb = 0;
-        for (std::uint32_t i = 0; i < nblk; ++i)
-            for (std::uint32_t hd = 0; hd < kHeads; ++hd) {
-                const double v = attn_score_from_sumsq(nm[(static_cast<std::size_t>(i) * 2U) * kHeads + hd],
-                    nm[(static_cast<std::size_t>(i) * 2U + 1U) * kHeads + hd]);
-                if (!(v <= worst)) {
-                    worst = v;
-                    wb = i;
+            // MLP half
+            gpu::launch_rmsnorm_mod(x, bd.norm2.as<std::uint16_t>(), mr, mod_ptr[4], mod_ptr[3], S, kHidden, kNormEps, h, sv);
+            if (lin.fused_swiglu()) {
+                lin.run(i, LinearKind::fc1, h, S, d_sw.as<std::uint16_t>(), sv);
+            } else {
+                lin.run(i, LinearKind::fc1, h, S, d_f1.as<std::uint16_t>(), sv);
+                if (turbo) turbo->device().apply(lv::Site::kFc1, i, h, kHidden, S, d_f1.as<std::uint16_t>(), 2U * kFfn, s);
+                gpu::launch_swiglu(d_f1.as<std::uint16_t>(), S, kFfn, I.silu.as<std::uint16_t>(), d_sw.as<std::uint16_t>(), sv);
+            }
+            if (turbo || inspect_taps || !lin.try_gated(i, LinearKind::fc2, d_sw.as<std::uint16_t>(), S, x, mr, mod_ptr[5], sv)) {
+                lin.run(i, LinearKind::fc2, d_sw.as<std::uint16_t>(), S, o, sv);
+                // step LoRAs: the run-time fc2 branch right after the int8 fc2 GEMM, before the gated residual
+                if (turbo && turbo->has_fc2()) turbo->device().apply(lv::Site::kFc2, i, d_sw.as<std::uint16_t>(), kFfn, S, o, kHidden, s);
+                gpu::launch_gate_residual(x, o, mr, mod_ptr[5], S, kHidden, sv);
+            }
+            if (i == 0 && I.acc.fbc) {
+                // FirstBlockCache: decide on the block-0 delta; the canonical key-block cut makes the fp64 sums (and so
+                // the decision) the same as on two nodes
+                const std::vector<fbcv::Sums> ch = I.fbc->after_block0(x, S, s);
+                fbcv::Decision dec;
+                if (!ch.empty()) {
+                    const std::vector<std::uint32_t> cuts = key_cuts(S, true);
+                    const std::uint32_t cut = cuts.size() > 2 ? cuts[1] : S;
+                    dec = fbcv::decide(fbcv::split_block_sums(ch, S, cut), static_cast<std::uint64_t>(S) * kHidden, I.acc.fbc_threshold);
+                }
+                fbcv::Decision use = dec;
+                if (I.acc.fbc_observe) use.reuse = false;
+                fbc_action = I.fbc->resolve(use, x, s);
+                if (taps && taps->accel) {
+                    taps->accel->fbc_cold = ch.empty();
+                    taps->accel->fbc_score = dec.score;
+                    taps->accel->fbc_would_reuse = !ch.empty() && dec.reuse;
+                    taps->accel->fbc_action = static_cast<int>(fbc_action);
+                }
+                if (fbc_action == fbcv::Action::kReuse) {
+                    break;  // x = h1 + tail = h_last: on to the final layer
                 }
             }
-        if (taps) {
-            taps->attn_score_max = worst;
-            taps->attn_score_block = wb;
+            if (taps && taps->block_ms) {
+                hip_check(hipStreamSynchronize(s), "sync");
+                taps->block_ms->push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count());
+            }
+            if (taps && taps->blocks) taps->blocks->push_back(download<std::uint16_t>(x, SH, s));
+            if (taps && taps->teacher && i < taps->teacher->size() && (*taps->teacher)[i].size() == SH) {
+                hip_check(hipMemcpyAsync(x, (*taps->teacher)[i].data(), SH * 2, hipMemcpyHostToDevice, s), "teacher");
+                hip_check(hipStreamSynchronize(s), "sync");
+            }
         }
-        if (!(worst <= I.attn_score_limit))
-            throw std::runtime_error("device forward: attention input contract violated in block " + std::to_string(wb) +
-                                     ": max||q|| max||k|| log2(e)/sqrt(128) = " + std::to_string(worst) + " > limit " + std::to_string(I.attn_score_limit));
-        const std::uint64_t br = datt.bound_rows(sv);
-        if (taps) taps->attn_bound_rows = br;
-        if (br != 0) throw std::runtime_error("device forward: attention bound_rows telemetry " + std::to_string(br) + " (must be 0)");
-    }
+    });
+    const auto* flush = lin.flush_source();
+    const auto* bound = datt.bound_source();
+    auto& record = *I.telemetry;
+    detail::finish_accel_forward([&](bool reused) {
+        detail::collect_telemetry(record, nblk, flush, I.w_nmax.as<float>(), bound,
+            [&](void* dst, const void* src, std::size_t bytes) {
+                hip_check(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToHost, s), "block telemetry");
+            },
+            [&](auto& r) { if (sparse) sparse->queue_reports(r, sv); },
+            [&] { hip_check(hipStreamSynchronize(s), "block telemetry"); },
+            [&](const auto& r) { if (sparse) sparse->finish_reports(r, reused); });
+        // Reference ops can supply host counters wider than the device words.
+        detail::validate_telemetry(record, nblk, flush ? record.flushed : lin.flush_count(sv),
+            bound ? record.bound : datt.bound_rows(sv), I.strict_flush, I.attn_score_limit, taps);
+    }, I.acc.fbc ? I.fbc.get() : nullptr, fbc_action, x, S, s);
     if (nblk < nall) return {};
     // ---- final layer
     const auto tfin = std::chrono::steady_clock::now();
     F32Linear vbank, abank;
-    const bool bank = select_heads(g, p, pdd, vbank, abank);
+    const bool fused = g.pdd_fused && g.pdd_steps > 1;
+    const auto video_row = fused ? pdd_index(pdd, p.sigma_v, g.pdd_steps) * kVideoPatch : 0U;
+    const bool bank = !fused && select_heads(g, p, pdd, vbank, abank);
     if (bank) {
         up_into(I.w_vbw, vbank.w.data(), vbank.w.size() * 4);
         up_into(I.w_vbb, vbank.b.data(), vbank.b.size() * 4);
@@ -663,7 +721,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
         d_fada.as<float>(), sv);
     if (turbo && turbo->has_adaln()) launch_add_f32(d_fada.as<float>(), I.w_fdelta.as<float>(), static_cast<std::uint64_t>(nt) * 2U * kHidden, s);
     FinalRows fr;
-    auto head = [&](SegKind kind, std::uint32_t trow, const DevBuf& w, const DevBuf& bb, std::uint32_t nout, std::vector<float>& out) {
+    auto head = [&](SegKind kind, std::uint32_t trow, const DevBuf& w, const DevBuf& bb, std::size_t row, std::uint32_t nout, std::vector<float>& out) {
         const Segment& seg = L.find(kind);
         const std::uint32_t m = seg.stop - seg.start;
         I.w_f.alloc(static_cast<std::size_t>(m) * kHidden * 4U);
@@ -671,11 +729,26 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
         DevBuf &d_f = I.w_f, &d_rows = I.w_rows;
         const float* sh = d_fada.as<float>() + static_cast<std::size_t>(trow) * 2U * kHidden;
         gpu::launch_final_mod(x, seg.start, m, I.final_norm.as<std::uint16_t>(), sh, sh + kHidden, kNormEps, d_f.as<float>(), sv);
-        gpu::launch_linear_f64(d_f.as<float>(), kHidden, m, w.as<float>(), bb.as<float>(), nout, kHidden, d_rows.as<float>(), sv);
-        out = download<float>(d_rows.as<void>(), static_cast<std::size_t>(m) * nout, s);
+        gpu::launch_linear_f64(d_f.as<float>(), kHidden, m, w.as<float>() + row * kHidden, bb.as<float>() + row, nout, kHidden, d_rows.as<float>(), sv);
+        if (euler) {
+            const bool last = euler->index == 5;
+            hip_check(core::pointwise::elements(euler->rows.size(), block::ImageEuler{
+                I.euler_state.as<float>(), last ? nullptr : I.w_vrows.as<float>(), d_rows.as<float>(),
+                pdd->sigma, euler->dt}, s), "Euler update");
+            if (last) {
+                euler->rows = download<float>(I.euler_state.as<float>(), euler->rows.size(), s);
+                euler->complete = true;
+            }
+        } else out = download<float>(d_rows.as<void>(), static_cast<std::size_t>(m) * nout, s);
     };
-    head(SegKind::video, p.video_t_row, bank ? I.w_vbw : I.vout_w, bank ? I.w_vbb : I.vout_b, kVideoPatch, fr.video);
-    if (g.audio_enabled) head(SegKind::audio, p.audio_t_row, bank ? I.w_abw : I.aout_w, bank ? I.w_abb : I.aout_b, kAudioDim, fr.audio);
+    head(SegKind::video, p.video_t_row, bank ? I.w_vbw : I.vout_w, bank ? I.w_vbb : I.vout_b, video_row, kVideoPatch, fr.video);
+    if (euler) {
+        // Preserve the per-step timing boundary.
+        if (!euler->complete) hip_check(hipStreamSynchronize(s), "Euler step");
+        I.euler_cursor.commit(*euler);
+        return {};
+    }
+    if (g.audio_enabled) head(SegKind::audio, p.audio_t_row, bank ? I.w_abw : I.aout_w, bank ? I.w_abb : I.aout_b, 0, kAudioDim, fr.audio);
     StreamOutputs so;
     const std::vector<float> v = unpatchify_video(fr.video.data(), L.latent_t, L.latent_h, L.latent_w);
     const std::vector<float> a = unpack_audio(fr.audio.data(), L.audio_t);

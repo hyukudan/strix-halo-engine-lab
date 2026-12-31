@@ -334,7 +334,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 decoder->bind_fixed_decode_weight_image();
 #if defined(__HIPCC__)
             auto& forward = decoder->step_program_backend();
-            forward.bind_hip_attention_profile(opt.tier, arithmetic, opt.hip_decode_wmma_unset);
+            forward.bind_hip_attention_profile(opt.tier, arithmetic, opt.hip_decode_wmma_unset, slot_cap);
             decode_wmma_identity = forward.hip_decode_wmma_identity(kv_form);
 #endif
             decoder->set_wide_served_rows(wide_rows);

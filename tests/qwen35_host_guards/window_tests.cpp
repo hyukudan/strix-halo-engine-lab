@@ -3,6 +3,7 @@
 // shadow mirrors the committed prefix (including after a big prefill or a reset) before any
 // window reads it, outside graph capture and before the window's input kernel; run_rows refuses an entry that skipped it.
 #include "strix/qwen35/cuda_engine.hpp"
+#include "strix/qwen35/layer_capture.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "../../src/core/dense_linear.hpp"
 #include <cstdint>
@@ -83,6 +84,8 @@ struct Impl {
     using CudaEngine = q::CudaEngine;
     static constexpr std::uint32_t RM = 32;
     q::EngineOptions opt;
+    q::CaptureBuffers capture;
+    const float* captured = nullptr;
     struct Config { std::uint32_t layers = 4, vocab = 64; } c;
     struct Gdn {
         std::uint32_t key_dim = 2, value_dim = 2, value_heads = 1;
@@ -141,7 +144,9 @@ struct Impl {
         calls += 'A';
         for (std::uint32_t l = 0; l < c.layers; ++l) pf.sh.push_back({L[l].attn ? static_cast<int>(l) : -1});
     }
+    template <bool Capture>
     void trunk(std::uint32_t, LogitRows) {  // the window's attention reads &pf.sh[l] and shadow positions < committed + row
+        check(Capture == (capture.window != nullptr), "trunk specialization matches layer capture");
         calls += 'T';
         if (shadow_on() && ((q4_on() ? q4.size() : pf.sh.size()) != c.layers || decode_valid_end() != committed)) trunk_saw_stale = true;
     }
@@ -178,6 +183,19 @@ static void run() {
     check_linear_descriptor();
     const std::uint32_t ids[4] = {11, 12, 13, 14};
     const std::uint32_t host_slot[3] = {kFeedHostRow, kFeedHostRow, kFeedHostRow};
+    {
+        Impl e;
+        e.opt.max_positions = 512;
+        float window[4] = {};
+        e.capture.window = window;
+        e.forward(ids, 4, q::LogitRows::all, nullptr);
+        check(e.captured == window, "forward publishes the layer capture buffer");
+        e.commit_rows(0);
+        e.captured = nullptr;
+        clear();
+        e.forward(ids, 4, q::LogitRows::all, nullptr);
+        check(calls == "IL" && e.captured == window, "graph replay republishes the layer capture buffer");
+    }
     for (int reader = 0; reader != 4; ++reader) {
         Impl e;
         e.opt.max_positions = 512;

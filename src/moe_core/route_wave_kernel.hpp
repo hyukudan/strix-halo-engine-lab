@@ -31,7 +31,6 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/moe/combine.hpp"
-#include <hip/hip_runtime.h>
 #else
 #include "cuda/core/resident_tail.cuh"
 #include "strix/exec/descriptor.hpp"

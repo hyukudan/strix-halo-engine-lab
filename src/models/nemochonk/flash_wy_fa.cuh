@@ -4,11 +4,14 @@
 
 #if defined(__HIPCC__)
 
+#include "core/act_q8_1.cuh"
+#include "strix/attn/selected_keys.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cmath>
 #include <stdexcept>
+#include <type_traits>
 
 namespace strix::nemochonk::flash_wy_fa {
 
@@ -29,9 +32,7 @@ __device__ __forceinline__ Half16 load_h16(const _Float16 *p) {
 }
 
 __device__ __forceinline__ float warp_sum32(float v) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
-    return v;
+    return strix::core::act_q8_1::warp_sum32(v);
 }
 
 // ============================================================================
@@ -471,8 +472,9 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
 // Scan kernel: 1 CTA per head (40 CTAs = all 40 CUs on gfx1151!), 8 warps (256 threads).
 // State S[64, 128] is kept in FP32 in registers across ALL chunks (4 tiles of 16x16 per warp!).
 // Updates conv1d `history` at the end (race-free since prep has finished).
+template <typename StateT = float>
 __global__ __launch_bounds__(256) void gdp_wy_scan_kernel(
-    float *__restrict__ memory,         // [H, V, K] = [40, 64, 128]
+    StateT *__restrict__ memory,        // [H, V, K] = [40, 64, 128]
     float *__restrict__ history,        // [H, W, HIST]
     const float *__restrict__ input,    // [T, H, W]
     const float *__restrict__ gate,     // [T, H, V]
@@ -517,7 +519,7 @@ __global__ __launch_bounds__(256) void gdp_wy_scan_kernel(
         for (int e = 0; e < 8; ++e) {
             const unsigned r = s_vr + 2U * e + rh;
             const unsigned c = kc + l16;
-            s_acc[kt][e] = memory[(std::size_t(h) * V + r) * K + c];
+            s_acc[kt][e] = static_cast<float>(memory[(std::size_t(h) * V + r) * K + c]);
             s_S[r * K + c] = static_cast<_Float16>(s_acc[kt][e]);
         }
     }
@@ -649,13 +651,18 @@ __global__ __launch_bounds__(256) void gdp_wy_scan_kernel(
         if (ch + 1U < n_chunks) __syncthreads();
     }
 
-    // Write final FP32 state back to global memory
+    // Narrow persistent state only after the last chunk.
 #pragma unroll
     for (int kt = 0; kt < 4; ++kt) {
         const unsigned kc = s_kc0 + kt * 16U;
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            memory[(std::size_t(h) * V + s_vr + 2U * e + rh) * K + kc + l16] = s_acc[kt][e];
+            float value = s_acc[kt][e];
+#if defined(__HIP_DEVICE_COMPILE__)
+            // Materialize FP32 before RNE conversion to prevent v_fma_mixlo_f16 fusion.
+            if constexpr (std::is_same_v<StateT, _Float16>) __asm__ volatile("" : "+v"(value));
+#endif
+            memory[(std::size_t(h) * V + s_vr + 2U * e + rh) * K + kc + l16] = static_cast<StateT>(value);
         }
     }
 
@@ -1058,7 +1065,11 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_kernel(
         for (int e = 0; e < 8; ++e) {
             s_p[wid][(2U * e + rh) * TK + l16] = static_cast<_Float16>(p_val[e]);
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_amdgcn_wave_barrier();
+#else
         __syncwarp();
+#endif
         const Half16 pf = load_h16(&s_p[wid][l16 * TK]);
 #pragma unroll
         for (int dt = 0; dt < DT; ++dt) {
@@ -1416,7 +1427,8 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_batch_kernel(
     const unsigned *__restrict__ ids, // [T, k_sel]
     const float *__restrict__ q,      // [T, HEADS, D]
     float *__restrict__ out,          // [T, HEADS, D]
-    unsigned k_sel) {
+    unsigned k_sel,
+    const unsigned *__restrict__ count) {
     static_assert((HEADS % 16) == 0, "HEADS must be a multiple of 16");
     static_assert(D == 256 && TK == 16, "dsa_selected_wmma_batch_kernel assumes D=256, TK=16");
     constexpr int WARPS = 8;
@@ -1437,14 +1449,14 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_batch_kernel(
     const unsigned tok = blockIdx.x;
     const unsigned h_base = blockIdx.y * 16U;
     const unsigned h_soft = wid * 2U + rh;
-    const unsigned *ids_tok = ids + std::size_t(tok) * k_sel;
+    const auto keys = attn::selected_keys(ids, count, tok, k_sel);
     const float *q_tok = q + std::size_t(tok) * HEADS * D;
 
     F32x8 o_acc[DT_PER_WARP];
     float m_soft;
     float l_soft;
     dsa_selected_wmma_core<HEADS, D, TK, WARPS>(
-        kv, kv_scales, ids_tok, q_tok, h_base, 0U, k_sel,
+        kv, kv_scales, keys.ids, q_tok, h_base, 0U, keys.size,
         s_k, s_v, s_s_part, s_p, s_alpha, o_acc, m_soft, l_soft);
 
     // Publish final softmax denominators across warps; preserve NaNs (l != 0.0f).
@@ -1479,13 +1491,14 @@ inline void enqueue_dsa_selected_wmma_batch(
     float *out,            // [T, HEADS, D]
     unsigned T,
     unsigned k_sel,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const unsigned *count = nullptr) { // optional [T], k_sel remains the physical stride
     static_assert((HEADS % 16) == 0, "HEADS must be a multiple of 16");
     static_assert(D == 256 && TK == 16, "enqueue_dsa_selected_wmma_batch assumes D=256, TK=16");
     if (T == 0U) return;
     const unsigned head_groups = HEADS / 16U;
     dsa_selected_wmma_batch_kernel<HEADS, D, TK><<<dim3(T, head_groups), 256, 0, stream>>>(
-        kv, kv_scales, ids, q, out, k_sel);
+        kv, kv_scales, ids, q, out, k_sel, count);
 }
 
 } // namespace strix::nemochonk::flash_wy_fa

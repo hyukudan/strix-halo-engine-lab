@@ -47,8 +47,8 @@ using ::strix::profile::parse;  // shared tier words: exact|fast|quality|turbo
 // strix-qwen-profile-resolution-tests holds the two equal). A run that names no --profile resolves this tier with the
 // model preset's admission, the cells `strix run` resolves without --profile: qualified cells apply, provisional cells
 // wait for --allow-pending. `--profile exact` names the bit-exact reference.
-inline constexpr Name kImplicit = Name::fast;
-static_assert(model_data::qwen3_8_flash_next::presets::default_ == "fast");
+inline constexpr Name kImplicit = Name::turbo;
+static_assert(model_data::qwen3_8_flash_next::presets::default_ == "turbo");
 
 // Direct HIP invocation has no launcher descriptor. Reuse the GGUF geometry
 // selector and the same generated preset as the launcher, including MTP packs.

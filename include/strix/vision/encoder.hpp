@@ -289,7 +289,7 @@ struct EncoderOptions {
 };
 // Device bytes of one tower, exact for the runner: what a family reports to its memory budget before admission.
 struct EncoderPlan {
-    unsigned head_pad = 0;        // head dim as the attention core sees it (64 or 80)
+    unsigned head_pad = 0;        // head dim as the attention core sees it (64, 80, 96 or 128)
     unsigned mlp_chunk_rows = 0;  // rows per MLP chunk
     std::size_t weight_bytes = 0, fixed_bytes = 0, mlp_bytes = 0;
     std::size_t pinned_host_bytes = 0;

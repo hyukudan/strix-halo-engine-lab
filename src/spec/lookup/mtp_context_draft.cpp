@@ -10,7 +10,8 @@ constexpr std::size_t kSuffixCells = 4; // suffix 2, 3, 4-7, 8+
 constexpr std::size_t kRowCells = 3;    // row 0, 1-2, 3+
 }
 MtpContextDraft::MtpContextDraft(MtpContextDraftConfig config)
-    : config_(config), index_(std::max<std::uint32_t>(config.min_suffix, 1U)) {
+    : config_(config), copy_edit_first_(config.copy_edit && !config.copy_probe),
+      index_(std::max<std::uint32_t>(config.min_suffix, 1U)) {
     if (config_.min_suffix < 1 || config_.max_suffix < config_.min_suffix || config_.max_suffix > 32 ||
         !config_.max_rows || config_.max_rows > 31U || !std::isfinite(config_.prior) ||
         !(config_.prior > 0.0 && config_.prior < 1.0) || !std::isfinite(config_.prior_weight) ||
@@ -26,6 +27,8 @@ std::size_t MtpContextDraft::cell(std::uint32_t suffix, bool unanimous, std::siz
     return (s * 2 + (unanimous ? 1 : 0)) * kRowCells + r;
 }
 void MtpContextDraft::reset(std::span<const std::uint32_t> prompt) {
+    copy_history_.reset();
+    copy_shadow_.clear(); copy_tried_.clear(); copy_kept_.clear();
     context_.clear(); index_.clear();
     right_.assign(kSuffixCells * 2 * kRowCells, config_.prior * config_.prior_weight);
     tried_.assign(kSuffixCells * 2 * kRowCells, config_.prior_weight);
@@ -130,9 +133,34 @@ void MtpContextDraft::lookup_into(std::span<const std::uint32_t> extra, std::siz
     suffix = n;
 }
 std::span<const std::uint32_t> MtpContextDraft::begin_copy_cycle_view(std::uint32_t pending, std::size_t room,
-    std::vector<double>& acceptance_out, double min_probability, double mtp_expected) {
+    std::vector<double>& acceptance_out, double min_probability, double mtp_expected,
+    std::span<const std::uint32_t> stops) {
     acceptance_out.clear();
-    if (!config_.copy_edit || !room) return {};
+    if (!copy_edit_first_ || !room) {
+        if (!room || !config_.copy_probe) return {};
+        if (!started_) { push(pending); started_ = true; }
+        config_.copy_probe(copy_history_, context_, room, stops, copy_shadow_);
+        if (copy_shadow_.empty()) return {};
+        if (copy_tried_.size() < copy_shadow_.size()) {
+            copy_tried_.resize(copy_shadow_.size(), config_.prior_weight);
+            copy_kept_.resize(copy_shadow_.size(), config_.prior * config_.prior_weight);
+        }
+        double copy_expected = 0.0, survival = 1.0;
+        for (std::size_t d = 0; d < copy_shadow_.size(); ++d) {
+            const double p = copy_kept_[d] / copy_tried_[d];
+            if (p < min_probability) break;
+            acceptance_out.push_back(p);
+            survival *= p;
+            copy_expected += survival;
+        }
+        if (acceptance_out.empty() || copy_expected <= mtp_expected) {
+            ++stats_.copy_first_declined;
+            acceptance_out.clear();
+            return {};
+        }
+        ++stats_.copy_first_cycles;
+        return std::span<const std::uint32_t>(copy_shadow_).first(acceptance_out.size());
+    }
     if (!std::isfinite(min_probability) || min_probability < 0.0 || min_probability > 1.0)
         throw std::invalid_argument("MTP n-gram minimum probability is out of range");
     if (!started_) { push(pending); started_ = true; }
@@ -374,6 +402,13 @@ void MtpContextDraft::finish_cycle(std::span<const std::uint32_t> emitted, std::
     std::size_t accepted_candidates) {
     if (accepted_candidates > verified_candidates || accepted_candidates > emitted.size())
         throw std::invalid_argument("MTP n-gram verifier counts are inconsistent");
+    // Score even declined probes. A weaker cold prior must be able to recover.
+    for (std::size_t d = 0; d < std::min(copy_shadow_.size(), emitted.size()); ++d) {
+        ++copy_tried_[d];
+        if (copy_shadow_[d] != emitted[d]) break;
+        ++copy_kept_[d];
+    }
+    copy_shadow_.clear();
     const bool chain_was_open = chain_open_;
     chain_finish(emitted.size(), accepted_candidates);
     // While a copy is established, a cycle without copy rows scores the copy it would have proposed against the

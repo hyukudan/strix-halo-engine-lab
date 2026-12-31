@@ -3,6 +3,7 @@
 
 #include "bf16_f16_cvt.cuh"
 #include "ptx.cuh"
+#include "strix/core/gated_residual.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -566,13 +567,14 @@ __global__ __launch_bounds__(Threads) void int8_imma_gemm_tile_kernel(
     }
 }
 
-template <bool FuseSwiGLU>
+template <bool FuseSwiGLU, bool FuseResidual = false>
 __global__ __launch_bounds__(kThreads) void int8_imma_gemm_kernel(
     const std::int8_t* __restrict__ Q, const float* __restrict__ row_scale,
     const std::int8_t* __restrict__ W, const float* __restrict__ ch_scale,
     std::uint32_t M, std::uint32_t N, std::uint32_t K,
     std::uint16_t* __restrict__ Y, const std::uint16_t* __restrict__ silu_table,
-    std::uint32_t raster_m = 8U) {
+    std::uint32_t raster_m = 8U, strix::core::GatedResidual residual = {}) {
+    static_assert(!(FuseSwiGLU && FuseResidual));
     __shared__ __align__(16) unsigned char smem[2 * kStageBytes];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -682,17 +684,17 @@ __global__ __launch_bounds__(kThreads) void int8_imma_gemm_kernel(
                 const std::uint32_t c1 = c0 + 1;
                 if (c0 < N) {
                     const float cs0 = ch_scale[c0];
-                    if (r0 < M) Y[static_cast<std::uint64_t>(r0) * N + c0] =
-                        dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ni][0]) * (rs0 * cs0));
-                    if (r1 < M) Y[static_cast<std::uint64_t>(r1) * N + c0] =
-                        dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ni][2]) * (rs1 * cs0));
+                    if (r0 < M) residual.store<FuseResidual>(Y[static_cast<std::uint64_t>(r0) * N + c0],
+                        dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ni][0]) * (rs0 * cs0)), r0, c0, N);
+                    if (r1 < M) residual.store<FuseResidual>(Y[static_cast<std::uint64_t>(r1) * N + c0],
+                        dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ni][2]) * (rs1 * cs0)), r1, c0, N);
                 }
                 if (c1 < N) {
                     const float cs1 = ch_scale[c1];
-                    if (r0 < M) Y[static_cast<std::uint64_t>(r0) * N + c1] =
-                        dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ni][1]) * (rs0 * cs1));
-                    if (r1 < M) Y[static_cast<std::uint64_t>(r1) * N + c1] =
-                        dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ni][3]) * (rs1 * cs1));
+                    if (r0 < M) residual.store<FuseResidual>(Y[static_cast<std::uint64_t>(r0) * N + c1],
+                        dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ni][1]) * (rs0 * cs1)), r0, c1, N);
+                    if (r1 < M) residual.store<FuseResidual>(Y[static_cast<std::uint64_t>(r1) * N + c1],
+                        dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ni][3]) * (rs1 * cs1)), r1, c1, N);
                 }
             }
         }

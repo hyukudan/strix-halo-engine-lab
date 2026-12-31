@@ -108,8 +108,12 @@ public:
     explicit AsyncPrefetcher(std::size_t max_queue_depth = kDefaultQueueDepth)
         : max_queue_depth_(validate_depth(max_queue_depth)) {}
 
-    explicit AsyncPrefetcher(FetchFn default_fetcher, std::size_t max_queue_depth = kDefaultQueueDepth)
+    // after_accounting runs on the worker outside mu_ after each executed item's
+    // counters and layer state are published. Like work, it must finish before the next item.
+    explicit AsyncPrefetcher(FetchFn default_fetcher, std::size_t max_queue_depth = kDefaultQueueDepth,
+                             FetchFn after_accounting = {})
         : default_fetcher_(std::move(default_fetcher)),
+          after_accounting_(std::move(after_accounting)),
           max_queue_depth_(validate_depth(max_queue_depth)) {}
 
     ~AsyncPrefetcher() noexcept { stop(); }
@@ -525,10 +529,18 @@ private:
                 }
             }
             cv_done_.notify_all();
+            if (after_accounting_) {
+                try {
+                    after_accounting_(item.key);
+                } catch (...) {
+                    // An observer cannot change an already published result.
+                }
+            }
         }
     }
 
     FetchFn default_fetcher_;
+    FetchFn after_accounting_;
     std::size_t max_queue_depth_ = kDefaultQueueDepth;
 
     mutable std::mutex mu_;

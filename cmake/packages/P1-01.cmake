@@ -19,6 +19,13 @@ if(BUILD_TESTING)
     add_test(NAME strix-decode-lane-tile-host-tests COMMAND strix-decode-lane-tile-host-tests)
     set_tests_properties(strix-decode-lane-tile-host-tests PROPERTIES LABELS "cpu;plan")
     # Compact row-split grid: the same working CTAs (row, rows, shard) as the row grid, each once, for any CTA count.
+    add_executable(strix-splitkv-schedule-tests tests/attn_core/splitkv_schedule_test.cpp)
+    target_include_directories(strix-splitkv-schedule-tests PRIVATE include)
+    target_compile_features(strix-splitkv-schedule-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-splitkv-schedule-tests)
+    add_test(NAME strix-splitkv-schedule-tests COMMAND strix-splitkv-schedule-tests)
+    set_tests_properties(strix-splitkv-schedule-tests PROPERTIES LABELS "cpu;plan")
+
     add_executable(strix-row-split-work-host-tests tests/attn_core/row_split_work_host_test.cpp)
     target_include_directories(strix-row-split-work-host-tests PRIVATE include src)
     target_compile_features(strix-row-split-work-host-tests PRIVATE cxx_std_20)

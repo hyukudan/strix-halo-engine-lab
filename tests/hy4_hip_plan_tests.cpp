@@ -5,6 +5,7 @@
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "strix/ds41_moe.hpp"
 #include "strix/pair/layer_pipeline.hpp"
+#include "strix/pair/window_ring.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "attn_core/declared_order_reference.hpp"
 #include "attn_core/masks.hpp"
@@ -209,6 +210,17 @@ void check_expanded_windows() {
 }
 
 void check_prompt_plan() {
+    // Ring starts follow the selected width, which can differ from the prompt capacity.
+    constexpr auto cap = 4096U;
+    for (const auto count : {2048U, 4096U, 6144U, 8192U, 10240U, 12288U, 12384U, 20480U, 24272U, 32768U}) {
+        const auto width = strix::pair::ring::pair_width(count, cap, hb::kPromptRule.align, 256U);
+        for (const auto& w : strix::pair::layers::windows(count, width)) {
+            const auto p = hb::prompt_plan(w.start, w.rows, cap);
+            CHECK(p.lead == 0U && p.tail == 0U && p.windows.size() == 1U &&
+                  p.windows.front().p0 == w.start && p.windows.front().rows == w.rows);
+        }
+    }
+
     for (const std::uint32_t rmax : {16U, 24U, 512U, 2048U, 4096U}) {
         for (const std::uint32_t pos : {0U, 3U, 8U, 2045U}) {
             for (const std::uint32_t count : {1U, 7U, 15U, 16U, 17U, 31U, 2048U, 4096U, 4100U, 4111U}) {

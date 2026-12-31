@@ -259,11 +259,28 @@ public:
         idx_keys_ = history.index_keys;
         position_ = history.position;
     }
+    [[nodiscard]] static constexpr unsigned row_align() noexcept { return kRatio; }
     [[nodiscard]] std::size_t snapshot_bytes(unsigned rows) const {
         if (rows > max_positions_ || rows % kRatio != 0U) throw std::invalid_argument("ERNIE KV snapshot extent");
         const auto words = mla_ ? std::size_t{rows} * kMlaCacheWidth
                                 : (std::size_t{rows} + rows / kRatio) * 512U;
         return words * sizeof(std::uint16_t) + (mla_ ? std::size_t{rows} * idx::kDim * sizeof(float) : 0U);
+    }
+    [[nodiscard]] std::size_t range_bytes(unsigned row_begin, unsigned row_end) const {
+        if (row_begin > row_end || row_end > max_positions_ || row_begin % kRatio != 0U || row_end % kRatio != 0U)
+            throw std::invalid_argument("ERNIE KV range extent");
+        return snapshot_bytes(row_end - row_begin);
+    }
+    void export_rows(unsigned row_begin, unsigned row_end, std::span<std::byte> bytes, hipStream_t stream) {
+        if (bytes.size() != range_bytes(row_begin, row_end) || row_end > position_)
+            throw std::logic_error("ERNIE KV export outside the live range");
+        range_copy(row_begin, row_end, bytes.data(), nullptr, stream);
+    }
+    void import_rows(unsigned row_begin, unsigned row_end, std::span<const std::byte> bytes, hipStream_t stream) {
+        if (bytes.size() != range_bytes(row_begin, row_end))
+            throw std::invalid_argument("ERNIE KV import image size");
+        range_copy(row_begin, row_end, nullptr, bytes.data(), stream);
+        if (row_end > position_) position_ = row_end;
     }
     void capture_prefix(unsigned rows, std::span<std::byte> bytes, hipStream_t stream) {
         if (rows > position_ || bytes.size() != snapshot_bytes(rows))
@@ -427,6 +444,26 @@ private:
         at = source_rows * kv_row;
         if (mla_) copy(idx_keys_, std::size_t{rows} * idx::kDim * sizeof(float));
         else copy(cache_ + std::size_t{pool_base_} * 512U, std::size_t{rows / kRatio} * 512U * sizeof(std::uint16_t));
+    }
+    void range_copy(unsigned row_begin, unsigned row_end, std::byte* output, const std::byte* input, hipStream_t stream) {
+        const unsigned rows = row_end - row_begin;
+        if (rows == 0U) return;
+        std::size_t at = 0;
+        const auto copy = [&](void* device, std::size_t size) {
+            if (output) check(hipMemcpyAsync(output + at, device, size, hipMemcpyDeviceToHost, stream), "KV range export");
+            else check(hipMemcpyAsync(device, input + at, size, hipMemcpyHostToDevice, stream), "KV range import");
+            at += size;
+        };
+        const auto kv_row = (mla_ ? kMlaCacheWidth : 512U) * sizeof(std::uint16_t);
+        copy(reinterpret_cast<std::byte*>(cache_) + std::size_t{row_begin} * kv_row, std::size_t{rows} * kv_row);
+        if (mla_) {
+            copy(idx_keys_ + std::size_t{row_begin} * idx::kDim, std::size_t{rows} * idx::kDim * sizeof(float));
+        } else {
+            const std::size_t pool_row_bytes = 512U * sizeof(std::uint16_t);
+            copy(reinterpret_cast<std::byte*>(cache_ + std::size_t{pool_base_} * 512U) +
+                     std::size_t{row_begin / kRatio} * pool_row_bytes,
+                 std::size_t{rows / kRatio} * pool_row_bytes);
+        }
     }
     hipError_t store_cache(const float* input, unsigned rows, unsigned first, unsigned width, hipStream_t stream) {
         return attn_core::cache_rows::store_rows({input, width, nullptr, first, rows, {width, 0U}, cache_, nullptr}, stream);

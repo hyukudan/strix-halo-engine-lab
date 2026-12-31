@@ -18,6 +18,7 @@
 #include "attn_core/dense_flash_prefill.hpp"
 #include "attn_core/group_pool.hpp"
 #include "attn_core/group_score_scan.hpp"
+#include "attn_core/group_score_wmma.hpp"
 #include "attn_core/group_select_kernel.hpp"
 #include "attn_core/sparse_flash_mla.hpp"
 #include "core/f16_dense_q8a8.hpp"
@@ -278,6 +279,10 @@ struct Forward::Impl {
     bool int4_g128_fp32_ref = strix::envcfg::strict_flag("STRIX_HY4_INT4_G128_FP32_REF", false);
     // Opt-in W4A4 iu4 (fwht128, v_wmma_i32_16x16x16_iu4 @ 118.8 TOPS) MoE prefill for native int4_g128 checkpoints.
     bool pf_w4a4_int4 = strix::envcfg::strict_flag("STRIX_HY4_PF_W4A4_INT4", false);
+    bool select_radix3 = strix::envcfg::strict_flag("STRIX_HY4_SELECT_RADIX3", true);
+    unsigned skeys_tile = strix::envcfg::choice("STRIX_HY4_SKEYS_TILE", {"0", "256"}, 1) ? 256U : 0U;
+    bool pf_index_wmma = strix::envcfg::strict_flag("STRIX_HY4_PF_INDEX_WMMA", true) &&
+                         strix::attn_core::group_scan::wmma_device();
     // STRIX_HY4_PF_CONCAT: 0-ULP zero-copy sibling Q8A8 projection concatenation (0=off, 1=all attn siblings, 2=small siblings only).
     // Any value outside {0, 1, 2} is normalized to 0 (off).
     int pf_concat = []() {
@@ -810,8 +815,10 @@ struct Forward::Impl {
     } rot_moe;
     bool head_q8_on = false;                // options.head_q8 (FAST row head_q8 of strix/profiles/hy4.hpp)
     const std::uint8_t* head_q8 = nullptr;  // Q8_0 copy shared by the output.weight projection sites
-    // Opt-in EXACT Cauchy-Schwarz screened greedy LM head (core/hip_screened_head.hpp, STRIX_HY4_SCREENED_LM_HEAD=1).
-    // Default off until live A/B; active on single-node greedy decode when output.weight is Q8_0.
+    // Auto-enabled EXACT Cauchy-Schwarz screened greedy LM head (core/hip_screened_head.hpp;
+    // rollback: STRIX_HY4_SCREENED_LM_HEAD=0 or STRIX_SCREENED_HEAD=0), matching CUDA default.
+    // Active on single-node greedy decode when output.weight is Q8_0 or BF16 and free VRAM headroom allows;
+    // reset on enable_tp().
     bool screened_head_on = false;
     std::unique_ptr<strix::core::hip_screened_head::ResidentScreen> screened_head;
     // TURBO decode_iu4 (strix/profiles/hy4.hpp): calibrated IU4 g64 copies of the admitted Q8_0 projection classes, from the
@@ -1393,7 +1400,8 @@ struct Forward::Impl {
         }
         pr.ik = alloc<float>(R * kIdxDim); pr.pooled = alloc<float>(R / kIdxRatio * kIdxDim);
         pr.iq = alloc<float>(R * kIdxHeads * kIdxDim); pr.hwraw = alloc<float>(R * kIdxHeads);
-        pr.skeys = alloc<std::uint32_t>(R * group_cap); pr.hist0 = alloc<std::uint32_t>(R * 256U);
+        const auto score_rows = skeys_tile ? std::min<std::size_t>(R, skeys_tile) : R;
+        pr.skeys = alloc<std::uint32_t>(score_rows * group_cap); pr.hist0 = alloc<std::uint32_t>(score_rows * 256U);
         pr.ilist = alloc<std::uint32_t>(R * kIndexListStride); pr.list_n = alloc<std::uint32_t>(R);
         pr.erows = alloc<std::uint8_t>(R * std::size_t{c.engram_heads()} * engram_raw_row_bytes()); pr.gate_off = alloc<std::uint8_t>(R);
         void* goh = nullptr;
@@ -1547,6 +1555,10 @@ struct Forward::Impl {
                 const bool wide = parsed->matrix != 2U;
                 const std::uint32_t want_r = wide ? c.expert_ff : c.latent;
                 const std::uint32_t want_c = wide ? c.latent : c.expert_ff;
+                if (m.bits != strix::weight::rot_lut::kPairBits && m.bits != strix::weight::rot_lut::kPair275Bits) {
+                    throw std::runtime_error("hy4 rot-lut: unsupported routed pair width " + std::to_string(m.bits) +
+                                             " (only 325 and 275 are implemented)");
+                }
                 const bool shape_ok = m.bits == strix::weight::rot_lut::kPairBits
                     ? (m.tiles325.shape.rows == want_r && m.tiles325.shape.columns == want_c)
                     : (m.tiles275.shape.rows == want_r && m.tiles275.shape.columns == want_c);
@@ -1769,33 +1781,56 @@ struct Forward::Impl {
     }
     void build_screened_head() {
         screened_head.reset();
-        if (!screened_head_on || last != c.layers || rot_head.rows != 0U || w.find("output.weight") == w.end())
+        if (!screened_head_on || last != c.layers || rot_head.rows != 0U || tp.ep2_loaded_rank >= 0 ||
+            w.find("output.weight") == w.end())
             return;
         if (!strix::core::screened_head_plan::enabled()) return;
         const auto& tw = t("output.weight");
         if ((tw.type != 8U && tw.type != 30U) || tw.dims.size() != 2U || tw.dims[0] != c.hidden || tw.dims[1] != c.vocab)
             return;
         if (iu4.sources.count(tw.p) != 0U || q6.sources.count(tw.p) != 0U) return;
-        std::unique_ptr<strix::core::hip_screened_head::ResidentScreen> screen;
-        const char* fmt_tag = "q8_0";
-        if (tw.type == 8U) {
-            const std::size_t q8_stride = row_bytes(8U, c.hidden);
-            screen = std::make_unique<strix::core::hip_screened_head::ResidentScreen>(
-                tw.p, q8_stride, c.vocab, c.hidden, 0.0F, s,
-                strix::core::screened_head_plan::kQ8PlaneBits, 1U,
-                strix::core::tiered_head::Order::dense16);
-        } else {
-            fmt_tag = "bf16";
-            screen = std::make_unique<strix::core::hip_screened_head::ResidentScreen>(
-                reinterpret_cast<const std::uint16_t*>(tw.p), c.vocab, c.hidden, 0.0F, s,
-                strix::core::screened_head_plan::plane_bits(), 1U);
+
+        std::size_t dev_free = 0U, dev_total = 0U;
+        const bool dev_ok = (hipMemGetInfo(&dev_free, &dev_total) == hipSuccess);
+        if (!dev_ok) (void)hipGetLastError();
+        const std::uint64_t est_plane_bytes = (tw.type == 30U)
+            ? (std::uint64_t{c.vocab} * c.hidden * 2ULL)
+            : ((std::uint64_t{c.vocab} * c.hidden) / 2ULL);
+        const std::uint64_t est_scratch_bytes =
+            static_cast<std::uint64_t>(strix::core::screened_head_plan::scratch_layout(
+                c.vocab, strix::core::hip_screened_head::ResidentScreen::kCapacity).bytes);
+        constexpr std::uint64_t kMinVramHeadroomBytes = 1ULL << 30U;
+        if (dev_ok && static_cast<std::uint64_t>(dev_free) < est_plane_bytes + est_scratch_bytes + kMinVramHeadroomBytes) {
+            report.queue_line += "decode head screened_lm_head=off reason=insufficient_vram\n";
+            return;
         }
-        if (screen && screen->usable()) {
-            report.queue_line += std::string("decode head screened_lm_head=") + fmt_tag + " bits=" +
-                                 std::to_string(screen->plane_bits()) +
-                                 " device_MiB=" +
-                                 std::to_string(static_cast<double>(screen->device_bytes()) / 1048576.0) + "\n";
-            screened_head = std::move(screen);
+
+        try {
+            std::unique_ptr<strix::core::hip_screened_head::ResidentScreen> screen;
+            const char* fmt_tag = "q8_0";
+            if (tw.type == 8U) {
+                const std::size_t q8_stride = row_bytes(8U, c.hidden);
+                screen = std::make_unique<strix::core::hip_screened_head::ResidentScreen>(
+                    tw.p, q8_stride, c.vocab, c.hidden, 0.0F, s,
+                    strix::core::screened_head_plan::kQ8PlaneBits, 1U,
+                    strix::core::tiered_head::Order::dense16);
+            } else {
+                fmt_tag = "bf16";
+                screen = std::make_unique<strix::core::hip_screened_head::ResidentScreen>(
+                    reinterpret_cast<const std::uint16_t*>(tw.p), c.vocab, c.hidden, 0.0F, s,
+                    strix::core::screened_head_plan::plane_bits(), 1U);
+            }
+            if (screen && screen->usable()) {
+                report.queue_line += std::string("decode head screened_lm_head=") + fmt_tag + " bits=" +
+                                     std::to_string(screen->plane_bits()) +
+                                     " device_MiB=" +
+                                     std::to_string(static_cast<double>(screen->device_bytes()) / 1048576.0) + "\n";
+                screened_head = std::move(screen);
+            }
+        } catch (const std::exception& e) {
+            screened_head.reset();
+            (void)hipGetLastError();
+            report.queue_line += std::string("decode head screened_lm_head=off reason=") + e.what() + "\n";
         }
     }
     // Drafter-only compaction of blk.<layers> (blk.42) MTP routed experts: existing Q4_K_M packs ship blk.42 experts
@@ -4254,20 +4289,47 @@ struct Forward::Impl {
     // of each row's visible groups, G6 select -> pr.ilist [n][stride] / pr.list_n [n].
     void index_select_rows(std::uint32_t l, std::uint32_t p, std::uint32_t n, std::uint32_t a) {
         namespace rp = strix::ops::rope;
-        namespace gs = strix::attn_core::group_scan;
         linear_rows(blk(l, "indexer.attn_q_b.weight"), pr.qa + std::size_t{a} * c.q_lora, c.q_lora, kIdxHeads * kIdxDim, n, pr.iq);
         const auto [cs_idx, sn_idx] = rope_tables_for_slot(bound, true, p, p + n);
         rp::launch<rp::Round::bf16>({pr.iq, n, kIdxHeads, kIdxHeads * kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cs_idx, sn_idx, iota + p, false},
                                     s);
         linear_rows(blk(l, "indexer.proj.weight"), pr.xn + std::size_t{a} * c.hidden, c.hidden, kIdxHeads, n, pr.hwraw, false);
-        check(hipMemsetAsync(pr.hist0, 0, std::size_t{n} * 256U * sizeof(std::uint32_t), s), "score histogram rows clear");
+        // Stream order makes score scratch reusable once the preceding tile has emitted its lists.
+        for (unsigned offset = 0; offset < n;) {
+            const unsigned rows = skeys_tile ? std::min(skeys_tile, n - offset) : n;
+            index_score_tile(l, p + offset, rows, offset);
+            offset += rows;
+        }
+    }
+
+    void index_score_tile(unsigned l, unsigned p, unsigned n, unsigned offset) {
+        namespace gs = strix::attn_core::group_scan;
+        const auto* query = pr.iq + std::size_t{offset} * kIdxHeads * kIdxDim;
+        const auto* weights = pr.hwraw + std::size_t{offset} * kIdxHeads;
+        auto* counts = pr.list_n + offset;
         const unsigned P = gi::visible_groups(preset::indexer, p + n - 1U);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gs::score_kernel<ScanView>), dim3((P + gs::kThreads - 1U) / gs::kThreads, n), dim3(gs::kThreads), 0, s,
-                           ScanRows{gkeys[l], iota + p}, static_cast<const float*>(pr.iq), static_cast<const float*>(pr.hwraw), pr.skeys, group_cap,
-                           pr.hist0);
+        bool scored = false;
+        if (pf_index_wmma) {
+            // Only this tile's counts are dead until selection.
+            check(hipMemsetAsync(counts, 0, sizeof(std::uint32_t), s), "group key bound clear");
+            scored = gs::try_group_wmma<ScanView>({ScanRows{gkeys[l], iota + p}, query, weights, pr.skeys,
+                                                   pr.hist0, counts, n, group_cap, P},
+                                                  gi::pick_count(preset::indexer), s);
+        }
+        if (!scored) {
+            check(hipMemsetAsync(pr.hist0, 0, std::size_t{n} * 256U * sizeof(std::uint32_t), s), "score histogram rows clear");
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gs::score_kernel<ScanView>), dim3((P + gs::kThreads - 1U) / gs::kThreads, n), dim3(gs::kThreads), 0, s,
+                               ScanRows{gkeys[l], iota + p}, query, weights, pr.skeys, group_cap, pr.hist0);
+        }
         check(hipGetLastError(), "group score rows launch");
-        strix::attn_core::group_select::enqueue_select<SelectView>(strix::attn_core::group_select::PositionRows{iota + p}, n, pr.skeys, group_cap,
-                                                                  pr.hist0, pr.ilist, pr.list_n, s);
+        namespace sel = strix::attn_core::group_select;
+        auto* lists = pr.ilist + std::size_t{offset} * kIndexListStride;
+        if (select_radix3 && P > gi::pick_count(preset::indexer)) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(sel::radix3_kernel<SelectView>), dim3(n), dim3(1024), 0, s,
+                                sel::PositionRows{iota + p}, pr.skeys, group_cap, lists, counts);
+        } else {
+            sel::enqueue_select<SelectView>(sel::PositionRows{iota + p}, n, pr.skeys, group_cap, pr.hist0, lists, counts, s);
+        }
         check(hipGetLastError(), "group select rows launch");
     }
 
@@ -5637,7 +5699,7 @@ struct Forward::Impl {
         if (a >= b || b > c.layers || (head && b != c.layers)) throw std::invalid_argument("hy4 hip forward: range window layers");
         if (pos != 0U) throw std::logic_error("hy4 hip forward: range windows start a prompt (reset first)");
         const auto R = static_cast<std::uint32_t>(win.size());
-        const auto plan = stage_window_plan(start, R, rmax);
+        const auto plan = prompt_plan(start, R, rmax);
         if (plan.windows.size() != 1U || plan.tail != 0U || plan.windows.front().p0 != start || plan.windows.front().rows != R)
             throw std::logic_error("hy4 hip forward: a range window is one whole prompt window (no tail rows)");
         if (std::size_t{start} + R > context) throw std::runtime_error("hy4 hip forward: context full");
@@ -6196,7 +6258,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (o.verify_rows > verify_limit) throw std::invalid_argument("hy4 hip forward: verify rows exceed the arena");
     impl_->vr.max = o.verify_rows;
     impl_->head_q8_on = o.head_q8;
-    impl_->screened_head_on = strix::envcfg::strict_flag("STRIX_HY4_SCREENED_LM_HEAD", false);
+    impl_->screened_head_on = strix::envcfg::strict_flag("STRIX_HY4_SCREENED_LM_HEAD", true);
     impl_->rot_binding = o.rot_lut;
     impl_->iu4_set = o.decode_iu4;
     impl_->pf_expert_a8 = o.prefill_expert_a8;

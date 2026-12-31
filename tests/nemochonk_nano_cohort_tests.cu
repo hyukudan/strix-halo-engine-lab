@@ -268,7 +268,7 @@ void init_synthetic_runner(gn::NanoRunner& runner, unsigned slots, bool skip_ind
     runner.local_gdp_heads = runner.cfg.gdp_heads;
     const unsigned idx_d = skip_indexer ? 0U : runner.cfg.idx_dim;
     for (unsigned l : {0U, 2U}) {
-        runner.gdp_state.emplace(l, std::make_unique<gpu::Recurrent<128, 64, 3, 4>>(runner.local_gdp_heads));
+        runner.gdp_state.emplace(l, std::make_unique<gn::NanoRunner::GdpStorage>(runner.local_gdp_heads));
     }
     for (unsigned l : {1U, 3U}) {
         runner.attn_cache.emplace(l, std::make_unique<gn::DeviceAttnCache>(

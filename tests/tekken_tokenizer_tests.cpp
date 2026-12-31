@@ -16,12 +16,12 @@ void exercise(const Tekken &t) {
     auto ids = t.encode(text);
     check(t.decode(ids) == text && std::find(ids.begin(), ids.end(), 10) == ids.end());
     check(t.chat("Hi") == t.chat("Hi", "high"));
-    for (auto tier : {"low", "high", "max"}) {
+    for (auto tier : {"low", "medium", "high", "max"}) {
         auto prompt = t.chat("Hi", tier);
         check(prompt.front() == 1 && t.decode(prompt).find(tier) != std::string::npos);
     }
     try {
-        t.chat("Hi", "medium");
+        t.chat("Hi", "invalid");
         check(false);
     } catch (const std::invalid_argument &) {
     }

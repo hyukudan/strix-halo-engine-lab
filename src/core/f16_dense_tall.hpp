@@ -30,7 +30,9 @@
 #include "strix/env_flags.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "strix/hip/core/f32_to_x16_fast.cuh"
 #include "../hip/weight/arch/gfx1151_sources.hpp"
 #include "f16_dense_tall_plan.hpp"
 #include "f16_hilo_math.hpp"
@@ -745,10 +747,14 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
                 const ColumnTile ct = cols.tile(tile);
                 if (!detail::uni(ct.live ? 1U : 0U)) continue;
                 const auto st = s.open(tile, ct, c);
+                if constexpr (requires { s.put_fragment(st, row0, lane, nr, acc[t]); }) {
+                    s.put_fragment(st, row0, lane, nr, acc[t]);
+                } else {
 #pragma unroll
-                for (unsigned j = 0; j < 8U; ++j) {
-                    const unsigned r = row0 + 2U * j + (lane >> 4U);
-                    if (r < nr) s.put(st, r, acc[t][j]);
+                    for (unsigned j = 0; j < 8U; ++j) {
+                        const unsigned r = row0 + 2U * j + (lane >> 4U);
+                        if (r < nr) s.put(st, r, acc[t][j]);
+                    }
                 }
             }
         }
@@ -770,24 +776,34 @@ inline std::size_t x16_bytes(unsigned rows, unsigned in) { return static_cast<st
 struct TileRne {
     template <class V8> __device__ __forceinline__ static void apply(V8&) {}
 };
-// One thread per 8-input chunk (in % 64 == 0; a quantiser with lane groups needs in % 128 == 0).
+// TileRne4 uses four inputs per thread. Other policies use eight inputs per thread (in % 64 == 0; a quantiser with lane groups needs in % 128 == 0).
 template <class Q = TileRne> __global__ __launch_bounds__(256) void x16_tiles_kernel(const float* __restrict__ x, _Float16* __restrict__ xt,
                                                                                     unsigned rows, unsigned in) {
-    const unsigned chunks = in / 8U;
-    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * 256U + threadIdx.x;
-    if (i >= static_cast<std::size_t>(rows) * chunks) return;
-    const unsigned r = static_cast<unsigned>(i / chunks), c = static_cast<unsigned>(i % chunks);
-    const float4 a = *reinterpret_cast<const float4*>(x + static_cast<std::size_t>(r) * in + c * 8U);
-    const float4 b = *reinterpret_cast<const float4*>(x + static_cast<std::size_t>(r) * in + c * 8U + 4U);
-    using H8 = _Float16 __attribute__((ext_vector_type(8)));
-    using F8 = float __attribute__((ext_vector_type(8)));
-    F8 v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    Q::apply(v);
-    const H8 h = {static_cast<_Float16>(v[0]), static_cast<_Float16>(v[1]), static_cast<_Float16>(v[2]), static_cast<_Float16>(v[3]),
-                  static_cast<_Float16>(v[4]), static_cast<_Float16>(v[5]), static_cast<_Float16>(v[6]), static_cast<_Float16>(v[7])};
-    *reinterpret_cast<H8*>(xt + (static_cast<std::size_t>(c / 8U) * rows + r) * 64U + (c % 8U) * 8U) = h;
+    if constexpr (std::is_same_v<Q, TileRne4>) {
+        TileRne4::apply_tile(x, xt, rows, in);
+    } else {
+        const unsigned chunks = in / 8U;
+        const std::size_t i = static_cast<std::size_t>(blockIdx.x) * 256U + threadIdx.x;
+        if (i >= static_cast<std::size_t>(rows) * chunks) return;
+        const unsigned r = static_cast<unsigned>(i / chunks), c = static_cast<unsigned>(i % chunks);
+        const float4 a = *reinterpret_cast<const float4*>(x + static_cast<std::size_t>(r) * in + c * 8U);
+        const float4 b = *reinterpret_cast<const float4*>(x + static_cast<std::size_t>(r) * in + c * 8U + 4U);
+        using H8 = _Float16 __attribute__((ext_vector_type(8)));
+        using F8 = float __attribute__((ext_vector_type(8)));
+        F8 v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        Q::apply(v);
+        const H8 h = {static_cast<_Float16>(v[0]), static_cast<_Float16>(v[1]), static_cast<_Float16>(v[2]), static_cast<_Float16>(v[3]),
+                      static_cast<_Float16>(v[4]), static_cast<_Float16>(v[5]), static_cast<_Float16>(v[6]), static_cast<_Float16>(v[7])};
+        *reinterpret_cast<H8*>(xt + (static_cast<std::size_t>(c / 8U) * rows + r) * 64U + (c % 8U) * 8U) = h;
+    }
 }
 template <class Q = TileRne> inline void enqueue_x16_tiles(const float* x, _Float16* xt, unsigned rows, unsigned in, hipStream_t s) {
+    if constexpr (std::is_same_v<Q, TileRne4>) {
+        if (rows && in >= 64U)
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, x16_tiles_kernel<Q>, dim3((rows - 1U) / 16U + 1U, in / 64U),
+                                 dim3(256), 0, s, x, xt, rows, in);
+        return;
+    }
     const std::size_t n = static_cast<std::size_t>(rows) * (in / 8U);
     if (n) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, x16_tiles_kernel<Q>, dim3(static_cast<unsigned>((n + 255U) / 256U)), dim3(256), 0, s, x, xt, rows, in);
 }

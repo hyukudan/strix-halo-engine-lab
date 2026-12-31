@@ -2,11 +2,46 @@
 #include "strix/serve/json.hpp"
 #include <strix/weight/admission.hpp>
 #include <strix/weight/levers.hpp>
+#include <strix/weight/tensor_rank.hpp>
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <sstream>
 namespace strix::weight {
+Status check_matrix_shape(const std::vector<std::uint64_t>& raw, const Shape& expected,
+                          const Geometry& wire, CheckedMatrixShape& out) {
+    const auto rank = expected.rank;
+    if (rank != 2 && rank != 3)
+        return {Error::unsupported_shape, "expected dense [K,N] or expert [K,N,E] rank"};
+    if (!rank_at_most(raw, rank)) {
+        if (raw.size() < rank)
+            return {Error::unsupported_shape, raw.empty() ? "missing K" : raw.size() == 1 ? "missing N" : "missing E"};
+        return {Error::unsupported_shape, "non-singleton trailing axis"};
+    }
+    Shape logical{{}, rank};
+    for (std::size_t i = 0; i < rank; ++i) {
+        if (!raw[i]) return {Error::unsupported_shape, "zero matrix extent"};
+        if (raw[i] != expected.dims[i])
+            return {Error::unsupported_shape, i == 0 ? "K mismatch" : i == 1 ? "N mismatch" : "E mismatch"};
+        logical.dims[i] = raw[i];
+    }
+    if (!wire.row_addressable || !wire.block_elements || !wire.block_bytes || !wire.row_alignment)
+        return {Error::malformed, "invalid wire row geometry"};
+    const auto k = raw[0];
+    if (k % wire.block_elements || k % wire.row_alignment)
+        return {Error::unsupported_shape, "K violates wire block or row alignment"};
+    constexpr auto limit = std::numeric_limits<std::uint64_t>::max();
+    const auto blocks = k / wire.block_elements;
+    if (blocks > limit / wire.block_bytes) return {Error::unsupported_shape, "row bytes overflow"};
+    const auto row = blocks * wire.block_bytes;
+    if (row > limit / raw[1]) return {Error::unsupported_shape, "matrix bytes overflow"};
+    const auto matrix = row * raw[1];
+    const auto experts = rank == 3 ? raw[2] : 1U;
+    if (matrix > limit / experts) return {Error::unsupported_shape, "payload bytes overflow"};
+    out = {logical, row, matrix, matrix * experts};
+    return {Error::ok, {}};
+}
+
 std::optional<StrixPackLoad> bind_strixpack_load(profile::Resolution& resolution) {
     std::optional<StrixPackLoad> selected;
     unsigned selected_priority = 0U;
@@ -227,8 +262,9 @@ namespace {
 Status eligible(const ResolveRequest& r, const Candidate& c) {
     if (c.validate) { auto s = c.validate(r.tensor->weight, r.workload, r.hardware); if (!s) return s; }
     if (c.backend != r.hardware.backend) return {Error::unsupported_backend, "candidate backend differs from execution context"};
-    if (!(c.storage == r.tensor->weight.storage)) return {Error::unknown_format, "candidate storage differs from admitted tensor"};
-    if (!(c.arithmetic == r.required_arithmetic)) return {Error::unsupported_arithmetic, "no memory fallback to a different arithmetic contract"};
+    const auto identity = weight_identity(c);
+    if (!(identity.wire_format == r.tensor->weight.storage)) return {Error::unknown_format, "candidate storage differs from admitted tensor"};
+    if (!(identity.arithmetic == r.required_arithmetic)) return {Error::unsupported_arithmetic, "no memory fallback to a different arithmetic contract"};
     if (r.maximum_permission == Exactness::operand_exact && c.exactness != Exactness::operand_exact)
         return {Error::unsupported_arithmetic, "operand-exact permission is restricted to operand tests"};
     if (c.exactness == Exactness::operand_exact && r.maximum_permission != Exactness::operand_exact)

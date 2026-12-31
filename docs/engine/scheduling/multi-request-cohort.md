@@ -2,6 +2,13 @@
 
 ## Shared serving decoder
 
+DeepSeek 4.1 can opt into experimental greedy dynamic verification with
+`STRIX_COHORT_RAGGED_VERIFY=1` (default off). At 8 or 16 lanes the planner
+uses lane acceptance history and the current row prices to allocate spare
+rows within each admitted window. Cold lanes retain the existing probing
+policy. Uniform windows, fixed depth and exact schedules keep their usual
+planner. This option has no device qualification yet.
+
 The shared cohort decoder owns admission, round scheduling, per-lane verification and
 token publication for several independent requests. A backend binds prompt completion,
 target forward and state commit hooks. Where the binding supports mixed rounds, prompt
@@ -386,8 +393,8 @@ rows per request, groups of four requests per 8-row window).
 
 The receipt (`mode` `native-mtp-cohort-tiled-prompt-target-verified-greedy|sampled`) has the fields of the serial
 cohort receipt plus each request's tiled prompt receipt, its prompt time and restored tokens; the replay errors are
-those of the shared calibration replay. `STRIX_BATCH_INTERLEAVE=1` interleaves the prompts with the decode cycles
-(then the cycle wall includes the prompts).
+those of the shared calibration replay. Lockstep runs interleave prompts with decode cycles by default outside baseline mode
+(the cycle wall includes the prompts). Set `STRIX_BATCH_INTERLEAVE=0` to admit whole prompts.
 
 ## Per-request state
 

@@ -1,8 +1,10 @@
 #pragma once
 // Image-only admission and checkpoint policy for the shared H3 DiT.
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include "h3/block/host_ref.hpp"
 #include "h3/block/sampler.hpp"
 
@@ -112,6 +114,71 @@ inline void load_image_pdd(GlobalWeights& g, const SafeTensors& st, const ImageC
     g.pdd_steps = 6; g.pdd_fused = true;
 }
 
+inline std::string image_model_root(std::filesystem::path dit) {
+    auto root = dit.lexically_normal();
+    if (root.filename().empty()) root = root.parent_path();
+    if (root.extension() == ".safetensors") root = root.parent_path();
+    if (root.filename() == "diffusion_models" || root.filename() == "transformer")
+        root = root.parent_path();
+    return root.empty() ? "." : root.string();
+}
+
+inline std::uint64_t image_float_digest(const std::vector<float>& values) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(values.data());
+    std::uint64_t h = 14695981039346656037ULL;
+    for (std::size_t i = 0; i < values.size() * sizeof(float); ++i)
+        h = (h ^ bytes[i]) * 1099511628211ULL;
+    return h;
+}
+
+// Shape and relative magnitudes cannot distinguish offsets from complete heads.
+// Explicit selection wins over discovery. Never combine two explicit sources.
+struct ImagePdd {
+    std::string bank, sidecar;
+
+    void select(const std::string& option, const std::string& value) {
+        if (!bank.empty() || !sidecar.empty() || value.empty())
+            throw std::invalid_argument("image: supply exactly one nonempty PDD source");
+        if (option == "--pdd-fused-heads") sidecar = value;
+        else if (option == "--pdd-bank" && (value == "raw" || value == "fused")) bank = value;
+        else throw std::invalid_argument("image: --pdd-bank requires raw or fused");
+    }
+
+    void resolve(const std::string& model) {
+        if (bank.empty() && sidecar.empty()) {
+            const auto path = std::filesystem::path(model) / "pdd_fused_heads.safetensors";
+            if (!std::filesystem::exists(path))
+                throw std::invalid_argument("image: ambiguous PDD bank, specify --pdd-bank raw|fused or --pdd-fused-heads FILE");
+            sidecar = path.string();
+        }
+        if (!sidecar.empty() && !std::filesystem::is_regular_file(sidecar))
+            throw std::invalid_argument("image: missing fused PDD sidecar");
+    }
+
+    void apply(GlobalWeights& g, const ImageConfig& cfg, std::ostream& receipt) const {
+        if (g.audio_enabled || g.pdd_fused || cfg.sigmas.size() != 7)
+            throw std::invalid_argument("image: expected unresolved image PDD weights");
+        if (!sidecar.empty() && bank.empty()) {
+            load_image_pdd(g, SafeTensors(sidecar), cfg);
+        } else if (sidecar.empty() && (bank == "raw" || bank == "fused")) {
+            auto& out = g.video_out;
+            constexpr std::size_t slice = std::size_t(kVideoPatch) * kHidden;
+            if (g.pdd_steps != 6 || out.n != 6 * kVideoPatch || out.k != kHidden ||
+                out.w.size() != 6 * slice || out.b.size() != 6 * kVideoPatch)
+                throw std::invalid_argument("image: expected six complete embedded PDD heads");
+            if (bank == "raw") {
+                for (std::size_t i = slice; i < out.w.size(); ++i) out.w[i] += out.w[i % slice];
+                for (std::size_t i = kVideoPatch; i < out.b.size(); ++i) out.b[i] += out.b[i % kVideoPatch];
+            }
+            g.pdd_fused = true;
+        } else throw std::invalid_argument("image: unresolved or conflicting PDD source");
+        receipt << "{\"image_pdd\":\"" << (sidecar.empty() ? bank : "fused-sidecar")
+                << "\",\"sigma_hash\":" << image_float_digest(cfg.sigmas)
+                << ",\"head_weight_hash\":" << image_float_digest(g.video_out.w)
+                << ",\"head_bias_hash\":" << image_float_digest(g.video_out.b) << "}\n";
+    }
+};
+
 // The image schedule has only six target times and one reference time. Evaluate raw
 // adaLN once, then store the resulting FP32 columns. This is finite evaluation,
 // never a curve fit, interpolation, quantization, or a change to the video loader.
@@ -154,11 +221,51 @@ private:
     std::vector<float> times_, embeds_;
 };
 
+inline std::uint32_t image_warmup_count(bool synthetic_benchmark, std::optional<std::uint32_t> requested) {
+    return requested.value_or(synthetic_benchmark ? 1U : 0U);
+}
+
+// Each warmup starts a fresh step zero. Discard its carry before sampling.
+template<class Forward>
+void warmup_image_step(const ImageConfig& c, const std::vector<float>& noise, const StreamInputs& in,
+                       bool resident, Forward forward) {
+    const float sigma = c.sigmas.at(0);
+    const auto x = initial_state(sigma, noise, {});
+    if (!resident) {
+        forward(x, sigma, nullptr);
+        return;
+    }
+    ImageEulerStep step;
+    step.rows = patchify_video(x.video.data(), 1, in.H, in.W);
+    step.dt = c.sigmas.at(1) - sigma;
+    forward(AvState{}, sigma, &step);
+}
+
 // Six no-CFG model evaluations; sampler carry and FP32 Euler operation order are shared with video.
 inline AvState sample_image(const ImageConfig& c, const std::vector<float>& noise, const AvModelFn& model) {
     SamplerCarry carry;
     carry.x = initial_state(c.sigmas.front(), noise, {});
     sample_steps(model, carry, c.sigmas, SamplerKind::euler, c.sigmas.size() - 1);
     return carry.x;
+}
+
+template<class Forward>
+AvState sample_image_steps(const ImageConfig& c, const std::vector<float>& noise, const StreamInputs& in,
+                           bool resident, Forward forward) {
+    if (!resident)
+        return sample_image(c, noise, [&](const AvState& x, float s) { return forward(x, s, nullptr); });
+    if (c.sigmas.size() != 7 || in.T != 1 || !in.H || !in.W || in.H % 2 || in.W % 2 ||
+        in.audio_t || !in.cond_video.empty() || noise.size() != std::size_t(24) * in.H * in.W)
+        throw std::invalid_argument("device Euler requires six text-to-image steps");
+    const auto x = initial_state(c.sigmas.front(), noise, {});
+    ImageEulerStep step;
+    step.rows = patchify_video(x.video.data(), 1, in.H, in.W);
+    for (; step.index < 6; ++step.index) {
+        const float s = c.sigmas[step.index];
+        step.dt = c.sigmas[step.index + 1] - s;
+        forward(AvState{}, s, &step);
+    }
+    if (!step.complete || step.rows.size() != noise.size()) throw std::runtime_error("missing device Euler result");
+    return {unpatchify_video(step.rows.data(), 1, in.H, in.W), {}};
 }
 }  // namespace strix::h3::block

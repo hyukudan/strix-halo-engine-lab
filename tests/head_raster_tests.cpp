@@ -64,18 +64,21 @@ int main() {
     require(!geo::head_raster(200058U, 31U).active() && geo::head_raster(200058U, 32U).active(), "threshold 32");
     require(!geo::head_raster(0U, 512U).active(), "empty shape");
 
-    // Switch: exact "1" only, default off.
+    // Both switches accept complete boolean spellings, with opposite defaults.
+    for (const char* value : {"1", "true", "on", "yes", "ON"}) {
+        require(strix::serve::head_raster_parse(value), "raster enabled");
+        require(strix::serve::router_rows_split_parse(value), "router split enabled");
+    }
+    for (const char* value : {"0", "false", "off", "no", "OFF"}) {
+        require(!strix::serve::head_raster_parse(value), "raster disabled");
+        require(!strix::serve::router_rows_split_parse(value), "router split disabled");
+    }
     require(!strix::serve::head_raster_parse(nullptr), "unset is off");
-    require(strix::serve::head_raster_parse("1"), "1 is on");
-    for (const char* off : {"", "0", "true", "on", "1 ", "11", "yes"})
-        require(!strix::serve::head_raster_parse(off), "only exact 1 enables");
-
-    // Router row split of the FP32 grid entry (the server's and the command line's one resolver): default on, only an
-    // exact "0" restores the short-row bucket; the process value is the parse of the environment.
     require(strix::serve::router_rows_split_parse(nullptr), "router split: unset is on");
-    require(!strix::serve::router_rows_split_parse("0"), "router split: 0 is off");
-    for (const char* on_value : {"", "1", "00", "0 ", "off", "false"})
-        require(strix::serve::router_rows_split_parse(on_value), "router split: only exact 0 disables");
+    for (const char* value : {"", "1 ", "11", "00", "0 ", "on "}) {
+        require(!strix::serve::head_raster_parse(value), "invalid raster flag defaults off");
+        require(strix::serve::router_rows_split_parse(value), "invalid router flag defaults on");
+    }
     require(strix::serve::router_rows_split_enabled() ==
                 strix::serve::router_rows_split_parse(
                     strix::envcfg::lookup_unrecorded(strix::serve::kRouterRowsSplitControl)),

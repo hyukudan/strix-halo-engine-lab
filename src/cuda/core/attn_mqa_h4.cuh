@@ -54,20 +54,63 @@ __device__ __forceinline__ void attend_mqa_h4(
             const std::uint8_t *kp = kv + std::size_t(p) * 2U * Dim;
             const float sc0 = kv_scales[std::size_t(p) * 4U];
             const float sc1 = kv_scales[std::size_t(p) * 4U + 1U];
-            for (unsigned i = 0; i < 128U; ++i) {
-                const float kv_i = weight::scalar_float::e4m3(kp[i]) * sc0;
-                a0 = fmaf(q0[i], kv_i, a0);
-                a1 = fmaf(q1[i], kv_i, a1);
-                a2 = fmaf(q2[i], kv_i, a2);
-                a3 = fmaf(q3[i], kv_i, a3);
+            const uint4 *kp4 = reinterpret_cast<const uint4 *>(kp);
+            const float4 *q0f4 = reinterpret_cast<const float4 *>(q0);
+            const float4 *q1f4 = reinterpret_cast<const float4 *>(q1);
+            const float4 *q2f4 = reinterpret_cast<const float4 *>(q2);
+            const float4 *q3f4 = reinterpret_cast<const float4 *>(q3);
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            auto dot_u32_4 = [&](std::uint32_t w, unsigned qi) {
+                const float k0 = weight::scalar_float::e4m3(w & 0xFFU);
+                const float k1 = weight::scalar_float::e4m3((w >> 8U) & 0xFFU);
+                const float k2 = weight::scalar_float::e4m3((w >> 16U) & 0xFFU);
+                const float k3 = weight::scalar_float::e4m3(w >> 24U);
+                const float4 v0 = __ldg(q0f4 + qi);
+                const float4 v1 = __ldg(q1f4 + qi);
+                const float4 v2 = __ldg(q2f4 + qi);
+                const float4 v3 = __ldg(q3f4 + qi);
+                a0 = fmaf(v0.x, k0, fmaf(v0.y, k1, fmaf(v0.z, k2, fmaf(v0.w, k3, a0))));
+                a1 = fmaf(v1.x, k0, fmaf(v1.y, k1, fmaf(v1.z, k2, fmaf(v1.w, k3, a1))));
+                a2 = fmaf(v2.x, k0, fmaf(v2.y, k1, fmaf(v2.z, k2, fmaf(v2.w, k3, a2))));
+                a3 = fmaf(v3.x, k0, fmaf(v3.y, k1, fmaf(v3.z, k2, fmaf(v3.w, k3, a3))));
+            };
+            #pragma unroll
+            for (unsigned c = 0; c < 8U; ++c) {
+                const uint4 kv4 = __ldg(kp4 + c);
+                const unsigned qi = c << 2U;
+                dot_u32_4(kv4.x, qi);
+                dot_u32_4(kv4.y, qi + 1U);
+                dot_u32_4(kv4.z, qi + 2U);
+                dot_u32_4(kv4.w, qi + 3U);
             }
-            for (unsigned i = 128U; i < Dim; ++i) {
-                const float kv_i = weight::scalar_float::e4m3(kp[i]) * sc1;
-                a0 = fmaf(q0[i], kv_i, a0);
-                a1 = fmaf(q1[i], kv_i, a1);
-                a2 = fmaf(q2[i], kv_i, a2);
-                a3 = fmaf(q3[i], kv_i, a3);
+            a0 *= sc0; a1 *= sc0; a2 *= sc0; a3 *= sc0;
+            auto dot_u32_4_hi = [&](std::uint32_t w, unsigned qi) {
+                const float k0 = weight::scalar_float::e4m3(w & 0xFFU);
+                const float k1 = weight::scalar_float::e4m3((w >> 8U) & 0xFFU);
+                const float k2 = weight::scalar_float::e4m3((w >> 16U) & 0xFFU);
+                const float k3 = weight::scalar_float::e4m3(w >> 24U);
+                const float4 v0 = __ldg(q0f4 + qi);
+                const float4 v1 = __ldg(q1f4 + qi);
+                const float4 v2 = __ldg(q2f4 + qi);
+                const float4 v3 = __ldg(q3f4 + qi);
+                b0 = fmaf(v0.x, k0, fmaf(v0.y, k1, fmaf(v0.z, k2, fmaf(v0.w, k3, b0))));
+                b1 = fmaf(v1.x, k0, fmaf(v1.y, k1, fmaf(v1.z, k2, fmaf(v1.w, k3, b1))));
+                b2 = fmaf(v2.x, k0, fmaf(v2.y, k1, fmaf(v2.z, k2, fmaf(v2.w, k3, b2))));
+                b3 = fmaf(v3.x, k0, fmaf(v3.y, k1, fmaf(v3.z, k2, fmaf(v3.w, k3, b3))));
+            };
+            #pragma unroll
+            for (unsigned c = 8U; c < 16U; ++c) {
+                const uint4 kv4 = __ldg(kp4 + c);
+                const unsigned qi = c << 2U;
+                dot_u32_4_hi(kv4.x, qi);
+                dot_u32_4_hi(kv4.y, qi + 1U);
+                dot_u32_4_hi(kv4.z, qi + 2U);
+                dot_u32_4_hi(kv4.w, qi + 3U);
             }
+            a0 = fmaf(b0, sc1, a0);
+            a1 = fmaf(b1, sc1, a1);
+            a2 = fmaf(b2, sc1, a2);
+            a3 = fmaf(b3, sc1, a3);
         }
         const float v0 = a0 * inv_sqrt_d;
         const float v1 = a1 * inv_sqrt_d;

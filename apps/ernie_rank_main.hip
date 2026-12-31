@@ -732,6 +732,8 @@ int run(int argc, char** argv) {
     const auto rot_lut = strix::ernie::bind_rot_lut_pack(settings.model, settings.product.profile, std::cerr);
     // The other shared multipliers (paged KV, burst gear, paged lookup) have no binding here: refused or recorded.
     strix::ernie::require_unbound_levers(settings.product.profile, std::cerr);
+    if (const auto notice = pr::prefill_ladder_fallback_notice(settings); !notice.empty())
+        std::cerr << notice << '\n';
     pr::resolve_settings(settings);
     for (const auto& c : chats)
         if (c.prompt.empty() || c.prompt.size() + generate > settings.context)

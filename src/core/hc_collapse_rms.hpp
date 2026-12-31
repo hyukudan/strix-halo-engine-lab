@@ -4,6 +4,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 
 #include "core/hc_core.hpp"
+#include "strix/hip/core/hc_x16_writer.cuh"
 #include "ops/norm/norm_device.hpp"
 
 namespace strix::core::hc {
@@ -24,6 +25,13 @@ __device__ __forceinline__ void collapse_rms_norm_row(float* sums, const float* 
     for (unsigned c = 0; c < NextS.streams; ++c) p[c] = pre[c];
 
     float* const row_out = ops::norm::replaces_row_store<NormStore> ? nullptr : output + std::size_t{row} * Hidden;
+    // Bind chunked x16 output once for both register and wide-row schedules.
+    const auto store = [&]() {
+        if constexpr (requires { norm_store.template bind_hc_row<Hidden>(row, output); })
+            return norm_store.template bind_hc_row<Hidden>(row, output);
+        else
+            return norm_store;
+    }();
     const std::size_t row_base = std::size_t{row} * Hidden;
 
     if constexpr (kRegs <= kFusedRmsRegs) {
@@ -57,7 +65,7 @@ __device__ __forceinline__ void collapse_rms_norm_row(float* sums, const float* 
 #pragma unroll
         for (unsigned k = 0; k < kRegs; ++k) {
             const unsigned i = threadIdx.x + k * lanes;
-            if (i < Hidden) ops::norm::rmsnorm_emit<Norm>(gain, 0, row_out, row_base, norm_store, i, v[k], r, wv[k]);
+            if (i < Hidden) ops::norm::rmsnorm_emit<Norm>(gain, 0, row_out, row_base, store, i, v[k], r, wv[k]);
         }
         return;
     }
@@ -73,7 +81,7 @@ __device__ __forceinline__ void collapse_rms_norm_row(float* sums, const float* 
         const float cv = ::strix::hc::collapse_at(row_stream, Hidden, i, p, NextS.streams, CollapseStore);
         float wi = 1.0F;
         if constexpr (weighted) wi = gain ? Norm::load(gain, 0, i) : 1.0F;
-        ops::norm::rmsnorm_emit<Norm>(gain, 0, row_out, row_base, norm_store, i, cv, r, wi);
+        ops::norm::rmsnorm_emit<Norm>(gain, 0, row_out, row_base, store, i, cv, r, wi);
     }
 }
 

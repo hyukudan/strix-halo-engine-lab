@@ -50,6 +50,7 @@
 #include <string>
 #include <unordered_map>
 #if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+#include "strix/core/strided_batched_gemm.hpp"
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #endif
@@ -323,6 +324,11 @@ struct Plan {
         cublasLtMatmulHeuristicResult_t cands[kMaxCand]{};
         check_lt(cublasLtMatmulAlgoGetHeuristic(h, op, wa, xb, yd, yd, pref, kMaxCand, cands, &found), "heur");
         cublasLtMatmulPreferenceDestroy(pref);
+        // A wider route shape is optional. Cache a miss and retry with chunk plans.
+        if (!found && m > kChunk) {
+            destroy();
+            return;
+        }
         if (!found) throw std::runtime_error("qwen_hc hc_lt: no cuBLASLt algo found");
         algo = cands[0];
         // Autotune top-16 candidates ONCE per full chunk shape using scratch buffers (with VRAM headroom guard);
@@ -476,7 +482,29 @@ bool try_route_logits(const std::uint16_t* hidden, const float* gate_inp, std::u
     auto& s = state();
     s.ensure();
     const __nv_bfloat16* w = s.get_route_w(gate_inp, stream);
-    for (unsigned r0 = 0; r0 < rows; r0 += kChunk) {
+    static const bool fold = strix::envcfg::flag("STRIX_QRTX_ROUTE_SBGEMM", false);
+    unsigned r0 = 0;
+    if (fold && rows >= 2U * kChunk) {
+        // W is shared. X and logits are contiguous caller buffers, never HC chunk scratch.
+        // Fold only full chunks so Lt tunes and caches one plan per full width.
+        using Batch = strix::core::StridedBatchedGemmPlan;
+        const Batch batch{kExperts, kChunk, kHidden, static_cast<int>(rows / kChunk),
+                          kHidden, kHidden, kExperts, 0,
+                          std::int64_t{kChunk} * kHidden, std::int64_t{kChunk} * kExperts};
+        if (batch.classify(2, 4, 16) == Batch::Call::folded) {
+            const bool ran = strix::core::bind_strided_batched_gemm(
+                batch, w, reinterpret_cast<const __nv_bfloat16*>(hidden), logits, 16, true, false,
+                [&](int width, auto weights, auto x, auto y) {
+                    const Plan& p = s.get_route_plan(static_cast<unsigned>(width), stream);
+                    if (!p.valid) return false;
+                    p.run(s.handle, weights, x, y, s.ws, s.ws_bytes, stream);
+                    return true;
+                },
+                [](const Batch&, auto, auto, auto) { return false; });
+            if (ran) r0 = rows - rows % kChunk;
+        }
+    }
+    for (; r0 < rows; r0 += kChunk) {
         const unsigned m = std::min(kChunk, rows - r0);
         const Plan& p = s.get_route_plan(m, stream);
         p.run(s.handle, w, hidden + std::size_t{r0} * kHidden, logits + std::size_t{r0} * kExperts, s.ws, s.ws_bytes, stream);

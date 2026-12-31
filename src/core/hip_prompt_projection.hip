@@ -31,7 +31,7 @@ PromptLinearF32 site(const Q8Rows& v) {
 
 }  // namespace
 
-static_assert(kMinRows == q8_rows::tiled::kBM, "the published admission rows are the tile rows");
+static_assert(kMinRows == q8_rows::tiled::kBM, "the published admission threshold follows kBM");
 
 bool supports_q8_f16(const Q8Rows& v, std::uint32_t min_rows) {
     namespace tile = q8_rows::tiled;
@@ -44,8 +44,8 @@ bool try_q8_f16(const Q8Rows& v, void* stream, std::uint32_t min_rows) {
     namespace tile = q8_rows::tiled;
     // launch(site, rows, stream, any_order = false, mode = kF32, raster_m = 0, form_id = 0):
     // queued after the previous kernel; FP32 rows converted to FP16 inline (no scratch image);
-    // raster 0 = the mode's default raster; form 0 = project_kernel with 256 x 128 blocks (8 waves
-    // of 64 x 64) instead of the inline-A default form 3 (256 x 256). The explicit form also keeps
+    // raster 0 = the mode's default raster; form 0 = project_kernel with 128 x 128 blocks (8 waves
+    // of 32 x 64) instead of the inline-A default form 3 (128 x 256). The explicit form also keeps
     // the STRIX_QPF2K_DENSE_FORM override off this route. Forms 0 and 3 share the K16 order and
     // the site's store (hip_dense_f16_tiled.hpp: same bits); form 0 is the pinned identity here.
     tile::launch(site(v), v.rows, static_cast<hipStream_t>(stream), false, tile::kF32, 0U, 0U);

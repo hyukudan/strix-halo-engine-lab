@@ -795,6 +795,17 @@ void check_cancel_then_reuse_world(unsigned world, const std::string& label, std
 }  // namespace
 
 int main() {
+    constexpr auto width = [](std::uint32_t n) { return ring::pair_width(n, 4096U, 8U, 256U); };
+    static_assert(width(2048) == 1024 && width(4096) == 2048 && width(6144) == 3072);
+    static_assert(width(8192) == 4096 && width(12288) == 3072 && width(32768) == 4096);
+    static_assert(width(10240) == 2560 && width(12384) == 3096);
+    static_assert(width(20480) == 2560);  // Six windows cannot divide the prefix, eight can.
+    static_assert(width(24272) == 4096);  // Avoid 74 windows of 328 rows.
+    static_assert(width(2049) == 4096 && width(4104) == 4096 && width(12287) == 4096);
+    static_assert(width(0) == 4096 && width(496) == 4096 && width(512) == 256);
+    static_assert(ring::pair_width(6144, 2048, 8, 256) == 1536);
+    static_assert(ring::pair_width(4096, 0, 8, 256) == 0);
+
     // slot_spans: by position; a ring without wrap; a ring that wraps; a range longer than the ring keeps its last rows
     {
         const auto a = cr::slot_spans({4U, 0U}, 10U, 30U);
@@ -986,16 +997,16 @@ int main() {
         // Pooled BufferAllocator + save_async hook across world = 2, 3, 4: verifies slab reuse (bounded alloc count,
         // zero leaks) and bit-exactness when save_async completes asynchronously on a background thread.
         for (unsigned world : {2U, 3U, 4U}) {
-            const std::uint32_t P = 96U, width = 16U, nl = 6U, win = 12U;
-            const auto ws = layers::windows(P, width);
-            Toy ref(P, width, nl, win);
+            const std::uint32_t P = 96U, ring_w = 16U, nl = 6U, win = 12U;
+            const auto ws = layers::windows(P, ring_w);
+            Toy ref(P, ring_w, nl, win);
             for (const auto& w : ws)
                 for (std::uint32_t l = 0; l < nl; ++l) ref.run(w, l);
             const std::uint64_t ref_logit = ref.decode_next_logit(321U);
 
             std::vector<Result> res;
             res.reserve(world);
-            for (unsigned r = 0; r < world; ++r) res.push_back({Toy(P, width, nl, win), {}, {}});
+            for (unsigned r = 0; r < world; ++r) res.push_back({Toy(P, ring_w, nl, win), {}, {}});
             std::vector<std::atomic<std::size_t>> allocs(world), frees(world), async_waits(world);
             for (unsigned r = 0; r < world; ++r) {
                 allocs[r].store(0U);

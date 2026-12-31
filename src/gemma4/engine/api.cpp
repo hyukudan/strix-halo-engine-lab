@@ -60,6 +60,19 @@ std::size_t serve_slots(std::size_t requested, const Backend& backend, bool has_
     const bool single_pass = backend.uses_packed_serve() || (!has_drafts && backend.input_continuation_supported());
     return serve_slots(requested, single_pass);
 }
+std::string legacy_serve_route_notice(const Backend& backend, std::size_t slots) {
+    if (backend.uses_packed_serve()) return {};
+    const auto id = backend.identity();
+    const auto* kind = id.find("backend");
+    const std::string_view name =
+        kind && kind->is_string() ? std::string_view(kind->as_string()) : std::string_view{};
+    if (!name.ends_with("-device")) return {};
+    return "strix-gemma4-serve: HIP " + std::string(name) + " uses legacy SessionEngine/Coordinator (" +
+           std::to_string(slots) +
+           " slots; packed serve path is CUDA-only because CohortSlots bypasses DevicePrefill many-row prefill, "
+           "prefix/turn cache, thinking_budget, and per-request decode_bands; use strix-serve --serve-route cohort "
+           "or STRIX_G4_SERVE_COHORT=1 for the HIP cohort route)";
+}
 ChatRequest parse_chat_request(const Json& j, DraftMode default_mode, const Request& defaults) {
     if (!j.is_object()) throw std::invalid_argument("chat request must be an object");
     for (const auto& [key,value] : j.as_object()) {
@@ -399,6 +412,8 @@ struct Api::Impl {
         });
     }
     void configure_legacy() {
+        if (const auto notice = legacy_serve_route_notice(backend, slots); !notice.empty())
+            std::fprintf(stderr, "%s\n", notice.c_str());
         session_engine=std::make_unique<SessionEngine>(backend,drafts,costs,backend_mutex,slots,prefill_per_step,prefill_rows);
         session::Policy policy;policy.enabled=prefix_cache;policy.max_entries=16;policy.max_bytes=prefix_bytes;
         policy.leave_one_token=true;policy.replace_duplicates=true;policy.retain_one_oversize=true;policy.charge_token_bytes=false;

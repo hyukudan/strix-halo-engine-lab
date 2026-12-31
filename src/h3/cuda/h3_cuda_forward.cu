@@ -1,19 +1,24 @@
 // MiniMax-H3-Image CUDA sm_120a DiT Forward Engine.
 // Keeps all 50 INT8 ConvRot blocks + refiner + norms + adaLN + persistent workspace in VRAM.
-// Zero per-step cudaMalloc/cudaFree. Fused fc1+SwiGLU epilogue. Fused single-pass Flash Attention.
+// One arena allocation per admitted modulation key. Fused fc1+SwiGLU epilogue. Fused single-pass Flash Attention.
 
 #include "h3_cuda_backend.hpp"
+#include "h3_cuda_input.hpp"
 #include "h3_cuda_common.cuh"
 #include "h3/gemm/ref.hpp"
+#include "h3/block/image_euler.hpp"
+#include "core/pointwise.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/exec/modulation_cache.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 
 namespace strix::h3::cuda {
@@ -29,49 +34,6 @@ bool prof_enabled() {
     }();
     return on;
 }
-
-struct AdaCacheKey {
-    std::uint32_t nt = 0;
-    std::uint32_t mrows = 0;
-    std::vector<std::uint32_t> t_bits;
-
-    bool operator==(const AdaCacheKey& o) const noexcept {
-        return nt == o.nt && mrows == o.mrows && t_bits == o.t_bits;
-    }
-};
-
-struct AdaCacheKeyHash {
-    std::size_t operator()(const AdaCacheKey& k) const noexcept {
-        std::uint64_t h = 14695981039346656037ULL;
-        auto mix = [&](const void* p, std::size_t n) {
-            const auto* b = static_cast<const unsigned char*>(p);
-            for (std::size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ULL;
-        };
-        mix(&k.nt, sizeof(k.nt));
-        mix(&k.mrows, sizeof(k.mrows));
-        mix(k.t_bits.data(), k.t_bits.size() * sizeof(std::uint32_t));
-        return static_cast<std::size_t>(h);
-    }
-};
-
-AdaCacheKey make_adaln_key(std::uint32_t nt, std::uint32_t mrows, const std::vector<float>& t_vals) {
-    AdaCacheKey key;
-    key.nt = nt;
-    key.mrows = mrows;
-    key.t_bits.resize(t_vals.size());
-    std::memcpy(key.t_bits.data(), t_vals.data(), t_vals.size() * sizeof(float));
-    return key;
-}
-
-struct BlockModCache {
-    DevBuf mod[6];
-};
-
-struct AdaCacheEntry {
-    std::vector<BlockModCache> blocks;
-    std::uint64_t bytes = 0;
-    bool ready = false;
-};
 
 struct ProfSlot {
     cudaEvent_t a = nullptr;
@@ -173,16 +135,26 @@ struct CudaDitEngine::Impl {
     DevBuf d_temb, d_mod_row, d_rc, d_rs;
     std::uint32_t cached_rope_s = 0;
     std::uint64_t cached_rope_hash = 0;
+    // Pinned host storage keeps both D2H copies asynchronous. The first
+    // word holds the flush count, followed by the optional FP32 rows.
+    struct FreeHost {
+        void operator()(unsigned* ptr) const { cudaFreeHost(ptr); }
+    };
+    std::unique_ptr<unsigned, FreeHost> readback;
+    std::size_t readback_bytes = 0;
+    DevBuf euler_state;
+    block::ImageEulerCursor euler_cursor;
     DevBuf d_vrows, d_vdst;
     DevBuf d_fada, d_f, d_out_rows;
     // Refiner scratch
     DevBuf d_rx, d_rh, d_ro, d_rqkv, d_rq, d_rk, d_rao, d_rf1, d_rsw;
 
     // R10: adaLN cache keyed by exact (nt, mrows, t_vals bits)
-    std::unordered_map<AdaCacheKey, AdaCacheEntry, AdaCacheKeyHash> ada_cache;
-    std::uint64_t ada_cache_bytes = 0;
+    strix::exec::ModulationCache<DevBuf, 6, 16> ada_cache;
+
 
     // P0.1: opt-in CUDA event stage profiling (STRIX_H3_CUDA_PROF=1)
+    bool fuse_residual = false;
     bool prof = false;
     cudaEvent_t prof_step_start = nullptr;
     cudaEvent_t prof_step_end = nullptr;
@@ -316,7 +288,7 @@ struct CudaDitEngine::Impl {
     }
 
     void run_linear(const LinearDev& lin, const std::uint16_t* d_in, std::uint32_t m,
-                    std::uint16_t* d_out, bool fuse_swiglu) {
+                    std::uint16_t* d_out, bool fuse_swiglu, strix::core::GatedResidual residual = {}) {
         if (!prof) {
             launch_convrot_quantize(d_in, lin.k, m, lin.k,
                                     d_q_i8.as<std::int8_t>(), d_q_scale.as<float>(),
@@ -324,7 +296,7 @@ struct CudaDitEngine::Impl {
             launch_int8_imma_gemm(d_q_i8.as<std::int8_t>(), d_q_scale.as<float>(),
                                   lin.w.as<std::int8_t>(), lin.ws.as<float>(),
                                   m, lin.n, lin.k, d_out, fuse_swiglu,
-                                  silu_table.as<std::uint16_t>(), stream);
+                                  silu_table.as<std::uint16_t>(), stream, residual);
             return;
         }
         ProfSlot& sq = prof_next(1);
@@ -344,12 +316,15 @@ struct CudaDitEngine::Impl {
     }
 };
 
-CudaDitEngine::CudaDitEngine(const GlobalWeights& g) : impl_(std::make_unique<Impl>(g)) {}
+CudaDitEngine::CudaDitEngine(const GlobalWeights& g, bool fuse_residual) : impl_(std::make_unique<Impl>(g)) {
+    impl_->fuse_residual = fuse_residual;
+}
 CudaDitEngine::~CudaDitEngine() = default;
 
-std::uint64_t CudaDitEngine::resident_bytes() const { return impl_->resident + impl_->sparse_ws.bytes + impl_->ada_cache_bytes; }
+std::uint64_t CudaDitEngine::resident_bytes() const { return impl_->resident + impl_->sparse_ws.bytes + impl_->ada_cache.capacity_bytes(); }
 
 void CudaDitEngine::set_sparse_options(const SparseOptions& opts) {
+    validate_sparse_tau(opts.tau);
     impl_->sparse_opts = opts;
     if (opts.enabled && impl_->max_rows > 0) {
         impl_->sparse_ws.ensure(impl_->max_rows);
@@ -359,7 +334,6 @@ void CudaDitEngine::set_sparse_options(const SparseOptions& opts) {
 void CudaDitEngine::load_blocks(BlockSource& source, std::uint32_t max_rows) {
     auto& I = *impl_;
     I.ada_cache.clear();
-    I.ada_cache_bytes = 0;
     const std::uint32_t nblk = source.num_blocks();
     I.blocks.resize(nblk);
 
@@ -493,6 +467,8 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
                                           const PddContext* pdd,
                                           DitTimings* timings,
                                           std::uint32_t model_call) {
+    auto* euler = pdd ? pdd->euler : nullptr;
+    validate_image_input(L, p, in, euler);
     auto& I = *impl_;
     const std::uint32_t S = L.seq_len;
     const std::uint32_t nt = p.n_t();
@@ -501,13 +477,32 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     const std::uint32_t mv = vseg.stop - vseg.start;
 
     I.ensure_workspace(S, nt, mv);
+    const auto row_count = static_cast<std::size_t>(mv) * kVideoPatch;
+    const auto required = sizeof(unsigned) + row_count * sizeof(float);
+    if (required > I.readback_bytes) {
+        void* ptr = nullptr;
+        cuda_check(cudaMallocHost(&ptr, required), "allocate step readback");
+        I.readback.reset(static_cast<unsigned*>(ptr));
+        I.readback_bytes = required;
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
 
     // 1. Prepare host-side small inputs (patchify, rope table, t_emb, mod_row)
-    std::vector<float> vx_f32(in.video_x.size());
+    I.euler_cursor.begin(euler);
+    if (euler) {
+        if (euler->index == 0) {
+            const auto bytes = euler->rows.size() * sizeof(float);
+            I.euler_state.alloc(bytes);
+            I.d_vrows.alloc(bytes);
+            cuda_check(cudaMemcpyAsync(I.euler_state.as<float>(), euler->rows.data(), bytes, cudaMemcpyHostToDevice, I.stream), "Euler state");
+            cuda_check(core::pointwise::elements(euler->rows.size(), block::ImageEuler{
+                I.euler_state.as<float>(), I.d_vrows.as<float>(), nullptr, 0, 0}, I.stream), "Euler input");
+        }
+    }
+    std::vector<float> vx_f32(euler ? 0 : in.video_x.size());
     for (std::size_t i = 0; i < vx_f32.size(); ++i) vx_f32[i] = gemm::bf16_to_f32(in.video_x[i]);
-    std::vector<float> vrows = patchify_video(vx_f32.data(), in.T, in.H, in.W);
+    std::vector<float> vrows = euler ? std::vector<float>{} : patchify_video(vx_f32.data(), in.T, in.H, in.W);
     std::vector<std::int32_t> vdst(mv);
     for (std::uint32_t i = 0; i < mv; ++i) vdst[i] = static_cast<std::int32_t>(vseg.start + i);
 
@@ -542,7 +537,7 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
                                    in.text.data(), static_cast<std::size_t>(mt) * kHidden * 2,
                                    cudaMemcpyHostToDevice, I.stream), "text copy");
     }
-    cuda_check(cudaMemcpyAsync(I.d_vrows.p, vrows.data(), vrows.size() * 4, cudaMemcpyHostToDevice, I.stream), "vrows");
+    if (!euler) cuda_check(cudaMemcpyAsync(I.d_vrows.p, vrows.data(), vrows.size() * 4, cudaMemcpyHostToDevice, I.stream), "vrows");
     cuda_check(cudaMemcpyAsync(I.d_vdst.p, vdst.data(), vdst.size() * 4, cudaMemcpyHostToDevice, I.stream), "vdst");
     launch_patch_proj(I.d_vrows.as<float>(), mv, kVideoPatch,
                       I.vproj_w.as<float>(), I.vproj_b.as<float>(),
@@ -555,30 +550,8 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     auto* o = I.d_o.as<std::uint16_t>();
     auto* mr = I.d_mod_row.as<std::uint32_t>();
 
-    // R10: look up or populate cached adaLN modulation vectors for exact (nt, mrows, t_vals).
-    const AdaCacheKey ada_key = make_adaln_key(nt, mrows, p.t_vals);
-    AdaCacheEntry* ada_entry = nullptr;
-    bool ada_hit = false;
-    {
-        auto it = I.ada_cache.find(ada_key);
-        if (it != I.ada_cache.end() && it->second.blocks.size() == I.blocks.size()) {
-            ada_entry = &it->second;
-            ada_hit = it->second.ready;
-        } else if (I.ada_cache.size() < 16U) {
-            AdaCacheEntry entry;
-            entry.blocks.resize(I.blocks.size());
-            const std::size_t mod_bytes = static_cast<std::size_t>(mrows) * kHidden * 2;
-            for (auto& bm : entry.blocks) {
-                for (int j = 0; j < 6; ++j) {
-                    bm.mod[j].alloc(mod_bytes);
-                    entry.bytes += mod_bytes;
-                }
-            }
-            I.ada_cache_bytes += entry.bytes;
-            auto [ins_it, _] = I.ada_cache.emplace(ada_key, std::move(entry));
-            ada_entry = &ins_it->second;
-        }
-    }
+    auto* ada_entry = I.ada_cache.acquire(nt, p.t_vals, I.blocks.size(), mrows, kHidden);
+    const bool ada_hit = ada_entry && ada_entry->ready;
 
     if (I.prof) {
         I.prof_reset();
@@ -589,7 +562,7 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     for (std::size_t i = 0; i < I.blocks.size(); ++i) {
         const auto& bd = I.blocks[i];
         if (ada_entry) {
-            for (int j = 0; j < 6; ++j) mod_ptr[j] = ada_entry->blocks[i].mod[j].as<std::uint16_t>();
+            for (std::size_t j = 0; j < 6; ++j) mod_ptr[j] = ada_entry->plane(i, j);
         }
         if (!ada_hit) {
             if (I.prof) {
@@ -659,15 +632,22 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
         } else {
             run_attn();
         }
-        I.run_linear(bd.out, I.d_ao.as<std::uint16_t>(), S, o, false);
-        if (I.prof) {
-            ProfSlot& sg = I.prof_next(4);
-            cudaEventRecord(sg.a, I.stream);
-            launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, I.stream);
-            cudaEventRecord(sg.b, I.stream);
-        } else {
-            launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, I.stream);
-        }
+        auto project_residual = [&](const auto& lin, const std::uint16_t* input, const std::uint16_t* gate) {
+            if (I.fuse_residual && !I.prof && lin.n == kHidden && supports_gated_residual()) {
+                I.run_linear(lin, input, S, x, false, {mr, gate});
+                return;
+            }
+            I.run_linear(lin, input, S, o, false);
+            if (I.prof) {
+                ProfSlot& sg = I.prof_next(4);
+                cudaEventRecord(sg.a, I.stream);
+                launch_gate_residual(x, o, mr, gate, S, kHidden, I.stream);
+                cudaEventRecord(sg.b, I.stream);
+            } else {
+                launch_gate_residual(x, o, mr, gate, S, kHidden, I.stream);
+            }
+        };
+        project_residual(bd.out, I.d_ao.as<std::uint16_t>(), mod_ptr[2]);
 
         // MLP sublayer (fused fc1 + SwiGLU!)
         if (I.prof) {
@@ -681,15 +661,7 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
                                S, kHidden, kNormEps, h, I.stream);
         }
         I.run_linear(bd.fc1, h, S, I.d_sw.as<std::uint16_t>(), true);
-        I.run_linear(bd.fc2, I.d_sw.as<std::uint16_t>(), S, o, false);
-        if (I.prof) {
-            ProfSlot& sg = I.prof_next(4);
-            cudaEventRecord(sg.a, I.stream);
-            launch_gate_residual(x, o, mr, mod_ptr[5], S, kHidden, I.stream);
-            cudaEventRecord(sg.b, I.stream);
-        } else {
-            launch_gate_residual(x, o, mr, mod_ptr[5], S, kHidden, I.stream);
-        }
+        project_residual(bd.fc2, I.d_sw.as<std::uint16_t>(), mod_ptr[5]);
     }
     if (ada_entry && !ada_hit) ada_entry->ready = true;
 
@@ -711,16 +683,7 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     const float* head_w = I.vout_w.as<float>();
     const float* head_b = I.vout_b.as<float>();
     if (I.g.pdd_fused && I.g.pdd_steps > 1) {
-        if (!pdd || pdd->sample_sigmas.size() != I.g.pdd_steps + 1) {
-            throw std::runtime_error("h3 cuda: fused PDD head schedule mismatch");
-        }
-        const auto& ss = pdd->sample_sigmas;
-        std::size_t idx = 0;
-        float best = std::fabs(ss[0] - p.sigma_v);
-        for (std::size_t j = 1; j < ss.size(); ++j) {
-            const float d = std::fabs(ss[j] - p.sigma_v);
-            if (d < best) { best = d; idx = j; }
-        }
+        const auto idx = block::pdd_index(pdd, p.sigma_v, I.g.pdd_steps);
         if (idx >= I.pdd_w.size()) throw std::runtime_error("h3 cuda: PDD head index out of range");
         head_w = I.pdd_w[idx].as<float>();
         head_b = I.pdd_b[idx].as<float>();
@@ -740,8 +703,28 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
         cudaEventRecord(I.prof_step_end, I.stream);
     }
 
-    const auto out_rows = download_vec<float>(I.d_out_rows.p, static_cast<std::size_t>(mv) * kVideoPatch, I.stream);
-    const auto fl_vec = download_vec<unsigned>(I.d_flushed.p, 1, I.stream);
+    const bool final_euler = euler && euler->index == 5;
+    if (euler) {
+        cuda_check(core::pointwise::elements(euler->rows.size(), block::ImageEuler{
+            I.euler_state.as<float>(), final_euler ? nullptr : I.d_vrows.as<float>(), I.d_out_rows.as<float>(),
+            pdd->sigma, euler->dt}, I.stream), "Euler update");
+    }
+    auto* flushed = I.readback.get();
+    auto* out_rows = reinterpret_cast<float*>(flushed + 1);
+    const auto count = (!euler || final_euler) ? row_count : 0;
+    const void* src = euler ? I.euler_state.p : I.d_out_rows.p;
+    cuda_check(cudaMemcpyAsync(flushed, I.d_flushed.p, sizeof(unsigned), cudaMemcpyDeviceToHost, I.stream),
+               "D2H download");
+    // Drain the first copy even if enqueueing the second fails.
+    const auto copied = count ? cudaMemcpyAsync(out_rows, src, count * sizeof(float),
+                                                cudaMemcpyDeviceToHost, I.stream) : cudaSuccess;
+    const auto synced = cudaStreamSynchronize(I.stream);
+    cuda_check(copied, "D2H download");
+    cuda_check(synced, "D2H sync");
+    if (final_euler) {
+        std::copy_n(out_rows, count, euler->rows.begin());
+        euler->complete = true;
+    }
 
     const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (I.prof) {
@@ -766,12 +749,16 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     }
     if (timings) {
         timings->step_ms = step_ms;
-        timings->flushed_groups = fl_vec[0];
-        timings->resident_gb = static_cast<double>(I.resident + I.ada_cache_bytes) / (1024.0 * 1024.0 * 1024.0);
+        timings->flushed_groups = *flushed;
+        timings->resident_gb = static_cast<double>(resident_bytes()) / (1024.0 * 1024.0 * 1024.0);
     }
 
+    if (euler) {
+        I.euler_cursor.commit(*euler);
+        return {};
+    }
     StreamOutputs so;
-    const std::vector<float> v = unpatchify_video(out_rows.data(), L.latent_t, L.latent_h, L.latent_w);
+    const std::vector<float> v = unpatchify_video(out_rows, L.latent_t, L.latent_h, L.latent_w);
     so.video_neg_v.resize(v.size());
     for (std::size_t i = 0; i < v.size(); ++i) so.video_neg_v[i] = gemm::f32_to_bf16(-v[i]);
     return so;

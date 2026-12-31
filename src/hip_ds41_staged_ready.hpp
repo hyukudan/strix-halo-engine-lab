@@ -14,20 +14,19 @@ inline bool enabled(const char* name) {
     return e && e[0] == '1' && e[1] == '\0';
 }
 // Production defaults: on unless =0
-inline bool enabled_default(const char* name, bool fallback = true) {
-    const char* e = ::strix::envcfg::lookup_unrecorded(name);
+inline bool parse_default(const char* e, bool fallback = true) {
     if (!e || !*e) return fallback;
     return !(e[0] == '0' && e[1] == '\0');
 }
 // STRIX_DS41_READY_LEAN=1: the lean releases of staged_ready.hpp (release-only lane fences, no
 // per-block control-line loads, token checked by the last block) in every ds41 ready kernel.
 inline bool lean() {
-    static const bool on = enabled_default("STRIX_DS41_READY_LEAN");
+    static const bool on = parse_default(::strix::envcfg::lookup_unrecorded("STRIX_DS41_READY_LEAN"));
     return on;
 }
 // STRIX_DS41_MOE_READY=1: the MoE half-sum exchange through the ready views (always the lean releases).
 inline bool moe() {
-    static const bool on = enabled_default("STRIX_DS41_MOE_READY");
+    static const bool on = parse_default(::strix::envcfg::lookup_unrecorded("STRIX_DS41_MOE_READY"));
     return on;
 }
 // The view as the kernels take it: without the counter they use the general releases.
@@ -43,7 +42,7 @@ __global__ void publish_ready_kernel(dist::ProducerStage stage) {
 // no host output, so one small kernel copies the device half into the coherent TX view and publishes it; the add reads
 // the RX view in place. Replaces the SDMA copy + event of start() and the H2D copy of finish(); same adds, same bits.
 inline bool trellis_ob() {
-    static const bool on = enabled_default("STRIX_DS41_TRELLIS_OB_READY");
+    static const bool on = parse_default(::strix::envcfg::lookup_unrecorded("STRIX_DS41_TRELLIS_OB_READY"));
     return on;
 }
 __global__ void copy_publish_kernel(const float4* __restrict__ src, float4* dst, std::uint32_t n4, dist::ProducerStage stage) {
@@ -60,7 +59,7 @@ inline void copy_publish(const float* src, dist::ProducerStage stage, std::uint3
     if (status != hipSuccess) throw std::runtime_error(std::string("ready copy: ") + hipGetErrorString(status));
 }
 inline void product(const ds41::Q8A8View& v, dist::ProducerStage stage, hipStream_t stream) {
-    static const bool epilogue = enabled_default("STRIX_DS41_OB_READY_EPILOGUE", lean());
+    static const bool epilogue = parse_default(::strix::envcfg::lookup_unrecorded("STRIX_DS41_OB_READY_EPILOGUE"), lean());
     stage = kernel_view(stage);
     if (epilogue && ds41::enqueue_q8_0_a8_ready(v, stage, stream)) return;
     ds41::enqueue_q8_0_a8(v, stream);
@@ -69,7 +68,7 @@ inline void product(const ds41::Q8A8View& v, dist::ProducerStage stage, hipStrea
     if (status != hipSuccess) throw std::runtime_error(std::string("publish ready: ") + hipGetErrorString(status));
 }
 inline bool reads_only() {
-    static const bool on = enabled_default("STRIX_DS41_READY_READS_ONLY", lean());
+    static const bool on = parse_default(::strix::envcfg::lookup_unrecorded("STRIX_DS41_READY_READS_ONLY"), lean());
     return on;
 }
 template <bool ReadsOnly, bool Lean>

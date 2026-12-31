@@ -88,6 +88,7 @@ Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finish
         const auto& graph = counts.graphs[i];
         graphs.emplace_back(graph_names[i], Json(Json::Object{{"captures", Json(graph.captures)},
             {"launches", Json(graph.launches)}, {"replays", Json(graph.replays)},
+            {"pointer_resets", Json(graph.pointer_resets)},
             {"evictions", Json(graph.evictions)}, {"recaptures", Json(graph.recaptures)}}));
     }
     return Json(Json::Object{
@@ -718,6 +719,8 @@ void CohortSession::turn(SessionRuntime& owner) {
         stats.cycles = result.steps;
         stats.proposed = result.drafted;
         stats.accepted = result.accepted;
+        stats.ngram_rows = result.ngram_rows;
+        stats.ngram_accepted = result.ngram_accepted;
         stats.sampling = result.sampling;
         stats.cached_tokens = result.restored;
         if (!result.sampling_receipt.empty())

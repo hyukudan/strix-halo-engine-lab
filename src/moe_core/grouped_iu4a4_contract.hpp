@@ -60,7 +60,7 @@ struct ExpertSource {
         const std::uint32_t half = (j & 1U) != 0U ? pair >> 16U : pair & 0xffffU;
         return weight::scalar_float::u2f(half << 16U);
     }
-    STRIX_GI4_HD float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+    STRIX_GI4_HD float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
         const std::size_t row = pair_rows != 0U ? rot::paired_column(col, pair_rows) : col;
         const auto v = [&](unsigned i) { return value(row, b * rot::kBlock + i); };
         return rot::requantise_values(v, b, col, n, dst);
@@ -71,7 +71,7 @@ struct ExpertSource {
 template <packed::MatrixFormat Format>
 struct ExpertRuleSource : ExpertSource<Format> {
     rot::WeightRule rule = rot::WeightRule::amax;
-    STRIX_GI4_HD float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+    STRIX_GI4_HD float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
         const std::size_t row = this->pair_rows != 0U ? rot::paired_column(col, this->pair_rows) : col;
         const auto v = [&](unsigned i) { return this->value(row, b * rot::kBlock + i); };
         return rot::requantise_values(v, b, col, n, dst, rule);

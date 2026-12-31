@@ -5,6 +5,7 @@
 #include "h3/block/torch_rng.hpp"
 #include "h3/common/png.hpp"
 #include "h3/cuda/h3_cuda_backend.hpp"
+#include "h3/cuda/image_route.hpp"
 #include "h3/gemm/ref.hpp"
 #include "h3/vae/image.hpp"
 #include "strix/env_flags.hpp"
@@ -19,6 +20,7 @@
 #include <exception>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -29,7 +31,11 @@ namespace c = strix::h3::cuda;
 namespace {
 
 struct Args {
-    std::string dit;
+    b::ImagePdd pdd;
+    std::string te_cache;
+    bool synthetic = false;
+    bool explicit_length = false;
+    std::string dit, model;
     std::string vae;
     std::string output = "h3_cuda_out.png";
     std::string save_latent;
@@ -37,7 +43,7 @@ struct Args {
     std::uint32_t height = 1024;
     std::uint32_t text_len = 256;
     std::uint32_t seed = 42;
-    std::uint32_t warmup = 1;
+    std::optional<std::uint32_t> warmup;
     bool no_vae = false;
     bool no_png = false;
     bool fast_sparse = false;
@@ -51,6 +57,7 @@ std::uint32_t parse_u32(const std::string& s) {
 
 Args parse_args(int argc, char** argv) {
     Args a;
+    bool sparse_tuning = false;
     for (int i = 1; i < argc; ++i) {
         const std::string k = argv[i];
         auto val = [&]() {
@@ -58,30 +65,43 @@ Args parse_args(int argc, char** argv) {
             return std::string(argv[++i]);
         };
         if (k == "--dit") a.dit = val();
+        else if (k == "--model") a.model = val();
+        else if (k == "--pdd-bank" || k == "--pdd-fused-heads") a.pdd.select(k, val());
         else if (k == "--vae") a.vae = val();
         else if (k == "--output") a.output = val();
         else if (k == "--width") a.width = parse_u32(val());
         else if (k == "--height") a.height = parse_u32(val());
-        else if (k == "--text-len") a.text_len = parse_u32(val());
+        else if (k == "--te-cache") a.te_cache = val();
+        else if (k == "--synthetic-benchmark") a.synthetic = true;
+        else if (k == "--text-len") { a.explicit_length = true; a.text_len = parse_u32(val()); }
+        else if (k == "--prompt" || k == "--te-pack")
+            throw std::invalid_argument("run strix-h3-image --te-pack PACK --prompt TEXT without references, then pass its automatically cached .h3te file here with --te-cache FILE.h3te");
         else if (k == "--seed") a.seed = parse_u32(val());
         else if (k == "--warmup") a.warmup = parse_u32(val());
         else if (k == "--no-vae") a.no_vae = true;
         else if (k == "--no-png") a.no_png = true;
         else if (k == "--fast-sparse") a.fast_sparse = true;
-        else if (k == "--sparse-tau") a.sparse_tau = std::stof(val());
-        else if (k == "--sparse-dense-calls") a.sparse_dense_calls = parse_u32(val());
+        else if (k == "--sparse-tau") { a.sparse_tau = c::parse_sparse_tau(val()); sparse_tuning = true; }
+        else if (k == "--sparse-dense-calls") { a.sparse_dense_calls = parse_u32(val()); sparse_tuning = true; }
         else if (k == "--save-latent") a.save_latent = val();
         else if (k == "--help") {
-            std::cout << "strix-h3-image-cuda --dit DIT.safetensors [--vae VAE.safetensors] "
-                         "[--width W] [--height H] [--text-len L] [--seed N] [--warmup K] "
+            std::cout << "strix-h3-image-cuda --dit DIT.safetensors [--model DIR] [--pdd-bank raw|fused | --pdd-fused-heads FILE] [--vae VAE.safetensors] "
+                         "[--width W] [--height H] (--te-cache FILE.h3te | --synthetic-benchmark [--text-len L]) [--seed N] [--warmup K] (step-zero repeats, default generation 0 / synthetic benchmark 1, positive also warms VAE once) "
                          "[--output PNG] [--save-latent PATH] [--no-vae] [--no-png] "
-                         "[--fast-sparse] [--sparse-tau F] [--sparse-dense-calls N]\n";
+                         "[--fast-sparse [--sparse-tau F] [--sparse-dense-calls N]]\n"
+                         "HIP strix-h3-image automatically writes .h3te files when caching is available.\n"
+                         "Set STRIX_H3_TE_CACHE_DIR to choose the directory. Replay a text-only file here with --te-cache.\n";
             std::exit(0);
         } else {
             throw std::invalid_argument("unknown option: " + k);
         }
     }
     if (a.dit.empty()) throw std::invalid_argument("--dit is required");
+    if (a.model.empty()) a.model = b::image_model_root(a.dit);
+    a.pdd.resolve(a.model);
+    const char* tau_env = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_SPARSE_TAU");
+    if (!a.fast_sparse && (sparse_tuning || (tau_env && *tau_env)))
+        std::cerr << "warning: ignoring sparse tuning without --fast-sparse\n";
     return a;
 }
 
@@ -107,13 +127,6 @@ void print_vram(const char* tag) {
     }
 }
 
-std::uint64_t fnv1a_f32(const std::vector<float>& x) {
-    const auto* bytes = reinterpret_cast<const unsigned char*>(x.data());
-    std::uint64_t h = 14695981039346656037ULL;
-    for (std::size_t i = 0; i < x.size() * 4; ++i) h = (h ^ bytes[i]) * 1099511628211ULL;
-    return h;
-}
-
 bool all_finite(const std::vector<float>& x) {
     for (float v : x) if (!std::isfinite(v)) return false;
     return true;
@@ -122,9 +135,20 @@ bool all_finite(const std::vector<float>& x) {
 }  // namespace
 
 int main(int argc, char** argv) try {
+    const auto wall_start = std::chrono::steady_clock::now();
     std::cout << std::unitbuf;
-    const Args a = parse_args(argc, argv);
+    Args a = parse_args(argc, argv);
+    const auto warmup = b::image_warmup_count(a.synthetic, a.warmup);
+    if (a.explicit_length && !a.synthetic)
+        throw std::invalid_argument("--text-len is only for --synthetic-benchmark");
+    if (!a.no_vae && a.vae.empty() && !a.no_png)
+        throw std::invalid_argument("--vae is required when an output image is requested (pass --no-vae or --no-png to skip PNG output)");
+    const bool decode = !a.no_vae && !a.vae.empty();
+    auto route = c::image_route(a.te_cache, a.synthetic, a.text_len, decode);
+    a.text_len = static_cast<std::uint32_t>(route.tags.size());
+    const auto& tags = route.tags;
 
+    const auto cfg = b::ImageConfig::load(a.model);
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
         throw std::runtime_error("failed to query CUDA device 0");
@@ -134,8 +158,6 @@ int main(int argc, char** argv) try {
               << ",\"vram_gb\":" << (static_cast<double>(prop.totalGlobalMem) / (1024.0 * 1024.0 * 1024.0))
               << "}\n";
 
-    // Use standard released PDD 6-step sigmas (same as ImageConfig::load fallback)
-    const b::ImageConfig cfg = b::ImageConfig::load("");
     const auto L = b::ImageConfig::layout(a.text_len, a.width, a.height);
     const char* env_prof = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_PROF");
     const char* env_rm = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_RASTER_M");
@@ -144,25 +166,37 @@ int main(int argc, char** argv) try {
     const std::uint32_t resolved_rm = (parsed_rm > 0L) ? static_cast<std::uint32_t>(parsed_rm) : 8U;
     const long parsed_tile = (env_tile && env_tile[0] != '\0') ? std::strtol(env_tile, nullptr, 10) : 0L;
     const int resolved_tile = (parsed_tile == 1L || parsed_tile == 2L) ? static_cast<int>(parsed_tile) : 0;
+    const bool prof = (env_prof && env_prof[0] == '1' && env_prof[1] == '\0');
     std::cout << "{\"width\":" << a.width << ",\"height\":" << a.height
               << ",\"text_len\":" << a.text_len << ",\"packed_tokens\":" << L.seq_len
               << ",\"steps\":6,\"cfg\":false"
-              << ",\"prof\":" << ((env_prof && env_prof[0] == '1' && env_prof[1] == '\0') ? "true" : "false")
+              << ",\"prof\":" << (prof ? "true" : "false")
               << ",\"raster_m\":" << resolved_rm
               << ",\"gemm_tile\":" << resolved_tile
               << "}\n";
-    std::cout << "{\"te_note\":\"ComfyUI qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors uses single-file format; "
-                 "using deterministic synthetic conditioning for DiT+VAE GPU benchmark\"}\n";
+    const bool fuse_residual_requested = strix::envcfg::h3_fuse_residual();
+    const bool fuse_residual = fuse_residual_requested && !prof && resolved_tile == 0;
+    const char* fuse_residual_reason =
+        !fuse_residual_requested ? nullptr
+        : resolved_tile != 0     ? "gemm_tile_mode"
+        : prof                   ? "prof"
+                                 : nullptr;
+    std::cout << "{\"conditioning\":\"" << (a.synthetic ? "synthetic-benchmark" : "h3te-v1-bf16")
+              << "\",\"device_euler\":" << (route.device_euler ? "true" : "false")
+              << ",\"vae_residual_rms\":" << (route.residual_rms ? "true" : "false")
+              << ",\"fuse_residual\":" << (fuse_residual ? "true" : "false");
+    if (fuse_residual_reason)
+        std::cout << ",\"fuse_residual_reason\":\"" << fuse_residual_reason << "\"";
+    std::cout << "}\n";
 
     // 1. Load DiT weights onto GPU 0
     const auto t_load0 = std::chrono::steady_clock::now();
     b::SafeTensors st(a.dit, b::CheckpointNames::image_dit);
     auto g = b::load_global(st, b::ImageConfig::weights_policy(st));
-    if (g.pdd_steps != 6) throw std::runtime_error("expected 6 PDD heads in DiT checkpoint");
-    g.pdd_fused = true;
+    a.pdd.apply(g, cfg, std::cout);
     b::ImageBlockSource source(st, g, cfg);
 
-    c::CudaDitEngine dit(g);
+    c::CudaDitEngine dit(g, fuse_residual);
     dit.load_blocks(source, L.seq_len);
     c::SparseOptions sp_opts;
     sp_opts.enabled = a.fast_sparse;
@@ -178,14 +212,13 @@ int main(int argc, char** argv) try {
               << "}\n";
     print_vram("after_dit_load");
 
-    // 2. Deterministic synthetic text conditioning [text_len][5120] -> Token Refiner (2L BF16 Tensor Core)
-    b::TorchCpuGenerator te_rng(a.seed + 1000U);
-    const auto raw_text_f32 = te_rng.randn(static_cast<std::size_t>(a.text_len) * b::kTextDim);
-    const auto raw_text_bf16 = narrow(raw_text_f32);
-    std::vector<std::int64_t> tags(a.text_len, 0);
+    if (a.synthetic) {
+        b::TorchCpuGenerator te_rng(a.seed + 1000U);
+        route.text = narrow(te_rng.randn(static_cast<std::size_t>(a.text_len) * b::kTextDim));
+    }
 
     double refine_ms = 0.0;
-    const auto refined_text = dit.refine_text(raw_text_bf16.data(), a.text_len, &refine_ms);
+    const auto refined_text = dit.refine_text(route.text.data(), a.text_len, &refine_ms);
     std::cout << "{\"stage\":\"refine_text\",\"ms\":" << refine_ms << "}\n";
 
     // 3. Initial Gaussian noise [24][H/16][W/16]
@@ -200,36 +233,40 @@ int main(int argc, char** argv) try {
     in.W = lat_w;
     in.text = refined_text;
 
-    // Optional warmup forward step (compile/cache/clock ramp)
-    if (a.warmup > 0) {
-        for (std::uint32_t w = 0; w < a.warmup; ++w) {
-            in.video_x = narrow(noise);
-            const auto plan = b::ForwardPlan::build(L, cfg.sigmas[0], tags, b::ImageConfig::plan_policy());
-            const b::PddContext pc{cfg.sigmas, cfg.sigmas[0], 1, 1};
-            c::DitTimings tm{};
-            (void)dit.forward_step(L, plan, in, &pc, &tm, sp_opts.enabled ? sp_opts.dense_calls : 0U);
-            std::cout << "{\"stage\":\"warmup\",\"iter\":" << w << ",\"step_ms\":" << tm.step_ms
-                      << ",\"flushed_groups\":" << tm.flushed_groups << "}\n";
-        }
+    auto forward = [&](const b::AvState& x, float sigma, b::ImageEulerStep* euler,
+                       std::uint32_t step_index, c::DitTimings& tm) {
+        if (!euler) in.video_x = narrow(x.video);
+        const auto plan = b::ForwardPlan::build(L, sigma, tags, b::ImageConfig::plan_policy());
+        const b::PddContext pc{cfg.sigmas, sigma, 1, 1, euler};
+        return dit.forward_step(L, plan, in, &pc, &tm, step_index);
+    };
+    for (std::uint32_t w = 0; w < warmup; ++w) {
+        c::DitTimings tm{};
+        b::warmup_image_step(cfg, noise, in, route.device_euler,
+            [&](const b::AvState& x, float sigma, b::ImageEulerStep* euler) {
+                (void)forward(x, sigma, euler, 0U, tm);
+            });
+        std::cout << "{\"stage\":\"warmup\",\"iter\":" << w << ",\"step_ms\":" << tm.step_ms
+                  << ",\"flushed_groups\":" << tm.flushed_groups << "}\n";
     }
 
     // 4. Timed 6-step PDD Euler sampling loop
     std::vector<double> step_times_ms;
     int step = 0;
     const auto t_sample0 = std::chrono::steady_clock::now();
-    const auto result = b::sample_image(cfg, noise, [&](const b::AvState& x, float sigma) {
-        in.video_x = narrow(x.video);
-        const auto plan = b::ForwardPlan::build(L, sigma, tags, b::ImageConfig::plan_policy());
-        const b::PddContext pc{cfg.sigmas, sigma, 1, 1};
+    const auto result = b::sample_image_steps(cfg, noise, in, route.device_euler,
+        [&](const b::AvState& x, float sigma, b::ImageEulerStep* euler) {
         c::DitTimings tm{};
-        const auto out = dit.forward_step(L, plan, in, &pc, &tm, static_cast<std::uint32_t>(step));
+        const auto out = forward(x, sigma, euler, static_cast<std::uint32_t>(step), tm);
         const auto vel = widen(out.video_neg_v);
         step_times_ms.push_back(tm.step_ms);
         std::cout << "{\"image_step\":" << step << ",\"sigma\":" << sigma
                   << ",\"step_ms\":" << tm.step_ms
-                  << ",\"flushed_groups\":" << tm.flushed_groups
+                  << ",\"flushed_groups\":" << tm.flushed_groups;
+        if (euler) std::cout << ",\"device_euler\":true}\n";
+        else std::cout
                   << ",\"finite\":" << (all_finite(vel) ? "true" : "false")
-                  << ",\"velocity_hash\":" << fnv1a_f32(vel) << "}\n";
+                  << ",\"velocity_hash\":" << b::image_float_digest(vel) << "}\n";
         ++step;
         return b::AvState{vel, {}};
     });
@@ -239,7 +276,7 @@ int main(int argc, char** argv) try {
     std::cout << "{\"stage\":\"dit_6step_total\",\"total_ms\":" << sample_ms
               << ",\"mean_step_ms\":" << (sum_ms / 6.0)
               << ",\"latent_finite\":" << (all_finite(result.video) ? "true" : "false")
-              << ",\"latent_hash\":" << fnv1a_f32(result.video) << "}\n";
+              << ",\"latent_hash\":" << b::image_float_digest(result.video) << "}\n";
 
     if (!a.save_latent.empty()) {
         std::ofstream ofs(a.save_latent, std::ios::binary);
@@ -251,7 +288,7 @@ int main(int argc, char** argv) try {
     }
 
     // 5. Image VAE FP16 GPU Decode (25 overlapping 256x256 tiles)
-    if (!a.no_vae && !a.vae.empty()) {
+    if (decode) {
         const auto t_vload0 = std::chrono::steady_clock::now();
         v::ImageVae vae(a.vae);
         c::CudaVaeDecoder gpu_vae(a.vae);
@@ -325,16 +362,16 @@ int main(int argc, char** argv) try {
         };
 
         // Warmup 1 decode
-        if (a.warmup > 0) {
+        if (warmup > 0) {
             (void)decode_batched(result.video, static_cast<int>(a.height), static_cast<int>(a.width));
         }
 
         const auto t_vdec0 = std::chrono::steady_clock::now();
         const auto pixels = decode_batched(result.video, static_cast<int>(a.height), static_cast<int>(a.width));
         const double vae_decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vdec0).count();
-        std::cout << "{\"stage\":\"vae_decode_warm\",\"ms\":" << vae_decode_ms
+        std::cout << "{\"stage\":\"vae_decode_" << (warmup ? "warm" : "cold") << "\",\"ms\":" << vae_decode_ms
                   << ",\"pixels_finite\":" << (all_finite(pixels) ? "true" : "false")
-                  << ",\"pixels_hash\":" << fnv1a_f32(pixels) << "}\n";
+                  << ",\"pixels_hash\":" << b::image_float_digest(pixels) << "}\n";
 
         if (!a.no_png) {
             std::vector<std::uint8_t> rgb(pixels.size());
@@ -347,7 +384,9 @@ int main(int argc, char** argv) try {
         }
     }
 
-    std::cout << "{\"h3_cuda_complete\":true}\n";
+    const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_start).count();
+    std::cout << "{\"h3_cuda_complete\":true,\"warmup_steps\":" << warmup
+              << (warmup ? ",\"wall_including_warmup_ms\":" : ",\"cold_wall_ms\":") << wall_ms << "}\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "h3-cuda error: " << e.what() << '\n';

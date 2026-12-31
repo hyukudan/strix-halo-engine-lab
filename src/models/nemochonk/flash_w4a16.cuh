@@ -18,6 +18,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "core/f16_dense_iu4.hpp"
 #include "core/f16_dense_tall.hpp"
+#include "core/f16_dense_clamp.hpp"
 #include "core/iu4a4_dense.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/moe/ragged_compact.hpp"
@@ -78,38 +79,18 @@ __device__ __forceinline__ std::uint32_t w4_mxfp4_pair_f16(std::uint32_t word, u
 // Helper: F32 -> x16_tiles conversion (matches f16_dense_tall::X16Cols contract)
 // x16 layout: (k / 64 * rows + r) * 64 + k % 64
 // ============================================================================
+template <bool Gather>
 __global__ void f32_to_x16_tiles_kernel(const float *__restrict__ x,
+                                        const unsigned *__restrict__ tok_idx,
                                         _Float16 *__restrict__ xt,
                                         unsigned rows, unsigned in) {
-    const unsigned groups = in >> 6; // in / 64
-    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const unsigned total = rows * groups;
-    if (idx >= total) return;
-    const unsigned r = idx / groups;
-    const unsigned g = idx - r * groups;
-    const float *src = x + std::size_t(r) * in + (g << 6);
-    _Float16 *dst = xt + (std::size_t(g) * rows + r) * 64U;
-#pragma unroll
-    for (unsigned i = 0; i < 64U; i += 4U) {
-        const float4 v = *reinterpret_cast<const float4 *>(src + i);
-        dst[i + 0U] = static_cast<_Float16>(v.x);
-        dst[i + 1U] = static_cast<_Float16>(v.y);
-        dst[i + 2U] = static_cast<_Float16>(v.z);
-        dst[i + 3U] = static_cast<_Float16>(v.w);
-    }
-}
-
-__global__ void gather_f32_to_x16_tiles_kernel(const float *__restrict__ x,
-                                               const unsigned *__restrict__ tok_idx,
-                                               _Float16 *__restrict__ xt,
-                                               unsigned rows, unsigned in) {
     const unsigned groups = in >> 6;
     const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned total = rows * groups;
     if (idx >= total) return;
     const unsigned r = idx / groups;
     const unsigned g = idx - r * groups;
-    const unsigned src_r = tok_idx[r];
+    const unsigned src_r = Gather ? tok_idx[r] : r;
     const float *src = x + std::size_t(src_r) * in + (g << 6);
     _Float16 *dst = xt + (std::size_t(g) * rows + r) * 64U;
 #pragma unroll
@@ -143,40 +124,51 @@ __global__ void f16_rm_to_x16_tiles_kernel(const _Float16 *__restrict__ x,
 
 inline void enqueue_f32_to_x16(const float *x, _Float16 *xt, unsigned rows, unsigned in, hipStream_t stream) {
     const unsigned total = rows * (in >> 6);
-    f32_to_x16_tiles_kernel<<<(total + 255U) / 256U, 256, 0, stream>>>(x, xt, rows, in);
+    f32_to_x16_tiles_kernel<false><<<(total + 255U) / 256U, 256, 0, stream>>>(x, nullptr, xt, rows, in);
 }
 
 inline void enqueue_gather_f32_to_x16(const float *x, const unsigned *tok_idx, _Float16 *xt,
                                       unsigned rows, unsigned in, hipStream_t stream) {
     const unsigned total = rows * (in >> 6);
-    gather_f32_to_x16_tiles_kernel<<<(total + 255U) / 256U, 256, 0, stream>>>(x, tok_idx, xt, rows, in);
+    f32_to_x16_tiles_kernel<true><<<(total + 255U) / 256U, 256, 0, stream>>>(x, tok_idx, xt, rows, in);
 }
 
 // ============================================================================
 // Store policies
 // ============================================================================
+// Build-time experiment pending native identity and timing checks.
 struct ClampRelu2Store {
     float *out;
     std::uint32_t count, tile0, stride;
     float clamp;
+#if defined(STRIX_HIP_IU4A4_STAGED_CLAMP) && STRIX_HIP_IU4A4_STAGED_CLAMP
+    // Both IU4A4 callers use OutCols rooted at out with tile0 == 0.
+    static constexpr bool kStagedEpilogue = true;
+    __device__ __forceinline__ void put_chunk(const f16t::ColumnTile &ct, unsigned r, unsigned c,
+                                              strix::core::iu4a4_dense::detail::F4 v) const {
+        const unsigned column = static_cast<unsigned>(ct.y - out) + c;
+        f16t::store_clamp_chunk(out + std::size_t(r) * ct.stride, column, count, clamp, v);
+    }
+#endif
     struct Tile {
         float *y;
-        std::uint32_t stride, c;
+        std::uint32_t stride, c, o;
         bool live;
     };
     __device__ __forceinline__ Tile open(unsigned i, const f16t::ColumnTile &ct, unsigned c) const {
         const unsigned o = 16U * (tile0 + i) + c;
-        return {f16t::detail::uniform(ct.y), f16t::detail::uni(ct.stride), c, o < count};
+        return {f16t::detail::uniform(ct.y), f16t::detail::uni(ct.stride), c, o, o < count};
     }
     __device__ __forceinline__ void put(const Tile &t, unsigned r, float v) const {
-        if (!t.live) return;
-        if (clamp >= 0.0f) {
-            v = fmaxf(v, 0.0f);
-            if (clamp > 0.0f) v = clamp * tanhf(v / clamp);
-            v *= v;
-        }
-        t.y[std::size_t(r) * t.stride + t.c] = v;
+        if (t.live) t.y[std::size_t(r) * t.stride + t.c] = f16t::clamp_relu2(v, clamp);
     }
+#if defined(STRIX_HIP_VECTOR_CLAMP_STORE) && STRIX_HIP_VECTOR_CLAMP_STORE
+    __device__ __forceinline__ void put_fragment(const Tile &t, unsigned row0, unsigned lane,
+                                                 unsigned nr, const f16t::Float8 &acc) const {
+        f16t::store_clamp_fragment<float, uint4>(out, stride, nr, count, count, t.o,
+                                                 row0, lane, clamp, acc, f16t::ClampExchange{});
+    }
+#endif
     __device__ __forceinline__ void close() const {}
     template <class F> __device__ __forceinline__ void run(F &&f) { f(*this); }
 };
@@ -197,15 +189,18 @@ struct ClampRelu2X16Store {
     }
     __device__ __forceinline__ void put(const Tile &t, unsigned r, float v) const {
         if (!t.live) return;
-        if (clamp >= 0.0f) {
-            v = fmaxf(v, 0.0f);
-            if (clamp > 0.0f) v = clamp * tanhf(v / clamp);
-            v *= v;
-        }
+        v = f16t::clamp_relu2(v, clamp);
         const unsigned g = t.o >> 6;
         const unsigned c = t.o & 63U;
         h_x16[(std::size_t(g) * rows + r) * 64U + c] = static_cast<_Float16>(v);
     }
+#if defined(STRIX_HIP_VECTOR_CLAMP_STORE) && STRIX_HIP_VECTOR_CLAMP_STORE
+    __device__ __forceinline__ void put_fragment(const Tile &t, unsigned row0, unsigned lane,
+                                                 unsigned /*nr*/, const f16t::Float8 &acc) const {
+        f16t::store_clamp_fragment<_Float16, uint4>(h_x16, 0U, rows, count, count, t.o,
+                                                 row0, lane, clamp, acc, f16t::ClampExchange{});
+    }
+#endif
     __device__ __forceinline__ void close() const {}
     template <class F> __device__ __forceinline__ void run(F &&f) { f(*this); }
 };
@@ -225,19 +220,18 @@ struct ClampRelu2X16ZeroTailStore {
     }
     __device__ __forceinline__ void put(const Tile &t, unsigned r, float v) const {
         if (!t.in_pad) return;
-        if (t.in_alive) {
-            if (clamp >= 0.0f) {
-                v = fmaxf(v, 0.0f);
-                if (clamp > 0.0f) v = clamp * tanhf(v / clamp);
-                v *= v;
-            }
-        } else {
-            v = 0.0f;
-        }
+        v = t.in_alive ? f16t::clamp_relu2(v, clamp) : 0.0f;
         const unsigned g = t.o >> 6;
         const unsigned c = t.o & 63U;
         h_x16[(std::size_t(g) * rows + r) * 64U + c] = static_cast<_Float16>(v);
     }
+#if defined(STRIX_HIP_VECTOR_CLAMP_STORE) && STRIX_HIP_VECTOR_CLAMP_STORE
+    __device__ __forceinline__ void put_fragment(const Tile &t, unsigned row0, unsigned lane,
+                                                 unsigned /*nr*/, const f16t::Float8 &acc) const {
+        f16t::store_clamp_fragment<_Float16, uint4>(h_x16, 0U, rows, alive, alive_pad, t.o,
+                                                 row0, lane, clamp, acc, f16t::ClampExchange{});
+    }
+#endif
     __device__ __forceinline__ void close() const {}
     template <class F> __device__ __forceinline__ void run(F &&f) { f(*this); }
 };
@@ -879,7 +873,7 @@ struct PlanarMxfp4RotSource {
     const std::uint8_t *weight; // [n][in/2] MXFP4 nibbles (lo = even k, hi = odd k)
     const std::uint8_t *scale;  // [n][in/32] E8M0 bytes
     unsigned in;
-    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t *dst) const {
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
         const unsigned k0 = b * iu4r::kBlock;
         const std::uint8_t *w_row = weight + std::size_t(col) * (in >> 1) + (k0 >> 1);
         const std::uint8_t *s_row = scale + std::size_t(col) * (in >> 5) + (k0 >> 5);
@@ -1152,7 +1146,7 @@ __global__ __launch_bounds__(32 * Waves) void compact_w2_x16_kernel(
     static_assert(sizeof(f16t::Storage<TC>) + kMaxAliveLds + kMaxW2ScalesLds <= ((TC <= 4U) ? 32768U : 65536U),
                   "compact_w2_x16_kernel LDS budget exceeded");
     __shared__ f16t::Storage<TC> lds;
-    __shared__ alignas(16) std::uint8_t s_alive_grp[kMaxAliveLds];
+    alignas(16) __shared__ std::uint8_t s_alive_grp[kMaxAliveLds];
     __shared__ std::uint8_t s_w2_s[kMaxW2ScalesLds];
 
     const rc::ExpertMeta m = view.meta[expert_id];

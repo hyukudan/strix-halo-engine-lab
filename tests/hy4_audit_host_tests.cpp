@@ -86,7 +86,7 @@ void test_http_tensor_options() {
     namespace hy = strix::hy4::serve;
     const auto tensor = hy::parse_options(std::vector<std::string>{"--tp2", "--rank", "1", "--transport", "tcp", "--peer", "host"});
     assert(tensor.tensor_pair && tensor.pair_rank == 1U && tensor.slots == 1U);
-    assert(tensor.profile.profile == strix::profile::Name::fast);
+    assert(tensor.profile.profile == strix::profile::Name::turbo);
     const auto exact = hy::parse_options(std::vector<std::string>{"--tp2", "--rank", "0", "--profile", "exact"});
     assert(exact.profile.profile == strix::profile::Name::standard && !exact.head_q8 && !exact.prompt_rows);
     const auto config = hy::effective_config(tensor, {}).dump();

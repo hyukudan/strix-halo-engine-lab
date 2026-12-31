@@ -37,6 +37,7 @@ model-include src/spec/mtp/assistant/host.cpp 2
 model-include src/spec/mtp/assistant/host_checks.hpp 1
 model-include src/weight/formats/gsq.cpp 1
 model-include src/weight/formats/packed.cpp 1
+model-kernel include/strix/tinyasr/zipformer_device.cuh 8
 model-kernel src/core/lowprec_hip/ds41_trellis.hip 1
 model-kernel src/core/lowprec_hip/ds41_trellis_group.hip 2
 model-kernel src/cuda/models/ds41/ds41_attention.cu 12
@@ -153,13 +154,14 @@ model-kernel src/minimax/moe/mmx_prefill.hip 15
 model-kernel src/minimax/moe/mmx_prefill_core.hpp 7
 model-kernel src/minimax/rtxpf/fp32_identity.hip 5
 model-kernel src/models/muse_glimmer/reference.cu 1
-model-kernel src/models/nemochonk/flash_fast.cuh 56
+model-kernel src/models/nemochonk/flash_fast.cuh 47
 model-kernel src/models/nemochonk/flash_fast_cuda.cuh 54
-model-kernel src/models/nemochonk/flash_w4a16.cuh 11
+model-kernel src/models/nemochonk/flash_w4a16.cuh 10
 model-kernel src/models/nemochonk/flash_wy_fa.cuh 8
-model-kernel src/models/nemochonk/gguf_nano_adapter.cuh 149
+model-kernel src/models/nemochonk/gguf_nano_adapter.cuh 143
 model-kernel src/models/nemochonk/nano_hip_pf.cuh 8
 model-kernel src/models/nemochonk/ragged_bank.cuh 8
+model-kernel src/models/nemochonk/rot_lut_layer.cuh 3
 model-kernel src/moe_core/hip_ds41_prefill_grouped.inc 4
 model-kernel src/moe_core/hip_ds41_prefill_variants.inc 5
 model-kernel src/moe_core/qwen_grouped_tiles.inc 2

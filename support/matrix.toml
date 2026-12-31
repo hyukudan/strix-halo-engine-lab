@@ -887,3 +887,15 @@ function = "inventory"
 state = "implemented"
 sources = ["include/strix/nemotron_cascade3/config.hpp", "src/nemotron_cascade3/config.cpp", "src/nemotron_cascade3/family.cpp", "src/nemotron_cascade3/reference_cpu.cpp"]
 note = "CPU reference and config validation for nemotron-labs-cascade-3-30b-a3b. Native GPU execution and qualification are pending."
+
+[[support]]
+family = "tinyasr"
+format = "safetensors-fp32"
+backend = "cpu"
+arch = "x86_64"
+os = "linux"
+function = "cli-transcribe"
+state = "implemented"
+sources = ["apps/tinyasr_run_main.cpp", "src/tinyasr/engine.cpp", "src/tinyasr/loader.cpp", "src/tinyasr/zipformer_ref.cpp", "src/tinyasr/transducer.cpp"]
+entrypoint = "strix-tinyasr-run --model PACK --audio INPUT.wav --mode batch --backend cpu"
+note = "CPU reference for batch transcription with the FP32 Zipformer transducer. Qualification is pending."

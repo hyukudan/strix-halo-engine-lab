@@ -159,6 +159,13 @@ using cuda_engine_detail::set_step_width;
 struct CudaEngine::Impl {
     Config c;
     EngineOptions opt;
+    CaptureBuffers capture;
+    const float* captured = nullptr;
+
+    void copy_capture(float* dst, const float* src, std::uint32_t rows, cudaStream_t stream) {
+        CK(cudaMemcpyAsync(dst, src, static_cast<std::size_t>(rows) * c.hidden * sizeof(float),
+                           cudaMemcpyDeviceToDevice, stream));
+    }
     WeightStore W;
     std::unique_ptr<cc::NarrowRows, decltype(&cc::narrow_rows_destroy)> narrow_rows{nullptr, cc::narrow_rows_destroy};
     using Activation = strix::core::dense::Activation;
@@ -336,6 +343,7 @@ struct CudaEngine::Impl {
         CK(norm(x_in, src, out_norm, y, dst, c.rms_eps, stream));
     }
 
+    template<bool Capture>
     void trunk(std::uint32_t rows, LogitRows want);
 
     void window_prologue(std::uint32_t rows);
@@ -448,6 +456,7 @@ struct CudaEngine::Impl {
 
     void copy_slot(std::uint32_t dst, std::uint32_t src);
 
+    template<bool Capture>
     void trunk_slots(std::uint32_t rows, std::uint32_t groups, LogitRows want, bool auto_commit,
                      std::uint32_t score_row0 = 0);
 
@@ -456,7 +465,6 @@ struct CudaEngine::Impl {
 
     void enqueue_commit_slot_state(std::span<const std::uint32_t> keep, bool partial);
 
-    void commit_slot_state(std::span<const std::uint32_t> keep, bool partial);
 
     void commit_slots(const std::uint32_t* accept);
 
@@ -589,6 +597,7 @@ struct CudaEngine::Impl {
 
     void pf_attn(Slot& sl, std::uint32_t l, const LayerW& w, std::uint32_t rows, std::uint32_t pos0);
 
+    template<bool Capture>
     void pf_chunk(Slot& sl, const std::uint32_t* tokens, std::uint32_t rows, std::uint32_t pos0, std::uint32_t read_side,
                   const cudaEvent_t* prev, cudaEvent_t* mine);
 

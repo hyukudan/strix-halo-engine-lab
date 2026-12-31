@@ -92,6 +92,7 @@ bool CudaEngine::Impl::mlp(const LayerW& w, const Bufs& b, std::uint32_t rows, b
     return project_norm(w.ffn_down, ffn_down_activation, b.trunk_projection, hid, b.x, rows, b.x, next_gain, b.xn);
 }
 
+template<bool Capture>
 void CudaEngine::Impl::trunk(std::uint32_t rows, LogitRows want) {
     const std::uint32_t H = c.hidden;
     const cc::GroupedView hv{rows, 1, H, H, H};
@@ -121,6 +122,9 @@ void CudaEngine::Impl::trunk(std::uint32_t rows, LogitRows want) {
         }
         normed = mlp(w, Bufs{x, xn, d_pos, nullptr, nullptr, {}, nullptr, true}, rows, post,
                      l + 1 < c.layers ? L[l + 1].attn_norm : nullptr);
+        if constexpr (Capture) {
+            if (l == static_cast<std::uint32_t>(opt.capture_layer_index)) copy_capture(capture.window, x, rows, s);
+        }
     }
     output_norm(x, hv, xn, hv, s);
     if (want == LogitRows::all) {
@@ -209,6 +213,7 @@ void CudaEngine::Impl::read_top_wait(std::uint32_t stage, std::uint32_t rows, st
 
 #ifdef STRIX_QWEN27_STEP_PROGRAM
 void CudaEngine::Impl::prepare_step_program() {
+    if (capture.window) throw std::invalid_argument("step program does not support layer capture");
     if (step_program) return;
     if (!graphs_on || !opt.multi_gemv || opt.pdl || shadow_on() || opt.dense_activation || opt.qual_null_order ||
         opt.dense_arithmetic != cc::DenseArith::mma3 || opt.turbo_weights != TurboWeights::off)
@@ -298,7 +303,11 @@ RowsOut CudaEngine::Impl::forward_step_program(std::uint32_t token) {
 RowsOut CudaEngine::Impl::run_rows(std::uint32_t rows, LogitRows want) {
     if (shadow_on() && decode_valid_end() != committed) throw std::logic_error("forward_rows: decode shadow behind the committed prefix (window_prologue not run)");
     const std::uint32_t key = rows * 4 + static_cast<std::uint32_t>(want) + (tree_mode ? 1u << 16 : 0u);  // tree graphs keyed apart
-    const auto enqueue = [&] { trunk(rows, want); };
+    if (capture.window) captured = capture.window;
+    const auto enqueue = [&] {
+        if (capture.window) trunk<true>(rows, want);
+        else trunk<false>(rows, want);
+    };
     const bool replay = graphs_on &&
         graphs.try_launch(key, s, enqueue);
     if (!replay) enqueue();
@@ -449,6 +458,7 @@ void CudaEngine::Impl::copy_slot(std::uint32_t dst, std::uint32_t src) {
     ss.book.set_committed(dst, ss.book.committed(src));
 }
 
+template<bool Capture>
 void CudaEngine::Impl::trunk_slots(std::uint32_t rows, std::uint32_t groups, LogitRows want, bool auto_commit,
                                    std::uint32_t score_row0) {
     const std::uint32_t H = c.hidden;
@@ -473,6 +483,9 @@ void CudaEngine::Impl::trunk_slots(std::uint32_t rows, std::uint32_t groups, Log
             attn_mixer(w, Bufs{x, xn, nullptr, ss.kc[l], ss.vc[l], rm}, rows);
         }
         mlp(w, Bufs{x, xn, nullptr, nullptr, nullptr}, rows);
+        if constexpr (Capture) {
+            if (l == static_cast<std::uint32_t>(opt.capture_layer_index)) copy_capture(capture.window, x, rows, s);
+        }
     }
     CK(cc::rmsnorm(x, hv, out_norm, xn, hv, c.rms_eps, s));
     if (want != LogitRows::none && score_row0 < rows) {
@@ -526,7 +539,11 @@ RowsOut CudaEngine::Impl::forward_slots(const SlotRows* g, std::uint32_t n, cons
         (static_cast<std::uint64_t>(effective_score_row0) << (2U * row_bits)) |
         (static_cast<std::uint64_t>(effective_want) << (3U * row_bits)) |
         (static_cast<std::uint64_t>(auto_commit) << (3U * row_bits + 2U));
-    const auto enqueue = [&] { trunk_slots(rows, n, effective_want, auto_commit, effective_score_row0); };
+    if (capture.window) captured = capture.window;
+    const auto enqueue = [&] {
+        if (capture.window) trunk_slots<true>(rows, n, effective_want, auto_commit, effective_score_row0);
+        else trunk_slots<false>(rows, n, effective_want, auto_commit, effective_score_row0);
+    };
     const bool replay = graphs_on && ss.graphs.try_launch(key, s, [&] {
         // The slot graph's existing organization uses the same no-read-ahead binding.
         const cc::Nvfp4ReadaheadScope no_readahead(0);
@@ -563,11 +580,6 @@ void CudaEngine::Impl::enqueue_commit_slot_state(std::span<const std::uint32_t> 
                             partial, s));
 }
 
-void CudaEngine::Impl::commit_slot_state(std::span<const std::uint32_t> keep, bool partial) {
-    enqueue_commit_slot_state(keep, partial);
-    CK(cudaStreamSynchronize(s));
-}
-
 void CudaEngine::Impl::commit_slots(const std::uint32_t* accept) {
     ss.book.check_accept(accept);
     const auto& last = ss.book.pending();
@@ -578,7 +590,7 @@ void CudaEngine::Impl::commit_slots(const std::uint32_t* accept) {
         any = any || accept[i] != 0U;
         keep[ss.eager_groups + i] = accept[i];
     }
-    if (any) commit_slot_state(std::span(keep).first(ss.eager_groups + last.size()), partial);
+    if (any) enqueue_commit_slot_state(std::span(keep).first(ss.eager_groups + last.size()), partial);
     ss.book.commit(accept);
     ss.eager_groups = 0;
 }
@@ -652,6 +664,8 @@ void CudaEngine::read_top(const RowsOut& o, std::uint32_t rows, std::uint32_t* h
                        cudaMemcpyDeviceToHost, p_->s));
     CK(cudaStreamSynchronize(p_->s));
 }
+const float* CudaEngine::captured_hidden() const { return p_->captured; }
+
 void CudaEngine::read_hidden(const float* dev, std::uint32_t rows, float* host) const {
     CK(cudaMemcpyAsync(host, dev, static_cast<std::size_t>(rows) * p_->c.hidden * 4, cudaMemcpyDeviceToHost, p_->s));
     CK(cudaStreamSynchronize(p_->s));

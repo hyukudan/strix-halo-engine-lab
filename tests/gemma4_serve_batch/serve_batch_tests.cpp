@@ -133,9 +133,14 @@ struct Backend final : e::Backend {
         for (const auto& item : items) results.push_back(prefill_rows(*item.transaction, item.tokens, hidden, taps));
         return results;
     }
+    std::string backend_name;
     bool uses_packed_serve() const override { return packed; }
     const g::ModelConfig& config() const override { return c; }
-    Json identity() const override { return Json::object(); }
+    Json identity() const override {
+        auto out = Json::object();
+        if (!backend_name.empty()) out.set("backend", backend_name);
+        return out;
+    }
 };
 void grouped_prompt_identity(Backend& backend) {
     backend.chunk_rows = 64;
@@ -491,6 +496,23 @@ int main(int argc, char** argv) {
             shared_cohort(backend, tokenizer, tier, true);
         }
 #endif
+        // HIP DeviceBackend emits a single-line startup diagnostic explaining why it runs legacy Coordinator instead
+        // of the CUDA packed serve path; host/empty and packed backends stay quiet.
+        {
+            CHECK(e::legacy_serve_route_notice(backend, 8).empty());
+            backend.backend_name = "host-reference";
+            CHECK(e::legacy_serve_route_notice(backend, 8).empty());
+            backend.backend_name = "gfx1151-device";
+            const auto notice = e::legacy_serve_route_notice(backend, 8);
+            CHECK(!notice.empty() && notice.find('\n') == std::string::npos &&
+                  notice.find("SessionEngine/Coordinator") != std::string::npos &&
+                  notice.find("DevicePrefill") != std::string::npos &&
+                  notice.find("STRIX_G4_SERVE_COHORT=1") != std::string::npos);
+            backend.packed = true;
+            CHECK(e::legacy_serve_route_notice(backend, 8).empty());
+            backend.packed = false;
+            backend.backend_name.clear();
+        }
         if (cohort_only) return 0;
         grouped_prompt_identity(backend);
         backend.max_rows = 0;

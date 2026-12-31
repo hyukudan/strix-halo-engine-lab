@@ -24,6 +24,21 @@ if(TARGET strix-weight)
     strix_servespec_host_test(NAME strix-vision-lookup-weights-tests
         SOURCES tests/vision_lookup_weights_tests.cpp
         LIBS strix_vision_encoder strix-weight)
+    strix_servespec_host_test(NAME strix-nemochonk-vision-tests
+        SOURCES tests/nemochonk_vision_tests.cpp
+                src/nemochonk/vision_adapter.cpp
+                src/serve/json.cpp
+                src/model_content_hash.cpp
+                src/model_runtime_binding.cpp
+                src/vision/resize.cpp
+                src/vision/patchify.cpp
+        LIBS strix_vision_encoder strix-weight strix_runtime_tier)
+    if(TARGET strix-nemochonk-vision-tests)
+        target_include_directories(strix-nemochonk-vision-tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
+        if(MSVC)
+            target_compile_definitions(strix-nemochonk-vision-tests PRIVATE _CRT_SECURE_NO_WARNINGS)
+        endif()
+    endif()
 endif()
 strix_servespec_host_test(NAME strix-dense-fixture-checks-tests
     SOURCES tests/dense_fixture_checks_tests.cpp)

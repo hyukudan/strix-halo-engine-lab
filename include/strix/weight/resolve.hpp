@@ -33,6 +33,26 @@ struct Candidate {
   // implementation (including reductions/tails), never copied from a receipt.
   Digest256 implementation{};
 };
+// A conversion changes the resident layout independently of the source and math.
+struct WeightIdentity {
+  FormatId wire_format;
+  ImageId resident_layout;
+  ArithmeticId arithmetic;
+  bool operator==(const WeightIdentity&) const = default;
+};
+constexpr WeightIdentity weight_identity(const Candidate& c) noexcept {
+  return {c.storage, c.image, c.arithmetic};
+}
+
+struct CheckedMatrixShape {
+  Shape logical;
+  std::uint64_t row_bytes, matrix_bytes, payload_bytes;
+};
+// Contiguous GGUF wire rows, K first. Expected rank 2 (dense) or 3 (expert).
+// Preserve required singleton axes. Only publish checked sizes on success.
+[[nodiscard]] Status check_matrix_shape(const std::vector<std::uint64_t>& raw,
+                                       const Shape& expected, const Geometry& wire,
+                                       CheckedMatrixShape& out);
 struct ResolveRequest {
   const WeightMapEntry* tensor; Hardware hardware; Workload workload;
   ArithmeticId required_arithmetic; Exactness maximum_permission;

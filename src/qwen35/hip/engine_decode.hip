@@ -1,3 +1,4 @@
+#include "strix/qwen35/hip_slot_policy.hpp"
 #include "engine_impl.hpp"
 
 #include "strix/qwen35/iu4_draft_head.hpp"
@@ -48,8 +49,10 @@ using core::tp_join::tp_join_kernel;
 using core::tp_join::tp_join16_kernel;
 using core::tp_join::tp_draft_map_kernel;
 using core::tp_join::tp_select_kernel;
+using core::tp_join::tp_select2_kernel;
 using core::tp_join::tp_pick_kernel;
 using core::tp_join::tp_pick_join_kernel;
+using core::tp_join::tp_pick_join_draft_map_kernel;
 
 void HipEngine::Impl::save_gdn_projections(GdnProjections projection, std::size_t layer,
                           unsigned qkv_elements, unsigned scalar_elements) const {
@@ -119,6 +122,12 @@ void HipEngine::Impl::tp_cols_x(const Tensor& w, const float* xin, bool xh_ready
     });
 }
 
+// Keep the incumbent TP schedule until grouped column stores pass two-rank identity checks.
+static bool tp_group_projections() {
+    static const bool enabled = strix::envcfg::flag("STRIX_TP_GROUP_PROJECTIONS", false);
+    return enabled && decode_fuse() && !core::dense_iu4::reference_flag();
+}
+
 // silu(gate) * up of the mlp share into out [rows][gun] (as glu16). xh_ready: xin's rows are already prepared in
 // iu4.xh (the norm's epilogue, prepare's placement: sweep r reads xh + r * H), so no prepare runs.
 void HipEngine::Impl::tp_gate_up(const Tensor& g, const Tensor& u, const float* xin, float* out, unsigned rows, bool xh_ready,
@@ -127,8 +136,14 @@ void HipEngine::Impl::tp_gate_up(const Tensor& g, const Tensor& u, const float* 
         const _Float16* xh = iu4.xh;
         if (xh_ready) xh += std::size_t(r) * H;
         else core::dense_iu4::prepare(xin + std::size_t(r) * H, iu4.xh, H, m, stream);
-        core::dense_iu4::run_cols(g.data, H, I, tp.gu0, tp.gun, xh, iu4.g, tp.gun, m, stream);
-        core::dense_iu4::run_cols(u.data, H, I, tp.gu0, tp.gun, xh, iu4.u, tp.gun, m, stream);
+        if (tp_group_projections() && tp.gun && g.fmt == kIu4Fmt &&
+            g.inputs == H && u.inputs == H && g.outputs == I && u.outputs == I && u.fmt == kIu4Fmt) {
+            core::dense_iu4::run_column_group({{{g.data, I, iu4.g}, {tp.gu0, tp.gun}},
+                                               {{u.data, I, iu4.u}, {tp.gu0, tp.gun}}}, H, xh, m, stream);
+        } else {
+            core::dense_iu4::run_cols(g.data, H, I, tp.gu0, tp.gun, xh, iu4.g, tp.gun, m, stream);
+            core::dense_iu4::run_cols(u.data, H, I, tp.gu0, tp.gun, xh, iu4.u, tp.gun, m, stream);
+        }
         if (ad) loop_lora(ad, core::AdapterSite::mlp_up, fold, xin + std::size_t(r) * H, iu4.u, m);
         STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<256, 256, 0, stream>>>(iu4.g, iu4.u, out + std::size_t(r) * tp.gun, std::size_t(m) * tp.gun, ops::glu::NoPreparedStore{}));
     });
@@ -253,13 +268,16 @@ void HipEngine::Impl::tp_layer(Layer& y, unsigned gi, unsigned n, unsigned pos, 
     window.carry = nullptr;
     if (gi != ~0U) {
         const auto operands = gdn_projections(gi, defer);
-        tp_cols_x(y.tqkv, xn, pre, 0U, tp.gc, operands.qkv, tp.gc, n);
-        tp_cols_x(y.tz, xn, pre, 0U, tp.gv, z, tp.gv, n);
+        if (pre && tp_group_projections() && y.tqkv.outputs == tp.gc && y.tz.outputs == tp.gv && tp.gc && tp.gv) {
+            group_ready({{&y.tqkv, operands.qkv}, {&y.tz, z}}, xn, pre, n, stream, wide, iu4);
+        } else {
+            tp_cols_x(y.tqkv, xn, pre, 0U, tp.gc, operands.qkv, tp.gc, n);
+            tp_cols_x(y.tz, xn, pre, 0U, tp.gv, z, tp.gv, n);
+        }
         linear(y.beta, xn, tp.bfull, n, stream, wide, iu4);
         linear(y.alpha, xn, tp.afull, n, stream, wide, iu4);
         loop_lora_inputs(ad, true, fold, xn, {operands.qkv, tp.bfull, tp.afull}, n);
-        STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.bfull, tp.sel_vh, GH, tp.gh, n, operands.beta));
-        STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.afull, tp.sel_vh, GH, tp.gh, n, operands.gate));
+        STRIX_HIP_LAUNCH(Rdna3Layout, tp_select2_kernel<<<1, 256, 0, stream>>>(tp.bfull, tp.afull, tp.sel_vh, GH, tp.gh, n, operands.beta, operands.gate));
         auto g = gdn_step(y, n);
         g.qkv = operands.qkv; g.beta = operands.beta; g.gate = operands.gate; g.core = slot;
         tp_dims(y, g);
@@ -269,9 +287,17 @@ void HipEngine::Impl::tp_layer(Layer& y, unsigned gi, unsigned n, unsigned pos, 
         tp_cols_x(y.out, core, xh, tp.oc0, tp.ocn, slot, tp.ocn, n);
         if (ad) loop_lora(ad, S::gdn_out, fold, core, slot, n);
     } else {
-        tp_cols_x(y.q, xn, pre, 2U * D * tp.hq0, 2U * D * tp.nq, q_in, 2U * D * tp.nq, n);
-        tp_cols_x(y.k, xn, pre, D * tp.kv0, D * tp.nkv, kk, D * tp.nkv, n);
-        tp_cols_x(y.v, xn, pre, D * tp.kv0, D * tp.nkv, vv, D * tp.nkv, n);
+        if (pre && tp_group_projections() && tp.nq && tp.nkv && y.q.inputs == H && y.k.inputs == H && y.v.inputs == H &&
+            y.q.fmt == kIu4Fmt && y.k.fmt == kIu4Fmt && y.v.fmt == kIu4Fmt) {
+            const strix::decode::ColumnShare kv{D * tp.kv0, D * tp.nkv};
+            core::dense_iu4::run_column_group({{{y.q.data, y.q.outputs, q_in}, {2U * D * tp.hq0, 2U * D * tp.nq}},
+                                               {{y.k.data, y.k.outputs, kk}, kv},
+                                               {{y.v.data, y.v.outputs, vv}, kv}}, H, iu4.xh, n, stream);
+        } else {
+            tp_cols_x(y.q, xn, pre, 2U * D * tp.hq0, 2U * D * tp.nq, q_in, 2U * D * tp.nq, n);
+            tp_cols_x(y.k, xn, pre, D * tp.kv0, D * tp.nkv, kk, D * tp.nkv, n);
+            tp_cols_x(y.v, xn, pre, D * tp.kv0, D * tp.nkv, vv, D * tp.nkv, n);
+        }
         loop_lora_inputs(ad, false, fold, xn, {q_in, kk, vv}, n);
         attn_core::dense_decode::Params p{n, tp.nq, tp.nkv, 2U * D, cfg.rotary_dim, pos, cfg.rms_eps,
                                           1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
@@ -316,6 +342,47 @@ const float* HipEngine::Impl::head_input(const HipRowsOut& out, unsigned first, 
 }
 
 bool HipEngine::Impl::try_screen_head(const float* normalized, unsigned rows, int* out, unsigned* status) const {
+    if (rot_screen && !tp.on && !tp.slots && !core::dense_iu4::reference_flag()) {
+        if (qwen35::Qwen35RotHead::admits_rows(rows)) {
+            namespace rot = core::screen_head_rot;
+            hipError_t rc = hipErrorInvalidValue;
+            switch (rows) {
+            case 1U:
+                rc = rot::launch_batch<1>(rot_screen->index, rot_screen->workspace, rot_screen->head,
+                                          normalized, rot_screen->bad, rot_screen->part_val, rot_screen->part_id,
+                                          rot_screen->sigma, stream);
+                break;
+            case 2U:
+                rc = rot::launch_batch<2>(rot_screen->index, rot_screen->workspace, rot_screen->head,
+                                          normalized, rot_screen->bad, rot_screen->part_val, rot_screen->part_id,
+                                          rot_screen->sigma, stream);
+                break;
+            case 3U:
+                rc = rot::launch_batch<3>(rot_screen->index, rot_screen->workspace, rot_screen->head,
+                                          normalized, rot_screen->bad, rot_screen->part_val, rot_screen->part_id,
+                                          rot_screen->sigma, stream);
+                break;
+            case 4U:
+                rc = rot::launch_batch<4>(rot_screen->index, rot_screen->workspace, rot_screen->head,
+                                          normalized, rot_screen->bad, rot_screen->part_val, rot_screen->part_id,
+                                          rot_screen->sigma, stream);
+                break;
+            default:
+                break;
+            }
+            if (rc != hipSuccess) return false;
+            return rot::finalize_mapped(rows, rot_screen->part_val, rot_screen->part_id,
+                                        rot_screen->bad, out, status, stream) == hipSuccess;
+        }
+        if (rows > qwen35::Qwen35RotHead::max_rows && !opt.quiet) {
+            static bool logged_fallback = false;
+            if (!logged_fallback) {
+                logged_fallback = true;
+                std::fprintf(stderr, "screened-head: rotated-sign-v1 fallback to full head for rows=%u (> %u)\n",
+                             rows, qwen35::Qwen35RotHead::max_rows);
+            }
+        }
+    }
     if (!screen || !screen->usable() || !screen_reply.dev || rows == 0U ||
         rows > screen->max_lanes() || rows > screen_reply.capacity)
         return false;
@@ -393,9 +460,9 @@ void HipEngine::Impl::configure_slots(unsigned count) {
     core::require_single_pass_state(lp.on, "configure_slots");
     const bool split = own_begin != 0U || own_end != cfg.layers;
     if (count == 0 || count > opt.packed_rows || count > HipEngine::max_packed_slots() ||
-        !slots.empty() || tp.on || !opt.wide_exact
+        !slots.empty() || tp.on || !slot_precision_allowed(opt, split)
         || dense_null_site(cfg.layers, H) || (split && (!opt.packed_paged_kv || opt.decode_kv != DecodeKv::exact)))
-        throw std::invalid_argument("packed slots require an exact engine with paged exact KV on split stages");
+        throw std::invalid_argument("packed slots require exact windows or linear FAST 512 with exact 16-row decode; split stages require paged exact KV");
     if (opt.packed_paged_kv) slot_kv.set_capacity(std::size_t(count) * count_kv_blocks(opt.max_positions));
     book.configure(count, opt.max_positions, opt.packed_rows);
     slots.resize(count);
@@ -1117,7 +1184,9 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
     _Float16* const xh_pre = pre ? iu4.xh : nullptr;
     const float* carry = nullptr;  // the previous MLP output, not yet added to x
     const core::NullSite* null_site = packed.empty() ? dense_null_site(cfg.layers, H) : nullptr;
-    const bool use_programs = !active_image && ::strix::serve::capture_eligible({
+    static const int graph_override = envcfg::boolean_value(envcfg::lookup_unrecorded("STRIX_SERVE_FORWARD_GRAPHS"));
+    const bool use_programs = !active_image &&
+        use_decode_programs(graph_arch, static_cast<unsigned>(packed.size()), mtp.ok, graph_override) && ::strix::serve::capture_eligible({
         .route_supported = n <= kMaxRows && !last_kv_only && (!packed.empty() || defer || n == 1U),
         .null_site = null_site != nullptr});
     if (use_programs && !ffn_graphs) ffn_graphs.emplace(cfg.layers);
@@ -1318,8 +1387,7 @@ HipMtpOut HipEngine::Impl::mtp_run_tp(const int* ids, const float* hidden_dev, u
             tp_cols(w, mtp.mxn, c0, cn, slot, cn, n);
             STRIX_HIP_LAUNCH(Rdna3Layout, tp_pick_kernel<<<n, 1024, 0, stream>>>(slot, live > c0 ? std::min(cn, live - c0) : 0U, cn, int(c0), mine));
             tp_gather(tp.picks, tp.pick_floats, std::size_t(n) * 8U);
-            STRIX_HIP_LAUNCH(Rdna3Layout, tp_pick_join_kernel<<<1, 32, 0, stream>>>(tp.picks, tp.ranks, tp.pick_floats, n, tp.didx));
-            STRIX_HIP_LAUNCH(Rdna3Layout, tp_draft_map_kernel<<<1, 32, 0, stream>>>(tp.didx, live, d_dmap, kIu4DraftGroup, n, top));
+            STRIX_HIP_LAUNCH(Rdna3Layout, tp_pick_join_draft_map_kernel<<<1, 32, 0, stream>>>(tp.picks, tp.ranks, tp.pick_floats, live, d_dmap, kIu4DraftGroup, n, top));
         } else if (!tp.head_split) {  // full head not splittable (non-IU4 or V % 64 != 0): the one-rank head on every
             // rank, as the target does (a split share would cover one 64-column unit only)
             if (!try_screen_head(mtp.mxn, n, top, pick.dev)) {

@@ -19,6 +19,7 @@
 #include "strix/ds41_k2_slim.hpp"
 #include "strix/hip_ds41_k2_experts.hpp"
 #include "deepseek41/serve/ds41_strix.hpp"
+#include "deepseek41/window_drain.hpp"
 #include "strix/hip_rot_lut_launcher.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "device/hip_cost_identity.hpp"
@@ -537,10 +538,6 @@ std::uint32_t k2_prefill_rows(const PrefillOptions& o) {
 // are independent in the MoE: the same bits; fewer expert reads per pass above 4,096 rows).
 // STRIX_DS41_PREFILL_JOINT_LAYER (default 1; 0 off): the joint expert pass when the LAYER's rows are at most
 // STRIX_DS41_PREFILL_JOINT_LAYER_ROWS (default 1024; ds41::moe_joint_layer), besides the prompt rule T <= joint_max_rows.
-// STRIX_DS41_PREFILL_WINDOW_DRAIN (default 0 on main-stream slabs, 1 on lanes).
-// Bit 1 drains the main stream and the lanes before a chunk's windows,
-// bit 2 after them. With
-// the main stream drained, the lanes' wait on chunk_ready is already satisfied when their window launches are queued.
 std::uint32_t split_threshold(const PrefillOptions& options) {
     if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_SPLIT_MIN_ROWS"); v != nullptr && *v != 0)
         return static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
@@ -600,7 +597,6 @@ std::uint32_t prefill_joint_layer_rows() { return strix::envcfg::number<std::uin
 // The bounded run therefore keeps every decoder row from the cut.
 std::uint32_t prefill_decoder_replay_rows() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_DECODER_REPLAY", 0U, 0U, 65536U); }
 bool prefill_decoder_replay_oracle() { return strix::envcfg::flag("STRIX_DS41_DECODER_REPLAY_ORACLE", false, strix::EnvFlagMatch::exact); }
-unsigned prefill_window_drain(bool slab) { return strix::envcfg::number<unsigned>("STRIX_DS41_PREFILL_WINDOW_DRAIN", slab ? 0U : 1U, 0U, 3U); }
 // STRIX_DS41_PREFILL_KV16_REUSE (read per call; default on, =0 off): a sequence's BF16 mirror of the compressed KV
 // entries is converted once per (KV source layer, entries) and reused by the layers that read that source, instead of
 // once per reading layer (strix/ds41_kv16_mirror.hpp; launches only, the same mirror bytes)
@@ -2671,13 +2667,13 @@ PrefillResult DevicePrefill::run(std::span<const std::uint32_t> tokens) {
 // Lookup runs before the request reaches the other rank, so it must not allocate mirrors or exchange.
 static std::string d1_scope_missing(const DevicePrefill::Impl& m, bool captures_allow_route) {
     const auto& o = m.options;
-    if (!m.distributed()) return " one rank";
+    if (!m.distributed() && !pair_defaults::profile_resolution().allow_pending) return " one rank";
     const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
     const bool baseline_on = baseline && *baseline && std::string_view(baseline) != "0";
     std::string missing;
     const auto& c = m.model.config;
-    const std::string tname = o.communicator->transport_name();
-    const bool transport_ok = tname.starts_with("usb4-host:") || tname.starts_with("usb4") ||
+    const std::string tname = m.distributed() ? o.communicator->transport_name() : "";
+    const bool transport_ok = !m.distributed() || tname.starts_with("usb4-host:") || tname.starts_with("usb4") ||
                               tname.starts_with("rdma") || tname.starts_with("tcp") ||
                               tname.find("rdma") != std::string::npos;
     // Validate DS41-Flash architectural geometry rather than 1017-Q2's exact byte count so 1214 admits D1 FAST/TURBO.
@@ -2728,7 +2724,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         throw std::invalid_argument("deepseek41 D1: invalid first piece");
     const auto first = pieces ? tokens.first(first_rows) : tokens;
     if (startup.profile != strix::profile::Name::fast && !startup.is_turbo()) return run(tokens);
-    if (!m.distributed()) {
+    if (!m.distributed() && !startup.allow_pending) {
         auto single = run(first);
         single.profile_route = "previous: one rank (the band rows bind the pair)";
         return single;
@@ -2782,7 +2778,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     }
     // The D1 vote also agrees the opt-in W4A4 layer set, row threshold and physical limits
     // before allocating. A separate allocation vote releases both ranks on either failure.
-    const bool d1_w4a4 = !pieces && prefix.resume == 0U && w4a4::decline_reason(true, false, m.expert_tp) == nullptr;
+    const bool d1_w4a4 = m.distributed() && !pieces && prefix.resume == 0U && w4a4::decline_reason(true, false, m.expert_tp) == nullptr;
     const std::uint32_t w4a4_min = w4a4_min_rows();
     std::vector<std::uint8_t> w4a4_mask;
     std::string w4a4_memory;
@@ -2815,21 +2811,29 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
                                             w4a4_vote.word(), ds41::w4a4_cache::layer_bits(w4a4_mask), plan,
                                             ds41::w4a4_cache::down_a8_bits(w4a4_mask)};
     std::array<std::uint64_t, 6> peer{};
-    o.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)),
-        strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x44315046U, 0U});
-    if (peer[0] != mine[0]) throw std::runtime_error("deepseek41 D1: ranks disagree on prompt length");
-    if (peer[4] != mine[4]) throw std::runtime_error("deepseek41 D1: ranks disagree on prefix or snapshot plan");
-    const bool admitted = pair_defaults::paired_d1(mine[1], peer[1]);
+    bool admitted = local;
+    if (m.distributed()) {
+        o.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)),
+            strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x44315046U, 0U});
+        if (peer[0] != mine[0]) throw std::runtime_error("deepseek41 D1: ranks disagree on prompt length");
+        if (peer[4] != mine[4]) throw std::runtime_error("deepseek41 D1: ranks disagree on prefix or snapshot plan");
+        admitted = pair_defaults::paired_d1(mine[1], peer[1]);
+    }
     auto deferred = snapshots.release_if_admitted(admitted, m.snap_next);
-    if (!admitted || !d1_w4a4) {  // W4A4 is not this request's route: the pair holds none of its memory
+    if (m.distributed() && (!admitted || !d1_w4a4)) {  // W4A4 is not this request's route: the pair holds none of its memory
         m.w4a4_pair_mask = 0U;
         m.release_w4a4(!ds41::w4a4_cache::memory_short(w4a4_memory));
     }
     if (!admitted) {
-        std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
+        const std::string reason = local ? "peer not admitted" : std::string(why) + missing;
+        strix::profile::record_decline({"ds41-d1", "D1", "previous", strix::profile::DeclineOrigin::backend,
+            m.distributed() ? "paired" : "single-rank", reason}, std::cerr);
+        if (!m.distributed())
+            std::fprintf(stderr, "deepseek41 D1: single rank declined: %s%s\n", why, missing.c_str());
+        else std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
                      tokens.size(), local ? "admitted" : why, missing.c_str(), peer[1] != 0U ? "admitted" : "declined");
         auto previous = run(first);
-        previous.profile_route = std::string("previous: ") + (local ? "peer not admitted" : std::string(why) + missing);
+        previous.profile_route = "previous: " + reason;
         return previous;
     }
     std::fprintf(stderr, "%s\n", d1->ladder.c_str());
@@ -4478,10 +4482,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     t_part = std::chrono::steady_clock::now();
                 };
                 // window drain (bitwise, schedule only): the --timing synchronisation at the window loop's edges
-                const bool slab_stream = W >= 64U;
-                const unsigned window_drain = m.options.timing ? 0U : prefill_window_drain(slab_stream);
+                const auto windows = window_policy(W, m.options.timing);
+                const bool slab_stream = windows.slab_stream;
                 const auto drain_windows = [&](unsigned bit) {
-                    if ((window_drain & bit) == 0U) return;
+                    if ((windows.drain_mask & bit) == 0U) return;
                     check(hipStreamSynchronize(st), "window drain");
                     for (auto& ln : m.lanes) check(hipStreamSynchronize(ln.stream), "window drain");
                 };
@@ -4986,10 +4990,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // of up to four with different lane scratches, one segment launch per kernel and group instead of one
                     // per window. The groups run in window order on the first lane's stream (two groups share scratch)
                     // and the other lanes wait for the last one before their attention reads the index lists. The views
-                    // and kernel bodies are those of the per-window calls: the same index lists. Not for a layer with
-                    // the BF16 tensor scores (the segment launcher has the scalar scores kernel only).
+                    // and score arithmetic match the per-window calls for both scalar and BF16 scores.
                     const bool seg_index = r.owns_index &&
-                        ds41::index_segments::admitted(index_segments_on, static_cast<std::uint32_t>(m.lanes.size()), tensor_scores);
+                        ds41::index_segments::admitted(index_segments_on, static_cast<std::uint32_t>(m.lanes.size()));
                     if (seg_index) {
                         using ds41::index_segments::Kind;
                         const auto lane_count = static_cast<std::uint32_t>(m.lanes.size());

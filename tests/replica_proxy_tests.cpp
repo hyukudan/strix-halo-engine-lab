@@ -151,6 +151,7 @@ struct FakeReplica {
     // `pool_positions` positions in `pool_bytes` bytes, kv_free of them free.
     std::atomic<long long> pool_bytes{0}, pool_positions{0};
     // POST /v1/completions: `paced_events` SSE events `pace_ms` apart; the stream stays open while `hold` is set.
+    std::atomic<bool> pace_after_first_ack{false};
     std::atomic<int> paced_events{6}, pace_ms{4};
     std::atomic<bool> hold{false};
     std::atomic<int> active{0}, peak{0};
@@ -323,6 +324,7 @@ struct FakeReplica {
             ActiveGeneration turn(*this);
             if (!r.begin_stream(200, "text/event-stream")) return;
             for (int i = 0; i < paced_events.load(); ++i) {
+                if (i == 1 && pace_after_first_ack && !wait_until(release_second)) return;
                 if (i != 0) std::this_thread::sleep_for(std::chrono::milliseconds(pace_ms.load()));
                 if (!r.write(kEventA)) return;
             }
@@ -1387,7 +1389,17 @@ void live_estimators() {
 
     const std::string prompt = "{\"prompt\":\"" + std::string(4000, 'w') + "\",\"max_tokens\":64,\"stream\":true}";
     std::string body;
-    const auto first = http_fetch(to(front.port, "POST", "/v1/completions", prompt), body);
+    // Start pacing only after the proxy has observed event one. Otherwise a delayed
+    // reader can receive several events together and shorten the measured interval.
+    a.pace_after_first_ack = b.pace_after_first_ack = true;
+    HttpClientSink sink;
+    sink.on_data = [&](std::string_view data) {
+        body.append(data);
+        if (body == kEventA) a.release_second = b.release_second = true;
+        return true;
+    };
+    const auto first = http_exchange(to(front.port, "POST", "/v1/completions", prompt), sink);
+    a.pace_after_first_ack = b.pace_after_first_ack = false;
     require(first.ok && first.head.status == 200 && body.ends_with(kDone), "paced stream passes through");
     const auto replica = static_cast<std::size_t>(std::stoul(first.head.header("x-strix-replica")));
     status = router_status(front.port);

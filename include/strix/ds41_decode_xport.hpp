@@ -21,8 +21,9 @@
 namespace strix::ds41 {
 
 inline constexpr lever::Decl decode_xport_lever{
-    "ds41-decode-xport", "STRIX_DS41_DECODE_XPORT", lever::Exactness::bitwise, true, {}, {},
-    "Qualification requires both-rank Channel route evidence and complete token, logit and state equality against communicator; host selection tests alone do not qualify execution"};
+    .name = "ds41-decode-xport", .env = "STRIX_DS41_DECODE_XPORT", .exactness = lever::Exactness::bitwise,
+    .default_on = true, .regime = {}, .conflicts = {},
+    .source = "Qualification requires both-rank Channel route evidence and complete token, logit and state equality against communicator; host selection tests alone do not qualify execution"};
 
 // The value as written ("communicator" / "channel" / "0" / "1" / unset) -> the lever choice. Throws on anything else.
 [[nodiscard]] inline lever::Choice decode_xport_choice(const char* value) {

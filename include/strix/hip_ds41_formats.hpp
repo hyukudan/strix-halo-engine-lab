@@ -57,6 +57,7 @@ struct MoeKernelTuning {
     // shape.
     int tp_down = 1;
     int tp_down_form = -1;
+    std::uint32_t tp_down_max_rows = 0;
 };
 MoeKernelTuning& moe_kernel_tuning();
 
@@ -169,6 +170,8 @@ struct HalfSumView {
     float* out = nullptr;
 };
 void enqueue_half_sum(const HalfSumView& view, void* stream);
+// Low view (half 0) and a disjoint high output of the same shape.
+void enqueue_half_sum_dual(const HalfSumView& low, float* high, void* stream);
 // out[row] = the half sum + addend[row] (rows x hidden, same row indexing as out) in one launch: the bits of
 // enqueue_half_sum followed by an elementwise in-place add of addend (one fp32 rounding of sum + addend).
 void enqueue_half_sum_add(const HalfSumView& view, const float* addend, void* stream);

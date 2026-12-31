@@ -46,13 +46,14 @@ __global__ void __launch_bounds__(256) split_qk_norm_rope_kernel(const std::uint
     }
 }
 
-// V^T: block = 128 rows x one head (128 dims) through LDS; 256 threads; 32-bit loads, 256-byte stores per V^T row.
-template <unsigned Heads, unsigned HeadDim>
+// V^T: block = Rows rows x one head (128 dims) through LDS; 256 threads; 32-bit loads, contiguous V^T stores.
+template <unsigned Heads, unsigned HeadDim, unsigned Rows = 128>
 __global__ void __launch_bounds__(256) transpose_packed_v_kernel(const std::uint16_t* __restrict__ qkv, std::uint32_t S, std::uint16_t* __restrict__ vt,
     std::uint64_t pitch) {
-    __shared__ std::uint16_t tile[128][HeadDim + 2];
-    const std::uint32_t r0 = blockIdx.x * 128U, head = blockIdx.y;
-    for (std::uint32_t i = threadIdx.x; i < 128U * (HeadDim / 2U); i += 256U) {
+    static_assert(Rows == 64 || Rows == 128);
+    __shared__ std::uint16_t tile[Rows][HeadDim + 2];
+    const std::uint32_t r0 = blockIdx.x * Rows, head = blockIdx.y;
+    for (std::uint32_t i = threadIdx.x; i < Rows * (HeadDim / 2U); i += 256U) {
         const std::uint32_t rr = i / (HeadDim / 2U), d2 = i % (HeadDim / 2U);
         if (r0 + rr < S) {
             const std::uint32_t v = *reinterpret_cast<const std::uint32_t*>(
@@ -62,8 +63,8 @@ __global__ void __launch_bounds__(256) transpose_packed_v_kernel(const std::uint
         }
     }
     __syncthreads();
-    for (std::uint32_t i = threadIdx.x; i < 128U * HeadDim; i += 256U) {
-        const std::uint32_t d = i / 128U, rr = i % 128U;
+    for (std::uint32_t i = threadIdx.x; i < Rows * HeadDim; i += 256U) {
+        const std::uint32_t d = i / Rows, rr = i % Rows;
         if (r0 + rr < S) vt[(static_cast<std::size_t>(head) * HeadDim + d) * pitch + r0 + rr] = tile[rr][d];
     }
 }

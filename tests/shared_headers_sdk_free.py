@@ -10,6 +10,28 @@ HEADER_SUFFIXES = {".h", ".hpp", ".cuh", ".hh", ".hxx", ".inl"}
 NATIVE_PREFIXES = ("include/strix/cuda/", "include/strix/hip_", "src/core/lowprec_hip/")  # HIP low-precision bodies
 # Native bindings and kernel bodies sharing directories with neutral contracts.
 NATIVE_HEADERS = {
+    # Native kernels and launchers.
+    "include/strix/core/iu4_gdp6.cuh",
+    "include/strix/core/iu4_retile.cuh",
+    "include/strix/hip/core/gather_f32_to_f16.cuh",
+    "include/strix/models/magi2/magi2_cuda_block.cuh",
+    "include/strix/models/magi2/magi2_dit_ops.cuh",
+    "include/strix/models/magi2/magi2_nvfp4_cuda.cuh",
+    "include/strix/models/magi2/magi2_turbovaed.cuh",
+    "include/strix/models/nemochonk/nano_dflash_cuda.cuh",
+    "include/strix/models/nemochonk/nano_dflash_resident.cuh",
+    "include/strix/moe/sparse_w2_cuda.cuh",
+    "include/strix/moe/sparse_w2_hip.cuh",
+    "include/strix/moe/w2_lossless_col_cuda.cuh",
+    "include/strix/moe/w2_lossless_col_hip.cuh",
+    "include/strix/spec/eagle3_gru_draft_cuda.cuh",
+    "include/strix/spec/eagle3_gru_draft_hip.cuh",
+    "include/strix/spec/eagle3_gru_factorized.cuh",
+    "include/strix/spec/eagle3_gru_kernels.cuh",
+    "src/attn_core/group_score_wmma.hpp",
+    "src/core/act_q8_1.cuh",
+    "src/core/iu4a4_gdp6_hip.hpp",
+    "src/moe_core/moe_q8_1.cuh",
     "src/attn_core/index_scan_tiled.hpp",  # HIP kernel and launcher. Neutral policy lives in attn/index_scan_plan.hpp.
     "src/core/mxfp8_quant.hpp",  # HIP-only unpack_rows_f16 kernel under __HIPCC__ alongside host scalar helpers.
     "src/moe_core/half_sum.hpp",  # Device body using HIP thread and block indices.
@@ -261,7 +283,6 @@ NATIVE_HEADERS = {
     "src/xport/stream_retirement.hpp",  # HIP stream query of the channel retirement.
     "src/xport/selected_row_split_hip.hpp",  # HIP pack / unpack kernels of the selected-row split wire.
     "src/xport/tp_gather_hip.hpp",
-    "src/core/staged_tp_gather_hip.hpp",  # HIP staged link probe of the tensor-pair gather.
     "src/xport/tp_join_bf16_hip.hpp",
     "src/xport/tp_join_exec_hip.hpp",
     "src/xport/tp_join_map_hip.hpp",
@@ -300,6 +321,47 @@ NATIVE_HEADERS = {
     "src/moe_core/hip_router_bf16_hilo_wmma.hpp",  # HIP BF16 hi/lo WMMA router kernels and launches.
     "src/xport/prefill_join_hip.hpp",  # HIP prefill join runtime helpers.
 }
+# Only the explicit device branches of these headers may use SDK declarations.
+# Keep checking host helpers and fallback branches in the same file.
+MIXED_HEADERS = {
+    "include/strix/core/batch_norm_kernels.cuh",
+    "include/strix/core/bf16_cast_kernels.cuh",
+    "include/strix/core/gdp_state_fp16.hpp",
+    "include/strix/core/hc_write_kernels.cuh",
+    "include/strix/core/moe_wave32_gemv.cuh",
+    "include/strix/core/nvfp4_gemv.cuh",
+    "include/strix/core/screen_head_iu4_device.cuh",
+    "include/strix/core/screen_head_rot.hpp",
+    "include/strix/core/screen_head_rot_device.cuh",
+    "include/strix/core/strided_batched_gemm.hpp",
+    "include/strix/core/warp_reduce_inline.cuh",
+    "include/strix/hip/core/argmax_reduce_final.cuh",
+    "include/strix/hip/core/b17_decode.cuh",
+    "include/strix/hip/core/dsa_index_select.cuh",
+    "include/strix/hip/core/dsa_selected_pf.cuh",
+    "include/strix/hip/core/dsa_union_pf.cuh",
+    "include/strix/hip/core/f32_to_x16_fast.cuh",
+    "include/strix/hip/core/gather_f32_rows.cuh",
+    "include/strix/hip/core/gdp6_conv_l2_epilogue.cuh",
+    "include/strix/hip/core/gdp_direct_pf.cuh",
+    "include/strix/hip/core/hc_x16_writer.cuh",
+    "include/strix/hip/core/hw_queue_probe.hpp",
+    "include/strix/hip/core/iu4_col_sparse_wide.cuh",
+    "include/strix/hip/core/iu4_k4096.cuh",
+    "include/strix/hip/core/iu4_k4096_col_sparse.cuh",
+    "include/strix/hip/core/iu4_regw_pf.cuh",
+    "include/strix/hip/core/moe_regw_pf.cuh",
+    "include/strix/hip/core/moe_w2_pair_sparse.cuh",
+    "include/strix/hip/core/nvfp4_plane_gemm.cuh",
+    "include/strix/hip/core/rms_norm_rows.cuh",
+    "include/strix/hip/core/shortcut_overlap_hip.cuh",
+    "include/strix/models/nemochonk/nano_shortcut_overlap_runtime.hpp",
+    "include/strix/models/nemochonk/nano_w2_pair_sparse_bind.hpp",
+    "include/strix/moe/bitplane_w1_cuda.cuh",
+    "include/strix/moe/w2_pair_binding.hpp",
+    "include/strix/moe/w2_pair_block.cuh",
+    "include/strix/tinyasr/zipformer_device.cuh",
+}
 COMMENT_OR_LITERAL = re.compile(
     r"""(?P<comment>//[^\r\n]*|/\*[\s\S]*?\*/)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'"""
 )
@@ -321,6 +383,28 @@ def blank(match):
     return re.sub(r"[^\r\n]", " ", match[0])
 
 
+def device_lines(source):
+    guards = []
+    for number, line in enumerate(source.splitlines(), 1):
+        directive = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", line)
+        if directive:
+            kind, condition = directive.groups()
+            if kind in ("endif", "elif", "else") and guards:
+                guards.pop()
+            if kind != "endif":
+                guards.append(condition.strip() in {
+                    "defined(__HIP_PLATFORM_AMD__) && defined(__HIPCC__)",
+                    "__HIPCC__", "__CUDACC__", "defined(__HIPCC__)", "defined(__CUDACC__)",
+                    "defined(__CUDA_ARCH__)", "defined(__HIP_DEVICE_COMPILE__)",
+                    "defined(__HIPCC__) || defined(__CUDACC__)",
+                    "defined(__CUDACC__) || defined(__HIPCC__)",
+                    "defined(__HIPCC__) && __has_include(<hipblas/hipblas.h>)",
+                    "defined(__CUDACC__) && !defined(__HIPCC__) && __has_include(<cublas_v2.h>)",
+                } and kind in ("if", "ifdef", "elif"))
+        elif any(guards):
+            yield number
+
+
 def main(root):
     violations = []
     for directory in SHARED_ROOTS:
@@ -336,9 +420,12 @@ def main(root):
                 lambda match: blank(match) if match["comment"] else match[0], source
             )
             without_literals = COMMENT_OR_LITERAL.sub(blank, source)
+            native = set(device_lines(without_literals)) if relative in MIXED_HEADERS else set()
             for pattern, code in ((SDK_INCLUDE, without_comments), (SDK_TYPE, without_literals)):
                 for match in pattern.finditer(code):
                     line = source.count("\n", 0, match.start()) + 1
+                    if line in native:
+                        continue
                     violations.append(f"{relative}:{line}: {match[0].strip()}")
     if violations:
         print("SDK declarations in shared headers:", *violations, sep="\n", file=sys.stderr)

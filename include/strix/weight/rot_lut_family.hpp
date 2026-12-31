@@ -157,15 +157,17 @@ struct BoundMatrix {
     Stage stage = Stage::head;
     std::optional<std::uint32_t> expert{};  // BANK#EXPERT entries
     std::string bank;                       // classifier key
-    unsigned bits = 0;                      // 4, 6 (matrix) | 325 (tiles325) | 275 (tiles275)
+    unsigned bits = 0;                      // 4, 6 (matrix) | 325 (tiles325) | 275 (tiles275) | 225 (tiles225)
     PackMatrix matrix;
     PackTiles tiles325;
     PackTiles275 tiles275;
+    PackTiles225 tiles225;
 
     [[nodiscard]] bool is_pair() const noexcept { return pair_width(bits); }
     [[nodiscard]] std::string_view tensor_name() const noexcept {
         if (bits == kPairBits) return tiles325.tensor;
         if (bits == kPair275Bits) return tiles275.tensor;
+        if (bits == kPair225Bits) return tiles225.tensor;
         return matrix.tensor;
     }
 };
@@ -259,8 +261,9 @@ struct Binding {
             if (const auto status = pack->find(entry.tensor, entry.storage, matrix_source, slice); !status)
                 throw std::invalid_argument(std::string(kPackEnv) + " (" + summary.tag + "): " + entry.tensor + ": " +
                                             status.detail);
-            const auto status = bits == kPairBits ? bind_tiles(*pack, entry.tensor, bound.tiles325)
-                                                  : bind_tiles(*pack, entry.tensor, bound.tiles275);
+            const auto status = bits == kPairBits    ? bind_tiles(*pack, entry.tensor, bound.tiles325)
+                              : bits == kPair275Bits ? bind_tiles(*pack, entry.tensor, bound.tiles275)
+                                                     : bind_tiles(*pack, entry.tensor, bound.tiles225);
             if (!status)
                 throw std::invalid_argument(std::string(kPackEnv) + " (" + summary.tag + "): " + entry.tensor + ": " +
                                             status.detail);

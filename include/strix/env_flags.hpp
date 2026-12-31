@@ -191,23 +191,8 @@ inline std::string describe() {
     return out;
 }
 
-// Boolean switch. default_on=true: unset/empty is ON and only "0" disables;
-// default_on=false: only "1" enables. `match` keeps legacy byte-0 readers.
-inline bool parse_flag(const char* raw, bool default_on, EnvFlagMatch match = EnvFlagMatch::first_character) {
-    return default_on ? !detail::env_flag_matches(raw, "0", match) : detail::env_flag_matches(raw, "1", match);
-}
-
-inline bool flag(const char* name, bool default_on, EnvFlagMatch match = EnvFlagMatch::first_character) {
-    const char* raw = envcfg::lookup_unrecorded(name);
-    const bool on = parse_flag(raw, default_on, match);
-    record(name, raw, on ? "1" : "0");
-    return on;
-}
-
-// Strict boolean switch: parses 1/true/on/yes and 0/false/off/no (ASCII case-insensitive),
-// returns `default_value` when unset or empty, and throws std::invalid_argument on unknown values.
-inline bool parse_strict_flag(const char* name, const char* raw, bool default_value) {
-    if (raw == nullptr || raw[0] == '\0') return default_value;
+inline int boolean_value(const char* raw) {
+    if (!raw || !*raw) return -1;
     const auto ieq = [](const char* a, const char* b) noexcept {
         while (*a != '\0' && *b != '\0') {
             unsigned char ca = static_cast<unsigned char>(*a);
@@ -220,6 +205,130 @@ inline bool parse_strict_flag(const char* name, const char* raw, bool default_va
     };
     if (ieq(raw, "1") || ieq(raw, "true") || ieq(raw, "on") || ieq(raw, "yes")) return true;
     if (ieq(raw, "0") || ieq(raw, "false") || ieq(raw, "off") || ieq(raw, "no")) return false;
+    return -1;
+}
+
+// Preserve numeric prefix matching and legacy fallback for unrecognized values.
+inline bool parse_flag(const char* raw, bool default_on, EnvFlagMatch match = EnvFlagMatch::first_character) {
+    const int value = boolean_value(raw);
+    if (value >= 0) return value != 0;
+    return default_on ? !detail::env_flag_matches(raw, "0", match) : detail::env_flag_matches(raw, "1", match);
+}
+
+inline bool flag(const char* name, bool default_on, EnvFlagMatch match = EnvFlagMatch::first_character) {
+    const char* raw = envcfg::lookup_unrecorded(name);
+    const bool on = parse_flag(raw, default_on, match);
+    record(name, raw, on ? "1" : "0");
+    return on;
+}
+
+inline bool attn_alpha_skip() {
+    static const bool enabled = flag("STRIX_ATTN_ALPHA_SKIP", false);
+    return enabled;
+}
+
+inline bool attn_split_merge_share() {
+    static const bool enabled = flag("STRIX_ATTN_SPLIT_MERGE_SHARE", false);
+    return enabled;
+}
+
+inline bool nano_dsa_selected_64(bool default_on = false) {
+    return envcfg::flag("STRIX_NANO_DSA_SELECTED_64", default_on, EnvFlagMatch::exact);
+}
+
+inline bool nano_ep2_graph_t8() {
+    return flag("STRIX_NANO_EP2_GRAPH_T8", true);
+}
+
+inline bool nano_hc_x16_deferred() {
+    static const bool enabled = flag("STRIX_NANO_HC_X16_DEFERRED", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+inline bool nano_t16_q8_1(bool default_on = false) {
+    return flag("STRIX_NANO_T16_Q8_1", default_on, EnvFlagMatch::exact);
+}
+
+inline bool nano_pf_side_overlap() {
+    constexpr auto name = "STRIX_NANO_PF_SIDE_OVERLAP";
+    const char* raw = lookup_unrecorded(name);
+    const bool on = detail::env_flag_matches(raw, "1", EnvFlagMatch::exact);
+    // Avoid allocating a registry entry on the disabled path.
+    if (on) record(name, raw, "1");
+    return on;
+}
+
+inline bool nano_shortcut_overlap() {
+    constexpr auto name = "STRIX_NANO_SHORTCUT_OVERLAP";
+    const char* raw = lookup_unrecorded(name);
+    const bool on = detail::env_flag_matches(raw, "1", EnvFlagMatch::exact);
+    record(name, raw, on ? "1" : "0");
+    return on;
+}
+
+inline bool nano_w2_nz_list() {
+    return flag("STRIX_NANO_W2_NZ_LIST", false, EnvFlagMatch::exact);
+}
+
+inline bool nano_http_k1(bool default_on = false) {
+    return flag("STRIX_NANO_HTTP_K1", default_on, EnvFlagMatch::exact);
+}
+
+inline bool nano_copy15() {
+    return envcfg::flag("STRIX_NANO_COPY15", false, EnvFlagMatch::exact);
+}
+
+inline bool nano_copy_ngram(unsigned depth = 1U) {
+    return flag("STRIX_NANO_COPY_NGRAM", depth >= 1U);
+}
+
+inline bool nano_gdp_decode_ring() {
+    return flag("STRIX_NANO_GDP_DECODE_RING", false);
+}
+
+inline bool nano_gdp_decode_wave_norm() {
+    return flag("STRIX_NANO_GDP_DECODE_WAVE_NORM", false);
+}
+
+inline bool nano_gdp6_epilogue(bool default_on = false) {
+    return envcfg::flag("STRIX_NANO_GDP6_EPILOGUE", default_on);
+}
+
+inline bool nano_gdp_fused() {
+    return flag("STRIX_NANO_GDP_FUSED", false);
+}
+
+inline bool nano_gdp_fuse_verify() {
+    return flag("STRIX_NANO_GDP_FUSE_VERIFY", true);
+}
+
+inline bool flash_w2_pair_sparse() {
+    return flag("STRIX_FLASH_W2_PAIR_SPARSE", false);
+}
+
+inline bool nano_w2_pair_sparse() {
+#if defined(__HIPCC__) || (defined(__CUDACC__) && !defined(__HIPCC__))
+    constexpr bool default_on = true;
+#else
+    constexpr bool default_on = false;
+#endif
+    return flag("STRIX_NANO_W2_PAIR_SPARSE", default_on);
+}
+
+inline bool nano_union_cap() {
+    return flag("STRIX_NANO_UNION_CAP", false, EnvFlagMatch::exact);
+}
+
+inline bool nano_ep2_route_filter() {
+    return flag("STRIX_NANO_EP2_ROUTE_FILTER", false);
+}
+
+// Strict boolean switch: parses 1/true/on/yes and 0/false/off/no (ASCII case-insensitive),
+// returns `default_value` when unset or empty, and throws std::invalid_argument on unknown values.
+inline bool parse_strict_flag(const char* name, const char* raw, bool default_value) {
+    if (raw == nullptr || raw[0] == '\0') return default_value;
+    const int value = boolean_value(raw);
+    if (value >= 0) return value != 0;
     detail::env_reject(name, raw, "expected boolean (1/0/true/false/on/off/yes/no)");
 }
 
@@ -228,6 +337,14 @@ inline bool strict_flag(const char* name, bool default_value) {
     const bool on = parse_strict_flag(name, raw, default_value);
     record(name, raw, on ? "1" : "0");
     return on;
+}
+
+inline bool nano_gdp_beta_alpha_a4(bool default_on = false) {
+    return envcfg::flag("STRIX_NANO_GDP_BETA_ALPHA_A4", default_on, EnvFlagMatch::exact);
+}
+
+inline bool nano_gdp6_single_a4() {
+    return envcfg::flag("STRIX_NANO_GDP6_SINGLE_A4", false, EnvFlagMatch::exact);
 }
 
 // Integer switch: atoi of the value, `fallback` when unset (empty -> 0 like atoi).
@@ -262,6 +379,36 @@ inline int choice(const char* name, std::initializer_list<const char*> choices, 
         for (const char* c : choices) { if (std::strcmp(raw, c) == 0) { index = i; break; } ++i; }
     record(name, raw, std::to_string(index));
     return index;
+}
+
+// Experimental H3 schedules. Read once per process, with independent rollback.
+inline bool h3_cuda_vae_residual_rms() {
+    static const bool enabled = envcfg::flag("STRIX_H3_CUDA_VAE_RESIDUAL_RMS", false);
+    return enabled;
+}
+inline bool h3_device_euler() {
+    static const bool enabled = envcfg::flag("STRIX_H3_DEVICE_EULER", false);
+    return enabled;
+}
+inline bool h3_graph_replay() {
+    static const bool enabled = envcfg::flag("STRIX_H3_GRAPH_REPLAY", false);
+    return enabled;
+}
+inline bool h3_direct_vt() {
+    static const bool enabled = envcfg::flag("STRIX_H3_DIRECT_VT", false);
+    return enabled;
+}
+inline bool h3_fuse_residual() {
+    static const bool enabled = envcfg::flag("STRIX_H3_FUSE_RESIDUAL", false);
+    return enabled;
+}
+inline bool h3_v_tile64() {
+    static const bool enabled = envcfg::flag("STRIX_H3_V_TILE64", false);
+    return enabled;
+}
+inline bool h3_te_expand_jit() {
+    static const bool enabled = envcfg::flag("STRIX_H3_TE_EXPAND_JIT", false);
+    return enabled;
 }
 
 }  // namespace envcfg

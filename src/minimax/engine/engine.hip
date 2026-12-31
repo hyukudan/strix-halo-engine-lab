@@ -671,6 +671,10 @@ void Engine::Impl::alloc() {
     hip_ok(hipStreamCreateWithFlags(&route_stream, hipStreamNonBlocking), "route stream");
     hip_ok(hipStreamCreateWithFlags(&idx_side, hipStreamNonBlocking), "index stream");
     hip_ok(hipStreamCreateWithFlags(&xb_warm_stream, hipStreamNonBlocking), "warm stream");  // STRIX_MM_XB_WARM
+    if (const char* pq = ::strix::envcfg::lookup_unrecorded("STRIX_MM_PROBE_HW_QUEUES"); pq != nullptr && std::atoi(pq) != 0) {
+        const auto probe = strix::hip::core::probe_streams_concurrent(route_stream, idx_side);
+        std::fprintf(stderr, "minimax %s\n", probe.summary().c_str());
+    }
     hip_ok(hipMalloc(&xb_warm_sink, 4096 * sizeof(unsigned)), "warm sink");
     // one fork/join pair per layer: re-recorded only in the next step, after its host synchronization
     idx_fork.resize(kLayers);

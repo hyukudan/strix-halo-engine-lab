@@ -21,6 +21,7 @@
 #include "ernie/hip/step_graph_hip.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/ernie/serve_slots.hpp"
+#include "strix/pair/window_ring.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/profiles/ernie.hpp"
 #include "xport/hip_pipe_staging.hpp"
@@ -129,6 +130,18 @@ public:
             offset += layer->snapshot_bytes(source_rows);
         }
         check(hipStreamSynchronize(stream), "KV restore sync");
+    }
+    [[nodiscard]] unsigned layer_count() const { return last_ - first_; }
+    [[nodiscard]] std::size_t layer_range_bytes(unsigned i, unsigned row_begin, unsigned row_end) const {
+        return attention_.at(i)->range_bytes(row_begin, row_end);
+    }
+    void export_layer_rows(unsigned i, unsigned row_begin, unsigned row_end, std::span<std::byte> out,
+                           hipStream_t stream) {
+        attention_.at(i)->export_rows(row_begin, row_end, out, stream);
+    }
+    void import_layer_rows(unsigned i, unsigned row_begin, unsigned row_end, std::span<const std::byte> in,
+                           hipStream_t stream) {
+        attention_.at(i)->import_rows(row_begin, row_end, in, stream);
     }
     float* streams() { return streams_; }
     // Opt-in per-step clock (nullptr = none, the unchanged path): site steps, attention sub-steps, FFN inner steps.
@@ -387,6 +400,36 @@ public:
             frame.staging->copy(save, 0, forward_.streams(), bytes);
         };
         ops.fence = [this] { check(hipStreamSynchronize(stream_), "stage fence"); };
+        return ops;
+    }
+    // Opt-in window-ring prefill adapter (strix/pair/window_ring.hpp), gated by STRIX_ERNIE_PF_WINDOW_RING (default 0).
+    // Requires `base` and every window's [start, start + rows) to be aligned to AttentionLayer::row_align() (kRatio = 128).
+    // On layer 0 of each window owned by this rank, `prompt_ids` slices are embedded into forward_.streams() (kept resident
+    // across layers [0, layer_count()) of that window).
+    [[nodiscard]] static bool window_ring_enabled() noexcept {
+        return ::strix::envcfg::flag("STRIX_ERNIE_PF_WINDOW_RING", false);
+    }
+    ::strix::pair::ring::Ops window_ring_ops(std::span<const std::uint32_t> prompt_ids, std::uint32_t base = 0U) {
+        ::strix::pair::ring::Ops ops;
+        ops.run = [this, prompt_ids, base](std::size_t, const layers::Window& w, std::uint32_t l) {
+            if (l == 0U) {
+                if (std::size_t{w.start} + w.rows > prompt_ids.size())
+                    throw std::out_of_range("ernie rank: window ring prompt slice out of range");
+                embed_upload(prompt_ids.subspan(w.start, w.rows));
+            }
+            forward_.layer(l, w.rows, base + w.start, exec::Phase::prefill, stream_);
+        };
+        ops.bytes = [this, base](const layers::Window& w, std::uint32_t l) {
+            return forward_.layer_range_bytes(l, base + w.start, base + w.start + w.rows);
+        };
+        ops.save = [this, base](const layers::Window& w, std::uint32_t l, std::span<std::byte> out) {
+            forward_.export_layer_rows(l, base + w.start, base + w.start + w.rows, out, stream_);
+            check(hipStreamSynchronize(stream_), "window ring export sync");
+        };
+        ops.load = [this, base](const layers::Window& w, std::uint32_t l, std::span<const std::byte> in) {
+            forward_.import_layer_rows(l, base + w.start, base + w.start + w.rows, in, stream_);
+            check(hipStreamSynchronize(stream_), "window ring import sync");
+        };
         return ops;
     }
     void observe_prefill(const ::strix::pair::layers::PrefillStats& stats) const {

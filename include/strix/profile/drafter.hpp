@@ -161,8 +161,14 @@ struct MtpFeedback {
     bool requested = false;
     bool eligible = false;
 };
+// These opt-in schedules require the literal digit, without boolean aliases.
+[[nodiscard]] inline bool literal_one(const Lookup& env, std::string_view key) {
+    const char* raw = environment(env, key);
+    return raw && std::string_view(raw) == "1";
+}
+
 [[nodiscard]] inline MtpFeedback mtp_feedback(Name tier, bool baseline, bool burst, const Lookup& env = {}) {
-    if (!detail::asked(env, kMtpFeedbackEnv)) return {};
+    if (!literal_one(env, kMtpFeedbackEnv)) return {};
     return {true, !baseline && burst && (tier == Name::fast || tier == Name::turbo) &&
                   detail::resolved_on(tier, kMtpFeedback, kMtpFeedbackEnv, env)};
 }
@@ -189,7 +195,7 @@ struct PostMixSchedule {
     inputs.env = [&env](const char* name) -> const char* {
         const std::string_view key(name);
         return key == kTapRingEnv || key == kTapBatchEnv || key == kTapTailEnv || key == kSurvivalFeedbackEnv
-            ? environment(env, key) : nullptr;
+            ? (literal_one(env, key) ? "1" : nullptr) : nullptr;
     };
     const auto resolved = resolve(kProfile, inputs);
     const auto on = [&](std::string_view lever) {

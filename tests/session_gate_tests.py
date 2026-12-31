@@ -1,15 +1,66 @@
 import ast
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools/sessioncache"
 spec = importlib.util.spec_from_file_location("gate_identity", TOOLS / "gate_identity.py")
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
+
+spec = importlib.util.spec_from_file_location("chat_reuse", TOOLS / "chat_reuse.py")
+chat = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(chat)
+
+
+class ChatReuseTests(unittest.TestCase):
+    def run_chat(self, follow=101, image=151, cold=0, last_id=2):
+        def response(prompt, cached, token=2):
+            events = [
+                {"choices": [{"delta": {"role": "assistant"}}]},
+                {"choices": [{"delta": {"content": "reply"}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                {"choices": [], "strix": {"token_ids": [1, token]},
+                 "usage": {"prompt_tokens": prompt, "completion_tokens": 2,
+                           "prompt_tokens_details": {"cached_tokens": cached}}},
+            ]
+            return io.BytesIO(b"".join(b"data: " + json.dumps(e).encode() + b"\n\n"
+                                       for e in events) + b"data: [DONE]\n\n")
+
+        responses = [response(100, 0), response(150, cold), response(150, follow),
+                     response(500, 0), response(500, image, last_id)]
+        times = [0, .1, 1, 1.5, 2, 2.25, 3, 3.75, 4, 4.25]
+        with patch.object(chat.urllib.request, "urlopen", side_effect=responses) as http, \
+                patch.object(chat.time, "monotonic", side_effect=times):
+            rows = list(chat.replay("http://cold", "http://warm", "data:image/png;base64,AA=="))
+        requests = [call.args[0] for call in http.call_args_list]
+        self.assertEqual([r.host for r in requests], ["warm", "cold", "warm", "cold", "warm"])
+        self.assertEqual(requests[1].data, requests[2].data)
+        self.assertEqual(requests[3].data, requests[4].data)
+        return rows, json.loads(requests[-1].data)["messages"]
+
+    def test_follow_up_and_image(self):
+        (follow, image), messages = self.run_chat()
+        self.assertIn("español", messages[0]["content"])
+        self.assertIn("日本語", messages[2]["content"])
+        self.assertEqual([messages[i]["content"] for i in (1, 3)], ["reply", "reply"])
+        self.assertEqual(messages[4]["content"][1]["image_url"]["url"], "data:image/png;base64,AA==")
+        for row, total, reused, saved in [(follow, 150, 101, 250), (image, 500, 151, 500)]:
+            self.assertEqual(row["cold"]["evaluated_tokens"], total)
+            self.assertEqual(row["warm"]["reused_tokens"], reused)
+            self.assertEqual(row["warm"]["evaluated_tokens"], total - reused)
+            self.assertEqual(row["ttft_saved_ms"], saved)
+
+    def test_reject_bad_replays(self):
+        for change in (dict(follow=0), dict(image=101), dict(image=501), dict(cold=1), dict(last_id=3)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.run_chat(**change)
+
 
 class GateTests(unittest.TestCase):
     def test_preserved_turn1(self):

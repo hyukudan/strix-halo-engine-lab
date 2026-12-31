@@ -1,13 +1,23 @@
 #include "strix/serve/router_cli.hpp"
 
+#include "strix/model_description.hpp"
+#include "strix/profile/model_preset.hpp"
+
 #include <charconv>
+#include <chrono>
+#include <csignal>
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <ostream>
 #include <stdexcept>
+#include <thread>
 
 namespace strix::serve {
 namespace {
+
+std::atomic<bool> g_stop{false};
+void on_signal(int) { g_stop.store(true); }
 
 ClusterPolicy read_cluster_policy(std::string_view path) {
     std::ifstream input(std::string(path), std::ios::binary);
@@ -248,6 +258,85 @@ std::string_view router_usage() noexcept {
         "Placement: named session, then longest shared prompt prefix (unless that replica is more than one\n"
         "request busier), then least busy. The placement policies above change the last two steps.\n"
         "Router routes: GET /router/status, GET /health.\n";
+}
+
+int run_replica_router(const RouterCommandLine& command, std::ostream& out, std::ostream& err,
+                       std::atomic<bool>* external_stop) {
+    if (command.help) { out << router_usage(); return 0; }
+    const auto& proxy_config = command.proxy;
+    const auto& server_config = command.server;
+    const auto& description_path = command.description_path;
+    std::optional<strix::profile::Name> tier;
+    if (!command.tier.empty()) tier = strix::profile::parse_tier(command.tier);
+    if (proxy_config.pair && (proxy_config.replicas.size() < 2U || description_path.empty()))
+        throw std::invalid_argument("--pair requires a model description and at least two --replica endpoints");
+    if (proxy_config.replicas.empty()) { out << router_usage(); return 2; }
+    if (proxy_config.replicas.size() > ReplicaRouter::kMaxReplicas)
+        throw std::invalid_argument("at most 64 replicas");
+    if (description_path.empty()) {
+        if (tier) throw std::invalid_argument("--profile needs --description");
+        if (command.explicit_replica) throw std::invalid_argument("--placement needs --description");
+    }
+    if (proxy_config.cluster) {
+        for (const auto warning : cluster_price_warnings(*proxy_config.cluster))
+            err << "strix-router: warning: " << warning << '\n';
+    }
+    if (command.print && description_path.empty()) {
+        // The placement policy alone: nothing to admit without a model description.
+        auto effective = Json::object();
+        effective.set("router", router_policy_json(command));
+        out << effective.dump() << '\n';
+        return 0;
+    }
+    ReplicaProxy proxy(proxy_config);
+    if (!description_path.empty()) {
+        const auto preset = strix::profile::resolve_replica_router(strix::model_description::load(description_path),
+            tier, static_cast<std::uint32_t>(proxy_config.replicas.size()), command.explicit_replica);
+        if (proxy_config.cluster && preset.requested != proxy_config.cluster->tier)
+            throw std::invalid_argument("--adaptive-cluster: profile differs from the resolved model preset");
+        if (command.print) {
+            auto effective = preset.config;
+            if (proxy_config.pair) effective.set("pair_decode", Json("replica"));
+            effective.set("router", router_policy_json(command));
+            out << effective.dump() << '\n';
+            return 0;
+        }
+        proxy.admit_distinct_workers();
+        out << "effective-multi-device " << preset.config.find("multi_device")->dump() << std::endl;
+    } else if (proxy_config.cluster) {
+        proxy.admit_distinct_workers();
+    } else {
+        proxy.refresh();
+    }
+    HttpServer server(server_config,
+        [&](const HttpRequest& request, HttpResponseWriter& response) {
+            proxy.handle(request, response);
+        });
+    server.listen();
+    std::atomic<bool>& stop = external_stop ? *external_stop : g_stop;
+    if (!external_stop) {
+        g_stop.store(false);
+        std::signal(SIGINT, on_signal);
+        std::signal(SIGTERM, on_signal);
+    }
+    const int poll_ms = command.poll_ms;
+    std::thread poller([&] {
+        while (!stop.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+            if (stop.load()) break;
+            proxy.refresh();
+        }
+        server.stop();
+    });
+    std::size_t healthy = 0;
+    for (const auto& s : proxy.states()) healthy += s.healthy ? 1U : 0U;
+    out << "strix-router listening on " << server_config.bind_address << ":" << server.port() << ", "
+        << healthy << "/" << proxy_config.replicas.size() << " replicas healthy" << std::endl;
+    out << "strix-router policy " << router_policy_json(command).dump() << std::endl;
+    server.serve();
+    stop.store(true);
+    poller.join();
+    return 0;
 }
 
 } // namespace strix::serve

@@ -28,7 +28,9 @@
 //       c[f][e] = dot(query vector wave * 32 + f * 16 + 2 e + lane / 16, key kt * 128 + kf * 16 + lane % 16)
 //   void tile_end(const Args&, const Ctx&, State&, unsigned kt)
 #include <hip/hip_runtime.h>
+#include <hip/hip_version.h>
 #include "strix/hip/legacy_launch.hpp"
+#include "strix/hip/core/index_score_fragment.cuh"
 #include "strix/levers.hpp"
 
 #include "attn_core/index_score_mode.hpp"
@@ -101,12 +103,15 @@ __device__ __forceinline__ void score_double_buffered_tile(const typename P::Arg
     P::tile_begin(args, ctx, st, kt);
     const auto fragment = [&](unsigned kf) {
         Acc c[kFrags]{};
-#pragma unroll
-        for (unsigned s = 0; s < kDim / 16U; ++s) {
-            const Frag b = tile::frag_swz(lds, kf * 16U + lane % 16U, s, kPieces);
-#pragma unroll
-            for (unsigned f = 0; f < kFrags; ++f) c[f] = mma<P::kOp>(a[f][s], b, c[f]);
-        }
+        score_fragment(c,
+            [&](unsigned f, unsigned step) { return a[f][step]; },
+            [&](unsigned step) {
+                if constexpr (requires { P::kKeyStepsPerBatch; }) {
+                    if (step && step % P::kKeyStepsPerBatch == 0) __builtin_amdgcn_sched_barrier(0);
+                }
+                return tile::frag_swz(lds, kf * 16U + lane % 16U, step, kPieces);
+            },
+            [](Frag x, Frag y, Acc z) { return mma<P::kOp>(x, y, z); });
         P::fragment(args, ctx, st, kt, kf, c);
     };
 #pragma unroll 1
@@ -134,11 +139,13 @@ __device__ __forceinline__ void score_double_buffered_tile(const typename P::Arg
     __syncthreads();
 }
 
-template <class P, bool DoubleBuffer>
-__device__ __forceinline__ void score_body(const typename P::Args& args, tile::U4* lds) {
+// A flattened launch supplies the original segment's tile offset, stride and row group.
+template <class P, bool DoubleBuffer, class... Group>
+__device__ __forceinline__ void score_tiles(const typename P::Args& args, tile::U4* lds,
+                                            unsigned first, unsigned stride, Group... group) {
     const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U;
     typename P::Ctx ctx;
-    if (!P::begin(args, ctx)) return;  // uniform, before any barrier
+    if (!P::begin(args, ctx, group...)) return;  // uniform, before any barrier
     P::stage_queries(args, ctx, reinterpret_cast<std::uint16_t*>(lds));
     __syncthreads();
     Frag a[kFrags][kDim / 16];
@@ -150,7 +157,7 @@ __device__ __forceinline__ void score_body(const typename P::Args& args, tile::U
     P::init(args, ctx, st);
     __syncthreads();  // all query fragments are in registers before the first key tile overwrites LDS
     const unsigned tiles = P::tiles(args, ctx);
-    for (unsigned kt = blockIdx.x; kt < tiles; kt += gridDim.x) {
+    for (unsigned kt = first; kt < tiles; kt += stride) {
         if (!P::live(args, ctx, kt)) continue;  // uniform
         if constexpr (DoubleBuffer) {
             score_double_buffered_tile<P>(args, ctx, st, a, lds, kt, tid, lane);
@@ -195,6 +202,16 @@ __device__ __forceinline__ void score_body(const typename P::Args& args, tile::U
     }
 }
 
+template <class P, bool DoubleBuffer>
+__device__ __forceinline__ void score_body(const typename P::Args& args, tile::U4* lds) {
+    if constexpr (requires { P::segment(args, lds); }) {
+        static_assert(DoubleBuffer);
+        P::segment(args, lds);
+    } else {
+        score_tiles<P, DoubleBuffer>(args, lds, blockIdx.x, gridDim.x);
+    }
+}
+
 template <class P> __global__ __launch_bounds__(kThreads) void score_kernel(typename P::Args args) {
     __shared__ __align__(16) tile::U4 lds[kKeys * kPieces];
     score_body<P, false>(args, lds);
@@ -204,9 +221,27 @@ template <class P> __global__ __launch_bounds__(kThreads) void score_buffered_ke
     score_body<P, true>(args, lds);
 }
 
-template <class P, bool DoubleBuffer = false> inline void launch(const typename P::Args& args, unsigned split, unsigned groups, hipStream_t stream) {
+// Separate entry point keeps the incumbent register budget when the experiment is off.
+template <class P, bool DoubleBuffer>
+__global__ __launch_bounds__(kThreads)
+// ROCm 7.2 reaches only four waves for Bf16Index and diagnoses a missed target under -Wpass-failed.
+#if HIP_VERSION_MAJOR == 7 && HIP_VERSION_MINOR == 2
+__attribute__((amdgpu_waves_per_eu(4)))
+#else
+__attribute__((amdgpu_waves_per_eu(10)))
+#endif
+void score_waves10_kernel(typename P::Args args) {
+    __shared__ __align__(16) tile::U4 lds[kKeys * kPieces];
+    score_body<P, DoubleBuffer>(args, lds);
+}
+
+template <class P, bool DoubleBuffer = false, bool TuneWaves = false>
+inline void launch(const typename P::Args& args, unsigned split, unsigned groups, hipStream_t stream) {
     if (split == 0 || groups == 0) return;
-    if constexpr (DoubleBuffer)
+    if constexpr (TuneWaves) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(score_waves10_kernel<P, DoubleBuffer>),
+                             dim3(split, groups), dim3(kThreads), 0, stream, args);
+    } else if constexpr (DoubleBuffer)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(score_buffered_kernel<P>), dim3(split, groups), dim3(kThreads), 0, stream, args);
     else
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(score_kernel<P>), dim3(split, groups), dim3(kThreads), 0, stream, args);

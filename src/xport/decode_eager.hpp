@@ -19,8 +19,13 @@
 namespace strix::xport {
 
 inline constexpr lever::Decl decode_eager_lever{
-    "xport-decode-eager", "STRIX_XPORT_DECODE_EAGER", lever::Exactness::bitwise, true, {}, {},
-    "DeepSeek V4.1 pair decode, eager frames up to 1 MiB vs the 64 KiB transport limit, strict ABAB, ids equal"};
+    .name = "xport-decode-eager",
+    .env = "STRIX_XPORT_DECODE_EAGER",
+    .exactness = lever::Exactness::bitwise,
+    .default_on = true,
+    .regime = {},
+    .conflicts = {},
+    .source = "DeepSeek V4.1 pair decode, eager frames up to 1 MiB vs the 64 KiB transport limit, strict ABAB, ids equal"};
 
 // The eager hint of a decode Channel whose largest frame is `capacity` bytes: the capacity when the lever is on, 0
 // (the transport's own limit) when off. `value` is the switch as written (nullptr / empty = automatic = on).

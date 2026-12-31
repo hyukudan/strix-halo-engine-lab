@@ -228,12 +228,27 @@ const char* app_name(App app) {
 }
 
 const strix::profile::Engine& profile_engine() {
-    static const strix::profile::Engine engine{"deepseek41-pair", "STRIX_DS41_PROFILE_ALLOW_PENDING", profile_table, false,
-                                              "ds41-turbo-v1", {}, {}, ladder_rows};
+    static const strix::profile::Engine engine{
+        .tag = "deepseek41-pair",
+        .allow_env = "STRIX_DS41_PROFILE_ALLOW_PENDING",
+        .table = profile_table,
+        .quality_rows = false,
+        .turbo_version = "ds41-turbo-v1",
+        .weight_caps = {},
+        .variants = {},
+        .ladder = ladder_rows,
+    };
     return engine;
 }
 
 namespace {
+bool pending_d1(const strix::profile::Resolution& startup, const PrefillOptions& o, std::uint64_t tokens) {
+    if (!startup.allow_pending || (startup.profile != strix::profile::Name::fast && !startup.is_turbo())) return false;
+    for (const auto& band : pending_d1_r512)
+        if (o.world == band.world && tokens >= band.first && tokens <= band.last) return true;
+    return false;
+}
+
 std::string& profile_json_storage() {
     static std::string json;
     return json;
@@ -296,7 +311,8 @@ PrefillExecutions prefill_executions(const PrefillOptions& o, std::uint64_t prom
                                     std::string_view device_product) {
     namespace p = strix::profile;
     // The settings carry no pack / route / ranks: the promotion key spells those from the run's scope.
-    const std::string settings = "ds41-1017-q2,usb4-host-pair,ep,tp-attention," + std::string(o.row_split ? "row-split," : "no-row-split,") +
+    const std::string settings = (o.world == 1U ? "single," : "ds41-1017-q2,usb4-host-pair,ep,tp-attention,") +
+            std::string(o.world == 2U && o.row_split ? "row-split," : "no-row-split,") +
             (o.cone ? "cone," : "no-cone,") + "head" + std::to_string(o.quality_head_rows) +
             ",window8,attention-lanes4," + (o.moe_chunk_rows == 0U ? "moe-chunk-auto" : "moe-chunk-auto4096");
     const p::JointWorkload workload{prompt_tokens, o.max_positions, lanes, o.chunk_rows,
@@ -321,7 +337,8 @@ std::string prefill_profile_decline(const strix::profile::Resolution& startup, c
     const std::pair<bool, const char*> terms[] = {
         {!measured_reference, "outside the measured execution route"},
         {!device::hip_receipt_profile_matches("strix-halo-128", device_product), "device product"},
-        {o.world != 2U, "world"}, {!o.tp_attention, "tp-attention off"},
+        {o.world != 2U && !(o.world == 1U && o.rank == 0U && pending_d1(startup, o, prompt_tokens)), "world"},
+        {o.world == 2U && !o.tp_attention, "tp-attention off"},
         {o.stream_experts, "stream-experts"}, {o.first_layer != 0U || o.layers != 40U, "layers"},
         {prompt_tokens > o.max_positions, "prompt above max_positions"},
         {o.chunk_rows != 1024U, "chunk_rows != 1024"}, {o.window_rows != 8U, "window_rows != 8"},
@@ -347,6 +364,7 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
     namespace p = strix::profile;
     if (!prefill_profile_decline(startup, o, prompt_tokens, device_product, measured_reference).empty()) return std::nullopt;
 
+    if (o.world == 1U && lanes != 1U) return std::nullopt;
     const auto [execution, promotion] = prefill_executions(o, prompt_tokens, lanes, device_product);
     p::Inputs inputs;
     inputs.profile = startup.profile;
@@ -356,7 +374,7 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
     inputs.allow_pending = startup.allow_pending;
     inputs.regime = {p::Phase::prefill, prompt_tokens, lanes, "gfx1151", execution};
     inputs.regime.promotion_execution = promotion;
-    // Only the routed overlay benchmark may run these FAST cells outside
+    // Only explicit benchmark bands may run these FAST cells outside
     // their receipts. Keep entries alive for the lifetime of the resolution.
     static constexpr auto routed_trial = [] {
         auto table = profile_table;
@@ -371,10 +389,19 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
         engine.table = routed_trial;
         return engine;
     }();
-    const bool trial = startup.allow_pending && (startup.profile == p::Name::fast || startup.is_turbo()) && prompt_tokens >= 2048U &&
-        prompt_tokens <= 12288U && lanes == 1U &&
+    // Never use pair evidence for a single rank, even at the pair's measured lengths.
+    static const auto single_trial = [] {
+        auto engine = trial_engine;
+        engine.tag = "deepseek41-single";
+        engine.ladder = {};
+        return engine;
+    }();
+    const bool overlay_trial = startup.allow_pending && (startup.profile == p::Name::fast || startup.is_turbo()) &&
+        prompt_tokens >= 2048U && prompt_tokens <= 12288U &&
         std::any_of(o.hybrid_layers.begin(), o.hybrid_layers.end(), [](bool on) { return on; });
-    auto out = p::resolve(trial ? trial_engine : profile_engine(), inputs);
+    const bool trial = lanes == 1U && (pending_d1(startup, o, prompt_tokens) || overlay_trial);
+    const auto& engine = o.world == 1U ? single_trial : (trial ? trial_engine : profile_engine());
+    auto out = p::resolve(engine, inputs);
     // A drafter seed rides on the bounded replay when the band sets one (its rows above the cut, seed <= R). Without a
     // replay row the seed widens the exact cone by its rows in the captured last layers: D1 keeps its composition and
     // the request keeps D1 (declining it ran the whole prompt on the exact route, served FAST = EXACT at 32K).
@@ -668,6 +695,9 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
             notice("explicit 4.5 bpw overlay " + file + " tier=" + std::string(strix::profile::name(r.profile->profile)) +
                    " unqualified (gate_v2 pending)");
     }
+    bool packed_dense = (set(overlay_env) && !zero(overlay_env)) ||
+                        (want_trellis && set(trellis_env) && !zero(trellis_env));
+    bool revision_mismatch = false;
     if (!zero(packs_env)) {
         const bool overlay_auto = !set(overlay_env);
         const bool trellis_auto = want_trellis && !set(trellis_env) && build.trellis_dense_r1;
@@ -709,6 +739,8 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
                 notice("optional trellis packs declined (" + trellis_declined + " do not match model checkpoint revision)");
             }
         }
+        packed_dense = packed_dense || !overlay.empty() || (!k4.empty() && !k5.empty());
+        revision_mismatch = !overlay_declined.empty() || !trellis_declined.empty();
         std::string missing;
         if (overlay_auto && overlay.empty() && overlay_declined.empty()) missing += " c-u6.gguf";
         if (trellis_auto && k4.empty() && trellis_declined.empty()) missing += " ours-K4/";
@@ -757,6 +789,22 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
                                  (k4.empty() ? " ours-K4/" : "") + (k5.empty() ? " ours-K5/" : "") + "; " + where);
     } else {
         r.packs = {"overlay source=off reason=STRIX_DS41_PACKS=0", "trellis source=off reason=STRIX_DS41_PACKS=0"};
+    }
+    if (!packed_dense && !model.empty() && (r.profile->profile == strix::profile::Name::fast || r.profile->is_turbo())) {
+        const char* u6 = env("STRIX_DS41_DENSE_U6");
+        std::string_view mode = u6 ? u6 : "";
+        if (app == App::serve) {
+            for (std::string_view arg : user) {
+                if (arg == "--dense-u6-onfly") mode = "1";
+                else if (arg.starts_with("--dense-u6-onfly=")) mode = arg.substr(17);
+            }
+        }
+        if (mode.empty() || mode == "0" || mode == "off") {
+            r.profile->add_decline({"dense_format", want_trellis ? "U6/trellis" : "U6", "Q8_0",
+                                    strix::profile::DeclineOrigin::load, {},
+                                    revision_mismatch ? "no compatible dense pack (checkpoint revision mismatch)"
+                                                      : "dense packs unavailable or disabled"});
+        }
     }
     if (app == App::prefill) put("STRIX_DS41_EXPERT_TP", "0");
     // Turbo prefill default only. Decode packing always requires explicit selection.
@@ -979,6 +1027,7 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
         std::exit(0);
     }
     for (const auto& n : r.notices) std::cerr << n << '\n';
+    for (const auto& d : r.profile->adapter_declines) (void)strix::profile::record_decline(d, std::cerr);
     for (const auto& d : r.declines) (void)strix::profile::record_decline(d, std::cerr);
     // Receipt line on stderr (stdout stays the app's own, e.g. --describe-json); the serve also reports it in its
     // capabilities.

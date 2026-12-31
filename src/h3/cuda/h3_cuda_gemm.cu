@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
 
 namespace strix::h3::cuda {
 
@@ -81,16 +82,25 @@ void launch_convrot_quantize(const std::uint16_t* d_x, std::uint64_t x_ld,
     check_launch("convrot_quantize");
 }
 
+bool supports_gated_residual() { return gemm_tile_mode() == 0; }
+
 void launch_int8_imma_gemm(const std::int8_t* d_q, const float* d_row_scale,
                            const std::int8_t* d_w, const float* d_ch_scale,
                            std::uint32_t m, std::uint32_t n, std::uint32_t k,
                            std::uint16_t* d_y, bool fuse_swiglu,
-                           const std::uint16_t* d_silu_table, void* stream) {
+                           const std::uint16_t* d_silu_table, void* stream,
+                           strix::core::GatedResidual residual) {
     if (m == 0 || n == 0 || k == 0) return;
     auto s = static_cast<cudaStream_t>(stream);
     const std::uint32_t rm = gemm_raster_m();
     const int tile_mode = gemm_tile_mode();
-    if (tile_mode == 2) {
+    if (residual.gate || residual.mod_row) {
+        if (!residual.gate || !residual.mod_row || fuse_swiglu || tile_mode != 0)
+            throw std::invalid_argument("unsupported gated residual GEMM");
+        dim3 grid(div_up(m, kBM) * div_up(n, kBN));
+        int8_imma_gemm_kernel<false, true><<<grid, kThreads, 0, s>>>(
+            d_q, d_row_scale, d_w, d_ch_scale, m, n, k, d_y, nullptr, rm, residual);
+    } else if (tile_mode == 2) {
         if (fuse_swiglu) launch_tile2<true>(d_q, d_row_scale, d_w, d_ch_scale, m, n, k, d_y, d_silu_table, rm, s);
         else launch_tile2<false>(d_q, d_row_scale, d_w, d_ch_scale, m, n, k, d_y, nullptr, rm, s);
     } else if (tile_mode == 1) {

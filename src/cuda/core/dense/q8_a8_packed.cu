@@ -1,5 +1,6 @@
 #include "q8_a8_packed.cuh"
 #include "a8_helpers.cuh"
+#include "ops/glu/glu.hpp"
 #include "../common.cuh"
 #include "../ptx.cuh"
 #include "../../arch/capability.hpp"
@@ -975,21 +976,21 @@ __global__ void q8_0_split_pack_kernel(const std::uint8_t* __restrict__ raw_weig
 }
 
 template <unsigned BM, unsigned BN, unsigned Stages>
-constexpr std::size_t split_smem_bytes() noexcept {
+__host__ __device__ constexpr std::size_t split_smem_bytes() noexcept {
     // s_x: Stages * BM * 64B + s_w: Stages * BN * 64B + s_xd: Stages * BM * 8B + s_ws: Stages * BN * 4B
     return static_cast<std::size_t>(Stages) *
            (static_cast<std::size_t>(BM) * 64ULL + static_cast<std::size_t>(BN) * 64ULL +
             static_cast<std::size_t>(BM) * 8ULL + static_cast<std::size_t>(BN) * 4ULL);
 }
 
-template <unsigned BM, unsigned BN, unsigned Stages, bool RoundBf16, bool HasBias, bool MultiOut = false>
+template <unsigned BM, unsigned BN, unsigned Stages, bool RoundBf16, bool HasBias, bool MultiOut = false, bool GateA8 = false>
 __global__ __launch_bounds__((BM == 128U && BN == 128U) ? 512 : 256, (BM == 128U && BN == 128U) ? 1 : 2)
 void q8_0_split_a8_gemm_kernel(
     const std::int8_t* __restrict__ w_codes, const std::uint16_t* __restrict__ w_scales,
     const float* __restrict__ bias, std::uint32_t count, std::uint32_t per_group, std::uint32_t width,
     const std::int8_t* __restrict__ codes, const float* __restrict__ deltas,
     std::uint32_t rows, std::uint32_t x_stride, float* __restrict__ out, std::uint16_t* __restrict__ out_bf16,
-    std::uint32_t out_stride, std::uint32_t out_group_stride, Q8A8MultiOut multi_out,
+    std::uint32_t out_stride, std::uint32_t out_group_stride, Q8A8MultiOut multi_out, SigmoidGateA8 gated,
     std::uint32_t tiles_x, std::uint32_t tiles_y, std::uint32_t group_sz) {
     static_assert(BM == 64U || BM == 128U);
     static_assert(BN == 64U || BN == 128U);
@@ -1192,7 +1193,42 @@ void q8_0_split_a8_gemm_kernel(
         }
     }
 
-    if constexpr (MultiOut) {
+    if constexpr (GateA8) {
+        // Reuse the drained pipeline to transpose MMA fragments into contiguous A8 warps.
+        static_assert(BM * BN * sizeof(std::uint16_t) <= split_smem_bytes<BM, BN, Stages>());
+        __syncthreads();
+        auto* tile = reinterpret_cast<std::uint16_t*>(smem_buf);
+        // Spread eight MMA rows across disjoint four-bank groups, keeping BF16 halves paired.
+        const auto tile_index = [](unsigned row, unsigned col) {
+            const unsigned pair = (col >> 1U) ^ ((row & 7U) << 2U);
+            return row * BN + pair * 2U + (col & 1U);
+        };
+#pragma unroll
+        for (unsigned mt = 0; mt < kMTiles; ++mt) {
+#pragma unroll
+            for (unsigned nt = 0; nt < kNTiles; ++nt) {
+                const unsigned row = wm * kWarpM + mt * 16U + gid;
+                const unsigned col = wn * kWarpN + nt * 8U + tig * 2U;
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j) {
+                    const float v = numeric::round_to_bf16(acc[mt][nt][j]);
+                    tile[tile_index(row + (j >> 1U) * 8U, col + (j & 1U))] =
+                        static_cast<std::uint16_t>(__float_as_uint(v) >> 16U);
+                }
+            }
+        }
+        __syncthreads();
+        for (unsigned i = t; i < BM * BN; i += kThreads) {
+            const unsigned row = r0 + i / BN;
+            const unsigned col = o0 + i % BN;
+            if (row >= rows || col >= count) continue;
+            const std::size_t idx = static_cast<std::size_t>(row) * count + col;
+            const float v = __uint_as_float(static_cast<unsigned>(tile[tile_index(i / BN, i % BN)]) << 16U);
+            const float val = ::strix::ops::glu::sigmoid_gate<::strix::ops::glu::DeclaredExp,
+                ::strix::ops::glu::Round::bf16>(v, gated.gate[idx]);
+            detail::store_a8_group(val, gated.codes, gated.deltas, nullptr, idx / 32U, lane);
+        }
+    } else if constexpr (MultiOut) {
         store_q8_epilogue_multi<kMTiles, kNTiles, kWarpM, kWarpN, RoundBf16>(
             acc, multi_out, rows, count, r0, o0, wm, wn, gid, tig);
     } else {
@@ -1218,10 +1254,13 @@ cudaError_t launch_gemm_split_bm_bn(const SplitQ8A8GemmDesc& v, std::uint32_t pe
         if (const cudaError_t err = ensure_dynamic_smem<Kernel, kSmemBytes>(); err != cudaSuccess) return err;
         Kernel<<<grid, kThreads, kSmemBytes, stream>>>(
             v.w_codes, v.w_scales, has_bias ? v.bias : nullptr, v.count, per_group, v.width,
-            v.codes, v.deltas, v.rows, v.x_stride, v.out, v.out_bf16, out_stride, out_group_stride, mo,
+            v.codes, v.deltas, v.rows, v.x_stride, v.out, v.out_bf16, out_stride, out_group_stride, mo, v.gate_a8,
             tiles_x, tiles_y, group_sz);
         return cudaGetLastError();
     };
+    if (v.gate_a8.gate) {
+        return dispatch.template operator()<q8_0_split_a8_gemm_kernel<BM, BN, kStages, true, false, false, true>>();
+    }
     if (mo.n >= 2U) {
         if (v.round_bf16) return dispatch.template operator()<q8_0_split_a8_gemm_kernel<BM, BN, kStages, true, false, true>>();
         return dispatch.template operator()<q8_0_split_a8_gemm_kernel<BM, BN, kStages, false, false, true>>();
@@ -1330,7 +1369,11 @@ cudaError_t launch_q8_0_split_a8_gemm_prefill(const SplitQ8A8GemmDesc& v, cudaSt
         return cudaErrorInvalidValue;
     }
     Q8A8MultiOut mo{};
-    if (use_multi) {
+    if (v.gate_a8.gate) {
+        if (!v.gate_a8.codes || !v.gate_a8.deltas || !v.round_bf16 || use_multi || v.bias || v.out_bf16 ||
+            v.count % 32U != 0U || (v.out_stride && v.out_stride != v.count) ||
+            (v.out_group_stride && v.out_group_stride != per_group)) return cudaErrorInvalidValue;
+    } else if (use_multi) {
         if (v.multi_out.n < 2U || v.multi_out.n > Q8A8MultiOut::kMaxOuts ||
             per_group != v.count || v.out_bf16 != nullptr || v.bias != nullptr) {
             return cudaErrorInvalidValue;

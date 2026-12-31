@@ -15,9 +15,7 @@
 // draft prices follow from the model's MTP-layer and head bytes at the stream rate V(1) implies (one row streams every
 // weight once). "table" = the compiled receipt of the reference device below, a FALLBACK only (calibration off or invalid), reported as
 // such on the run's spec config line. The same flags and resolver serve every entry point (HipDenseSpecArgs).
-// Exact tensor-parallel decode (--tp-rank) is the one forced use of the table: every rank must choose the same verify
-// windows, so it runs the table, labelled "table (forced: ranks must agree)"; an explicit calibrated / learned request
-// with --tp-rank is refused (a TP-calibrated table agreed by both ranks is the follow-up).
+// Native TP defaults to the table. Explicit calibration agrees fixed prices before independent window selection.
 // Home: qwen35 HIP binding (shared resolver of the family); the controller itself is shared (src/spec).
 #include <cmath>
 #include <cstdint>
@@ -29,7 +27,7 @@
 
 namespace strix::qwen35 {
 
-// FALLBACK table (not a policy; forced only under exact TP decode, see above): verify wall per full row bucket, ms (measured receipt of the reference device, commit full, ctx 256+).
+// FALLBACK table (not a policy; default under native TP decode, see above): verify wall per full row bucket, ms (measured receipt of the reference device, commit full, ctx 256+).
 inline constexpr std::uint32_t kHipDenseBucketRows[] = {1U, 2U, 4U, 8U, 16U};
 inline constexpr double kHipDenseBucketMsScalar[] = {73.141, 73.747, 76.526, 82.637, 126.841};  // STRIX_IU4_SCALAR_X on (default)
 inline constexpr double kHipDenseBucketMsVector[] = {76.646, 76.934, 89.104, 118.866, 214.443};  // STRIX_IU4_SCALAR_X=0
@@ -107,9 +105,28 @@ struct HipDenseSpecArgs {
     std::string draft_packs;
     HipDenseCostMode costs = HipDenseCostMode::calibrated;
     std::string cost_kv = "auto";  // --cost-kv auto|online|off|KV: context cost of the table / calibrated model (hip_dense_cost_kv)
-    bool costs_explicit = false;  // --spec-costs was given (exact TP decode refuses an explicit non-table choice)
+    bool costs_explicit = false;  // --spec-costs was given
     bool chain_feed_device = true;  // --chain-feed device|host: MTP chain ids stay on the device (host = one read per position)
 };
+
+inline HipDenseCostMode hip_dense_tp_cost_mode(const HipDenseSpecArgs& args) {
+    if (!args.costs_explicit) return HipDenseCostMode::table;
+    if (args.costs == HipDenseCostMode::learned)
+        throw std::invalid_argument("--spec-costs learned with --tp-rank: ranks need fixed prices (table or calibrated)");
+    return args.costs;
+}
+
+// Prefix maxima commute with rank maxima. Agree draft prices too, since local weight sizes can differ.
+template <class AgreeMax>
+HipDenseCosts hip_dense_tp_agree_costs(HipDenseCosts local, bool scalar_x, AgreeMax agree_max) {
+    if (agree_max(local.source == HipDenseCostSource::calibrated ? 0.0 : 1.0) != 0.0)
+        return hip_dense_table_costs(scalar_x);
+    for (double& wall : local.bucket_ms) wall = agree_max(wall);
+    local.draft_a = agree_max(local.draft_a);
+    local.draft_b = agree_max(local.draft_b);
+    local.catch_up = agree_max(local.catch_up);
+    return local;
+}
 [[nodiscard]] inline const char* hip_dense_cost_mode_name(HipDenseCostMode m) {
     return m == HipDenseCostMode::calibrated ? "calibrated" : m == HipDenseCostMode::table ? "table" : "learned";
 }

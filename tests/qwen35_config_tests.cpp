@@ -174,6 +174,7 @@ int main(int argc, char** argv) try {
         static_assert(resolve_prefill_rows(512U, false, false) == 512U && resolve_prefill_rows(16U, true, false) == 16U);
         static_assert(resolve_prefill_rows(0U, true, false) == 0U && resolve_prefill_rows(17U, true, false) == 16U);
         const strix::qwen35::HipEngineOptions defaults;
+        expect(defaults.profile == strix::profile::Name::standard, "HipEngineOptions defaults to EXACT (standard) profile");
         expect(resolve_prefill_rows(defaults.prefill_rows, defaults.wide_exact, true) == 64U, "IU4 load keeps the 64-row EXACT default");
         expect(resolve_prefill_rows(defaults.prefill_rows, defaults.wide_exact, false) == 16U, "non-IU4 load resolves to 16-row windows");
     }

@@ -471,12 +471,12 @@ void q6p_promotion() {
 
 void cli_and_receipts() {
     const auto plain = parse({"decoder","model.gguf","1"});
-    // No --profile is the FAST preset: the cells `strix run` resolves (--profile fast with the preset marker).
+    // No --profile is the TURBO preset: the cells `strix run` resolves (--profile turbo with the preset marker).
     const auto explicit_default = [] {
         std::string previous;
         if (const char* prior = strix::profile::environment({}, strix::profile::kPresetEnv)) previous = prior;
         (void)strix::profile::export_environment(strix::profile::kPresetEnv, "1");
-        auto preset = parse({"decoder","model.gguf","1","--profile","fast"});
+        auto preset = parse({"decoder","model.gguf","1","--profile","turbo"});
         (void)strix::profile::export_environment(strix::profile::kPresetEnv, previous.c_str());
         return preset;
     }();
@@ -484,7 +484,7 @@ void cli_and_receipts() {
         return dc::effective_config_json(dc::resolve_effective_config({o,{}},
             strix::ModelContract::qwen38_flash_next(), {}, {}, "", {}, {}));
     };
-    check(effective_bytes(plain) == effective_bytes(explicit_default), "omitted profile and the FAST preset effective bytes are identical");
+    check(effective_bytes(plain) == effective_bytes(explicit_default), "omitted profile and the TURBO preset effective bytes are identical");
     for (const auto value : {"default","fast","quality"}) {
         const auto o = parse({"decoder","model.gguf","1","--profile",value,"--allow-pending"});
         check(o.product_profile.profile == pr::parse(value), "CLI profile parsed");
@@ -506,7 +506,7 @@ void cli_and_receipts() {
             // ... and the pending prompt packet as an unqualified row (admitted by the same --allow-pending below).
             gdn_env["STRIX_PREFILL_PROMPT_PACKET"] = "1";
         }
-        // The plain run is the FAST preset: each named tier takes its own rows.
+        // The plain run is the TURBO preset: each named tier takes its own rows.
         auto plain_tier = plain;
         plain_tier.product_profile = o.product_profile;
         plain_tier.product_profile_inputs.allow_pending = o.product_profile_inputs.allow_pending;

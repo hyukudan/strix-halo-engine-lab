@@ -51,9 +51,10 @@ inline constexpr const char* identity_mixed = "ds41-expert-k21-v1";
 // binding (hip_ds41_k2_experts.hpp Experts) and the CUDA decode site read this switch with the pack below. Default off: a
 // model default needs the full gate v2 verdict and timing.
 inline constexpr lever::Decl decode_k2_experts_lever{
-    "decode_k2_experts", "STRIX_DS41_K2_EXPERTS", lever::Exactness::bit_changing, false, {}, {},
-    "routed experts EXL3 K2 / K1 / K2+K1 pack (2.01 / 1.01 bpw per matrix, STRIX_DS41_K2_PACK): pilot dKL -0.0016 on 4 "
-    "K2 layers; gate v2 on the 40-layer pack (FAST for K2, TURBO for K2+K1) and timing pending"};
+    .name = "decode_k2_experts", .env = "STRIX_DS41_K2_EXPERTS", .exactness = lever::Exactness::bit_changing,
+    .default_on = false, .regime = {}, .conflicts = {},
+    .source = "routed experts EXL3 K2 / K1 / K2+K1 pack (2.01 / 1.01 bpw per matrix, STRIX_DS41_K2_PACK): pilot dKL -0.0016 on 4 "
+              "K2 layers; gate v2 on the 40-layer pack (FAST for K2, TURBO for K2+K1) and timing pending"};
 inline constexpr const char* pack_env = "STRIX_DS41_K2_PACK";
 
 // The K values a routed-expert matrix may carry (the device instantiations).
@@ -195,9 +196,9 @@ private:
 
 // The pack's fingerprint: ds41_trellis.hpp trellis_dir_fingerprint over the root and every layer directory below it.
 [[nodiscard]] std::string pack_fingerprint(const std::filesystem::path& root);
-// When the pack root declares its checkpoint source revision (source_revision.txt or SOURCE_REVISION), it must match the
+// The pack root must declare its checkpoint source revision (source_revision.txt or SOURCE_REVISION) and it must match the
 // base model's (general.source.revision of `gguf`, else the revision its file name names; ds41_checkpoint_revision.hpp
-// pack_matches_base_revision); throws std::invalid_argument otherwise. A root without that file is not checked.
+// pack_matches_base_revision); throws std::invalid_argument if missing or mismatched.
 void require_source_revision(const std::filesystem::path& root, const std::filesystem::path& gguf);
 // The routed banks of a slim target (deepseek41_model.hpp SlimRoutedBinder): plans every layer [0, layers) of the pack
 // from its headers (throws on the first layer it cannot bind) and returns the receipt

@@ -311,7 +311,7 @@ int fixture(unsigned tokens, unsigned experts, unsigned k, unsigned hidden, unsi
         }
         const unsigned blocks = in / rot::kBlock;
         for (unsigned blk = 0; blk < blocks; ++blk)
-            for (unsigned q = 0; q < rot::kGroupsPerBlock; ++q) ru[blk * 4U + q] = static_cast<std::uint8_t>((u[std::size_t(r) * blocks + blk] >> (8U * q)) & 255U);
+            for (unsigned q = 0; q < rot::kGroupsPerBlock; ++q) ru[blk * rot::kGroupsPerBlock + q] = static_cast<std::uint8_t>((u[std::size_t(r) * blocks + blk] >> (8U * q)) & 255U);
     };
     const auto plain = download(dplain, std::size_t(A + 1U) * ng), h = download(dh, std::size_t(A + 1U) * ffn), hchk = download(dhc, std::size_t(A) * ffn);
     const auto y = download(dy, std::size_t(A + 1U) * hidden);

@@ -15,10 +15,13 @@
 //     both step signs occur), per-block error never above v2's, lower total error on the test pack (printed), the dot
 //     over a v3 image matches FP64, the integer bounds hold with weight code -8, zero / NaN blocks keep v1's step.
 #include "core/iu4a4_rot.hpp"
+#include "core/iu4a4_dense_types.hpp"
+#include <limits>
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string_view>
 #include <vector>
@@ -44,9 +47,103 @@ std::vector<float> gaussian_row(std::mt19937& g, unsigned in, bool outliers) {
     return r;
 }
 std::uint16_t f16_bits(float v) { return strix::core::onfly::f32_to_f16_bits(v); }
+
+void check_row_major_g64() {
+    constexpr unsigned in = 256, outputs = 32, blocks = in / rot::kBlock;
+    std::mt19937 gen(6404U);
+    std::vector<std::uint8_t> rows(outputs * in / 2), tiled(rows.size());
+    std::vector<std::uint16_t> scales(outputs * in / 64);
+    for (unsigned i = 0; i < scales.size(); ++i) scales[i] = f16_bits(float(i + 1U) / 4096.0f);
+    for (unsigned n = 0; n < outputs; ++n)
+        for (unsigned k = 0; k < in; ++k) {
+            const int q = int(gen() % 16U) - 8;
+            rows[n * (in / 2) + k / 2] |= std::uint8_t((unsigned(q) & 15U) << (4U * (k % 2U)));
+            rot::put_code(tiled.data(), k, n, outputs, q);
+        }
+    std::vector<std::uint8_t> got(rows.size()), ref(rows.size());
+    float steps[outputs * blocks], oracle[outputs * blocks];
+    for (unsigned n = 0; n < outputs; ++n)
+        for (unsigned b = 0; b < blocks; ++b) {
+            steps[n * blocks + b] = rot::requantise_row_major_g64(rows.data(), scales.data(), in, outputs, n, b, got.data());
+            rot::requantise_block(tiled.data(), scales.data(), in, outputs, n, b, ref.data(), oracle);
+        }
+    check(got == ref, "row-major G64: rotated tiled codes");
+    check(std::memcmp(steps, oracle, sizeof steps) == 0, "row-major G64: FP32 step bits");
+    for (unsigned m = 0; m < 5; ++m) {
+        auto x = gaussian_row(gen, in, m == 0);
+        std::int8_t a[in];
+        std::uint8_t u[in / rot::kGroupA];
+        const float base = rot::quantise_row(x.data(), in, a, u);
+        for (unsigned n = 0; n < outputs; ++n) {
+            const float y = rot::dot(a, u, base, got.data(), steps, in, outputs, n);
+            const float expected = rot::dot(a, u, base, ref.data(), oracle, in, outputs, n);
+            check(std::memcmp(&y, &expected, sizeof y) == 0, "row-major G64: GEMM output bits");
+        }
+    }
+}
+// Replay the CTA block traversal against the scalar row oracle, including
+// the unused second half-wave of odd block counts.
+void check_cta_bounds() {
+    namespace plan = strix::core::iu4a4_dense::detail;
+    std::mt19937 rng(133);
+    for (unsigned waves : {1U, 8U}) {
+        const unsigned edge = waves * 16U;
+        for (unsigned blocks : {1U, 3U, 6U, 12U, 3U * waves, 4U * waves - 1U, 4U * waves, 4U * waves + 1U,
+                                edge - 1U, edge, edge + 1U, waves * 24U}) {
+            const unsigned n = blocks * rot::kBlock;
+            const unsigned steps = plan::quantise_steps(n, waves);
+            check(steps == (waves == 8U && blocks <= 32U ? 2U : blocks <= edge ? 8U : 12U), "CTA step selection");
+            for (unsigned mode = 0; mode < 4U; ++mode) {
+                auto x = gaussian_row(rng, n, true);
+                if (mode == 1U) x.assign(n, 0.0f);
+                if (mode == 2U) x.back() = -std::numeric_limits<float>::max() / 128.0f;
+                if (mode == 3U) {
+                    x.back() = std::numeric_limits<float>::infinity();
+                    x[0] = std::nanf("");
+                }
+                std::vector<std::int8_t> codes(n), ref(n);
+                std::vector<std::uint8_t> scales(n / rot::kGroupA), expected(scales.size());
+                auto y = x;
+                const float base = rot::quantise_row(x.data(), n, ref.data(), expected.data());
+                std::vector<unsigned> visits(blocks);
+                float peak = 0.0f, bad = 0.0f;
+                unsigned first = n;
+                for (unsigned w = 0; w < waves; ++w)
+                    for (unsigned q = 0; q < steps; ++q)
+                        for (unsigned h = 0; h < 2U; ++h) {
+                            const unsigned b = 2U * (w + waves * q) + h;
+                            if (b >= blocks) continue;
+                            ++visits[b];
+                            const unsigned start = b * rot::kBlock;
+                            a4::fwht128(y.data() + start);
+                            for (unsigned i = start; i < start + rot::kBlock; ++i) {
+                                if (std::isfinite(y[i])) peak = std::fmax(peak, std::fabs(y[i]));
+                                else if (i < first) first = i, bad = y[i];
+                            }
+                        }
+                for (unsigned count : visits) check(count == 1U, "CTA block covered once");
+                const float actual = first == n ? peak / (7.0f * rot::kUMax) : bad;
+                check(std::memcmp(&actual, &base, sizeof(base)) == 0, "CTA base bits");
+                const bool coded = first == n && actual > 0.0f;
+                for (unsigned g = 0; g < scales.size(); ++g) {
+                    const unsigned start = g * rot::kGroupA;
+                    float m = 0.0f;
+                    for (unsigned j = 0; j < rot::kGroupA; ++j) m = std::fmax(m, std::fabs(y[start + j]));
+                    const float u = coded && m > 0.0f ? std::ceil(m / (7.0f * actual)) : 1.0f;
+                    scales[g] = static_cast<std::uint8_t>(std::fmin(255.0f, std::fmax(1.0f, u)));
+                    for (unsigned j = 0; j < rot::kGroupA; ++j)
+                        codes[start + j] = coded ? static_cast<std::int8_t>(im::a4_code_f(y[start + j], actual * scales[g])) : 0;
+                }
+                check(scales == expected && codes == ref, "CTA scale and code bytes");
+            }
+        }
+    }
+}
 }  // namespace
 
 int main() {
+    check_cta_bounds();
+    check_row_major_g64();
     constexpr unsigned in = 1024, outputs = 32;
     std::mt19937 gen(12345U);
     {  // 1

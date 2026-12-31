@@ -60,7 +60,7 @@ __device__ __forceinline__ float mxfp4_element(const std::uint8_t* row, unsigned
 struct Mxfp4Source {
     core::Mxfp4RowsOperand matrix;
     i4::rot::WeightRule rule = i4::rot::WeightRule::amax;
-    __device__ __forceinline__ float requantise(unsigned column, unsigned block, unsigned outputs, std::uint8_t* dst) const {
+    __device__ __forceinline__ float requantise(unsigned column, unsigned block, unsigned outputs, auto dst) const {
         const std::uint8_t* row = matrix.rows + std::size_t{column} * matrix.row_bytes;
         const auto value = [&](unsigned i) { return mxfp4_element(row, block * i4::rot::kBlock + i); };
         return i4::rot::requantise_values(value, block, column, outputs, dst, rule);

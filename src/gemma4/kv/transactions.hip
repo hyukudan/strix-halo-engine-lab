@@ -351,4 +351,106 @@ std::string DeviceStream::digest() const {
         }
     return strix::model_content_identity_hex(h.finalize());
 }
+std::size_t DeviceStream::range_bytes(std::uint32_t layer, std::uint64_t row_begin, std::uint64_t row_end) const {
+    if (impl_->poisoned)
+        throw std::runtime_error("failed device stream cannot report KV range bytes");
+    if (layer >= impl_->cache.size())
+        throw std::out_of_range("KV layer index out of range");
+    const auto& c = impl_->cache[layer];
+    if (!c.width || row_end <= row_begin) return 0;
+    if (row_end > impl_->admitted)
+        throw std::out_of_range("KV row range exceeds admitted context");
+    namespace cr = strix::attn::cache_rows;
+    const auto spans = cr::slot_spans({c.width, c.global ? 0U : c.slots}, row_begin, row_end);
+    std::uint64_t rows = 0;
+    for (unsigned i = 0; i < spans.count; ++i) rows += spans.span[i].rows;
+    return static_cast<std::size_t>(rows) * (2ULL * c.width * sizeof(float) + sizeof(std::uint64_t));
+}
+void DeviceStream::export_rows(std::uint32_t layer, std::uint64_t row_begin, std::uint64_t row_end,
+                               std::span<std::byte> out, Queue queue) const {
+    if (impl_->poisoned)
+        throw std::runtime_error("failed device stream cannot export KV rows");
+    if (layer >= impl_->cache.size())
+        throw std::out_of_range("KV layer index out of range");
+    const auto& c = impl_->cache[layer];
+    if (!c.width || row_end <= row_begin) {
+        if (!out.empty()) throw std::invalid_argument("expected empty buffer for non-producer or empty KV export");
+        return;
+    }
+    const auto need = range_bytes(layer, row_begin, row_end);
+    if (out.size() != need)
+        throw std::invalid_argument("KV export buffer size mismatch");
+    namespace cr = strix::attn::cache_rows;
+    const auto spans = cr::slot_spans({c.width, c.global ? 0U : c.slots}, row_begin, row_end);
+    const auto q = static_cast<hipStream_t>(queue ? queue : impl_->queue);
+    std::size_t offset = 0;
+    try {
+        for (unsigned i = 0; i < spans.count; ++i) {
+            const auto [slot, rows] = spans.span[i];
+            const auto kv_off = std::size_t(slot) * c.width;
+            const auto kv_bytes = std::size_t(rows) * c.width * sizeof(float);
+            const auto tag_bytes = std::size_t(rows) * sizeof(std::uint64_t);
+            stream_checked(hipMemcpyAsync(out.data() + offset, c.k.as<float>() + kv_off, kv_bytes,
+                                          hipMemcpyDeviceToHost, q));
+            offset += kv_bytes;
+            stream_checked(hipMemcpyAsync(out.data() + offset, c.v.as<float>() + kv_off, kv_bytes,
+                                          hipMemcpyDeviceToHost, q));
+            offset += kv_bytes;
+            stream_checked(hipMemcpyAsync(out.data() + offset, c.tags.as<std::uint64_t>() + slot, tag_bytes,
+                                          hipMemcpyDeviceToHost, q));
+            offset += tag_bytes;
+        }
+        stream_checked(hipStreamSynchronize(q));
+    } catch (...) {
+        if (hipStreamSynchronize(q) != hipSuccess) impl_->poisoned = true;
+        throw;
+    }
+}
+void DeviceStream::import_rows(std::uint32_t layer, std::uint64_t row_begin, std::uint64_t row_end,
+                               std::span<const std::byte> in, Queue queue) {
+    if (impl_->poisoned)
+        throw std::runtime_error("failed device stream cannot import KV rows");
+    if (layer >= impl_->cache.size())
+        throw std::out_of_range("KV layer index out of range");
+    auto& c = impl_->cache[layer];
+    if (!c.width || row_end <= row_begin) {
+        if (!in.empty()) throw std::invalid_argument("expected empty buffer for non-producer or empty KV import");
+        return;
+    }
+    const auto need = range_bytes(layer, row_begin, row_end);
+    if (in.size() != need)
+        throw std::invalid_argument("KV import buffer size mismatch");
+    namespace cr = strix::attn::cache_rows;
+    const auto spans = cr::slot_spans({c.width, c.global ? 0U : c.slots}, row_begin, row_end);
+    const auto q = static_cast<hipStream_t>(queue ? queue : impl_->queue);
+    std::size_t offset = 0;
+    try {
+        for (unsigned i = 0; i < spans.count; ++i) {
+            const auto [slot, rows] = spans.span[i];
+            const auto kv_off = std::size_t(slot) * c.width;
+            const auto kv_bytes = std::size_t(rows) * c.width * sizeof(float);
+            const auto tag_bytes = std::size_t(rows) * sizeof(std::uint64_t);
+            stream_checked(hipMemcpyAsync(c.k.as<float>() + kv_off, in.data() + offset, kv_bytes,
+                                          hipMemcpyHostToDevice, q));
+            offset += kv_bytes;
+            stream_checked(hipMemcpyAsync(c.v.as<float>() + kv_off, in.data() + offset, kv_bytes,
+                                          hipMemcpyHostToDevice, q));
+            offset += kv_bytes;
+            stream_checked(hipMemcpyAsync(c.tags.as<std::uint64_t>() + slot, in.data() + offset, tag_bytes,
+                                          hipMemcpyHostToDevice, q));
+            offset += tag_bytes;
+        }
+        stream_checked(hipStreamSynchronize(q));
+    } catch (...) {
+        if (hipStreamSynchronize(q) != hipSuccess) impl_->poisoned = true;
+        throw;
+    }
+}
+void DeviceStream::advance_frontier(std::uint64_t row_end) {
+    if (impl_->poisoned)
+        throw std::runtime_error("failed device stream cannot advance frontier");
+    if (row_end > impl_->admitted)
+        throw std::out_of_range("KV frontier exceeds admitted context");
+    if (row_end > impl_->frontier) impl_->frontier = row_end;
+}
 } // namespace strix::gemma4::gpu

@@ -38,11 +38,19 @@ struct DeviceLinearOp {
     virtual void prepare(const std::shared_ptr<const BlockWeights>& b) = 0;
     virtual bool prepared(std::uint32_t block) const = 0;
     virtual void run(std::uint32_t block, LinearKind kind, const std::uint16_t* d_x, std::uint32_t m, std::uint16_t* d_y, void* stream) = 0;
+    // True queues Q/K at packed offsets and V only in the separate zero-padded buffer.
+    // False queues nothing. Packed consumers always call run().
+    virtual bool try_qkv_vt(std::uint32_t, const std::uint16_t*, std::uint32_t, std::uint16_t*,
+                            std::uint16_t*, std::uint64_t, void*) { return false; }
     // true: fc1 returns SwiGLU(fc1) [m][14336] directly (the driver skips K5); false: [m][28672] and the driver runs K5.
+    // Returning false leaves the projection and any observable intermediate to run().
+    virtual bool try_gated(std::uint32_t, LinearKind, const std::uint16_t*, std::uint32_t,
+                           std::uint16_t*, const std::uint32_t*, const std::uint16_t*, void*) { return false; }
     virtual bool fused_swiglu() const { return false; }
     // Rotation groups outside the exact window since the last reset, read in the order of the producer stream
     // (must be 0 after a forward; synchronizes that stream).
     virtual std::uint64_t flush_count(void* /*stream*/) { return 0; }
+    virtual const unsigned* flush_source() const { return nullptr; }
     virtual void reset_flush_count(void* /*stream*/) {}
 };
 struct DeviceAttentionOp {
@@ -52,13 +60,15 @@ struct DeviceAttentionOp {
     // Attention input-bound telemetry (attn package bound_rows: (row, head, block) triples where a 64-key step's max
     // score left the qualified domain) since the last reset, read in stream order (synchronizes). 0 when not tracked.
     virtual std::uint64_t bound_rows(void* /*stream*/) { return 0; }
+    virtual const unsigned* bound_source() const { return nullptr; }
     virtual void reset_bound_rows(void* /*stream*/) {}
 };
 
 // h3-attn-sparse-thr-v1 (levers sparse_attention.hpp, FAST-class, 1 node): one per sampling run. op() is the DiT
 // attention (split calls through the levers SparseAttention: dense K1 at the lever cut for calls < dense_calls and the
 // dense layers, router + sparse K1 + canonical merge otherwise; non-split calls dense). DeviceForward::run brackets
-// each forward with begin_forward(video start) / end_forward (abandon_forward on an FBC reuse: not a counted call).
+// each forward with begin_forward(video start) / finish_reports (validate reuse without counting it).
+namespace detail { struct BlockTelemetry; }
 class SparseAccel {
 public:
     SparseAccel(float tau, std::uint32_t dense_calls, std::uint32_t dense_layers, const std::string& extra_dense_layers);
@@ -69,8 +79,8 @@ public:
     void begin_run();
     DeviceAttentionOp& op();
     void begin_forward(std::uint32_t prefix_rows);
-    void end_forward(void* stream);
-    void abandon_forward();
+    void queue_reports(detail::BlockTelemetry& record, void* stream);
+    void finish_reports(const detail::BlockTelemetry& record, bool reused);
     // last forward: sparse layers, mean density over them; run totals
     struct Info {
         std::uint32_t sparse_layers = 0, dense_layers = 0;
@@ -108,17 +118,24 @@ public:
     // operands (W4A8, dense BF16) in checkpoint order + K5 inside run(); same bits either way. false: fc1 in checkpoint
     // order, [rows][28672] output, the driver runs K5 (needed by the Turbo fc1 branch, which acts on the plain fc1 output)
     // max_rows 0: weights only (prepare before the row count is known); set_max_rows before the first run.
-    GemmDeviceLinear(std::uint32_t max_rows, bool fused = true);
+    GemmDeviceLinear(std::uint32_t max_rows, bool fused = true, bool fuse_residual = false);
     ~GemmDeviceLinear() override;
     void set_max_rows(std::uint32_t max_rows);  // (re)allocates the activation workspace; the resident weights stay
     void prepare(const std::shared_ptr<const BlockWeights>& b) override;
     bool prepared(std::uint32_t block) const override;
     void run(std::uint32_t block, LinearKind kind, const std::uint16_t* d_x, std::uint32_t m, std::uint16_t* d_y, void* stream) override;
+    bool try_qkv_vt(std::uint32_t block, const std::uint16_t* x, std::uint32_t rows, std::uint16_t* qkv,
+                    std::uint16_t* vt, std::uint64_t pitch, void* stream) override;
+    bool try_gated(std::uint32_t block, LinearKind kind, const std::uint16_t* input, std::uint32_t rows,
+                   std::uint16_t* x, const std::uint32_t* mod_row, const std::uint16_t* gate, void* stream) override;
     bool fused_swiglu() const override { return fused_; }
     std::uint64_t flush_count(void* stream) override;
+    const unsigned* flush_source() const override;
     void reset_flush_count(void* stream) override;
+    friend class GraphReplayBind;
     std::uint64_t resident_bytes() const;
     bool fused_ = true;
+    bool fuse_residual_ = false;
     struct Impl;
 
 private:
@@ -147,8 +164,10 @@ public:
         std::uint32_t keys, bool split, std::uint16_t* d_out, void* stream) override;
     // The sparse adapter shares this counter across dense-window and
     // routed calls. Read and reset once at the same forward boundaries.
+    friend class GraphReplayBind;
     unsigned* bound_counter(void* stream);
     std::uint64_t bound_rows(void* stream) override;
+    const unsigned* bound_source() const override;
     void reset_bound_rows(void* stream) override;
     struct Impl;
 
@@ -208,7 +227,7 @@ public:
 
     // Accelerated forms (turbo_accel.hpp); default: none (the dense forward). Turbo needs a non-fused DeviceLinearOp
     // whose blocks come from a MergedFc2Source; it also applies to refine_text. reset_accel_run(): start of a sampling
-    // run (FirstBlockCache anchor cleared; the next forward is a cold, full one).
+    // run (clear the FirstBlockCache anchor and restart the sparse dense-call window and telemetry).
     void set_accel(const AccelOptions& o);
     void reset_accel_run();
 

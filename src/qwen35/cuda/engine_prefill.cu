@@ -264,6 +264,7 @@ void CudaEngine::Impl::pf_attn(Slot& sl, std::uint32_t l, const LayerW& w, std::
 
 // one chunk of `rows` tokens at positions pos0.. through all layers on slot sl; x ends in sl.x. prev[l] = event of the previous chunk's
 // layer l (null for the first chunk); mine[l] is recorded after this chunk's layer l.
+template<bool Capture>
 void CudaEngine::Impl::pf_chunk(Slot& sl, const std::uint32_t* tokens, std::uint32_t rows, std::uint32_t pos0, std::uint32_t read_side,
               const cudaEvent_t* prev, cudaEvent_t* mine) {
     CK(cudaMemcpyAsync(sl.ids, tokens, static_cast<std::size_t>(rows) * 4, cudaMemcpyHostToDevice, sl.st));
@@ -295,6 +296,10 @@ void CudaEngine::Impl::pf_chunk(Slot& sl, const std::uint32_t* tokens, std::uint
             pf_attn(sl, l, w, rows, pos0);
         }
         pf_mlp(sl, w, rows);
+        if constexpr (Capture) {
+            if (l == static_cast<std::uint32_t>(opt.capture_layer_index))
+                copy_capture(capture.prompt + static_cast<std::size_t>(pos0 - committed) * c.hidden, sl.x, rows, sl.st);
+        }
         CK(cudaEventRecord(mine[l], sl.st));
     }
 }
@@ -378,9 +383,12 @@ RowsOut CudaEngine::Impl::prefill(const std::uint32_t* tokens, std::uint32_t n, 
             if (rows_out != nullptr)
                 CK(cudaMemcpyAsync(rows_out + static_cast<std::size_t>(p) * c.hidden, rows_pre ? o.hidden_pre : o.hidden_post,
                                    static_cast<std::size_t>(r) * c.hidden * 4, cudaMemcpyDeviceToDevice, s));
+            if (capture.prompt)
+                copy_capture(capture.prompt + static_cast<std::size_t>(p) * c.hidden, capture.window, r, s);
             commit_rows(r);
         }
-        if (rows_out != nullptr) CK(cudaStreamSynchronize(s));
+        if (rows_out || capture.prompt) CK(cudaStreamSynchronize(s));
+        if (capture.prompt) captured = capture.prompt;
         return o;
     }
     const std::uint32_t C = pf_step_rows(n), H = c.hidden;  // C <= opt.prefill_chunk (buffers)
@@ -427,8 +435,10 @@ RowsOut CudaEngine::Impl::prefill(const std::uint32_t* tokens, std::uint32_t n, 
         CK(window.admit(last_chunk_ends.data(), ci));
         if (ci < nslots) CK(cudaStreamWaitEvent(sl.st, start, 0));
         const std::uint32_t p = plan[ci].pos, r = plan[ci].rows;
-        pf_chunk(sl, tokens + p, r, committed + p, (par0 + ci) & 1u, ci ? &ev[static_cast<std::size_t>(ci - 1) * c.layers] : nullptr,
-                 &ev[static_cast<std::size_t>(ci) * c.layers]);
+        auto* mine = &ev[static_cast<std::size_t>(ci) * c.layers];
+        const auto* prev = ci ? mine - c.layers : nullptr;
+        if (capture.prompt) pf_chunk<true>(sl, tokens + p, r, committed + p, (par0 + ci) & 1u, prev, mine);
+        else pf_chunk<false>(sl, tokens + p, r, committed + p, (par0 + ci) & 1u, prev, mine);
         if (rows_out != nullptr) {  // every row's final residual (pre) or final-norm output (post), in order on the slot
             float* dst = rows_out + static_cast<std::size_t>(p) * H;  // stream before the slot's next chunk overwrites sl.x;
             const cc::GroupedView rv{r, 1, H, H, H};                    // the Events destructor drains the slots on return
@@ -451,6 +461,7 @@ RowsOut CudaEngine::Impl::prefill(const std::uint32_t* tokens, std::uint32_t n, 
     const std::uint32_t par_end = (par0 + nchunks) & 1u;
     CK(cudaMemcpyAsync(d_parity, &par_end, 4, cudaMemcpyHostToDevice, s));
     CK(cudaStreamSynchronize(s));  // the staging copy above and the event pool are released after this point
+    if (capture.prompt) captured = capture.prompt;
     committed += n;
     if (attn8_on()) e4m3_valid_end = committed;
     RowsOut o;

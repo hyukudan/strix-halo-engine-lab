@@ -6,6 +6,7 @@
 #include "xport/decode_eager.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
+#include "hip/core/hw_queue_probe.hpp"
 #include <iostream>
 
 namespace strix::deepseek41 {
@@ -237,7 +238,7 @@ std::uint64_t base_workspace_bytes_for(const TargetModel& model, const BatchForw
 // Resident bytes of the opt-in screened greedy LM head (STRIX_DS41_SCREENED_LM_HEAD=1; Q8_0 x FP32 plane + scratch).
 std::uint64_t screened_head_bytes_for(const TargetModel& model, const BatchForwardOptions& options,
                                       bool hybrid_head, bool trellis_head, bool packed_head) {
-    if (options.world != 1U || options.sampling || options.gather_logits || options.slice_logits ||
+    if (options.world != 1U || options.gather_logits || options.slice_logits ||
         hybrid_head || trellis_head || packed_head)
         return 0U;
     if (!strix::envcfg::flag("STRIX_DS41_SCREENED_LM_HEAD", false) || !core::screened_head_plan::enabled())
@@ -547,12 +548,14 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     // captured independently of the surrounding transaction.
     segments_allowed = segments_allowed && options.native_experts.empty();
 #endif
+    const bool shared_overlap = strix::envcfg::flag("STRIX_DS41_SHARED_OVERLAP", false);
     if (segments_allowed && ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPHS", false, EnvFlagMatch::exact)) {
         // STRIX_DS41_BATCH_GRAPH_SPANS (default on with the graphs, =0 the two fixed segments per layer): every maximal
         // run of device-only steps between exchanges and position-dependent attention, one stage per first step.
         m.graph_spans = ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPH_SPANS", true, EnvFlagMatch::exact);
         m.segment_graphs = std::make_unique<Impl::SegmentGraphs>(
-            std::max<std::size_t>(2U * std::size_t{options.layers}, m.plan.steps.size()));
+            std::max<std::size_t>(2U * std::size_t{options.layers}, m.plan.steps.size()),
+            shared_overlap);  // admit the shared stream's fork/join event nodes
         std::fprintf(stderr, "deepseek41 batch forward: target graphs=%s\n", m.graph_spans ? "spans" : "segments");
     }
     if (strix::weight::hybrid_rot_lut::process_request().on())
@@ -596,7 +599,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     check(hipStreamCreateWithFlags(&m.stream, hipStreamNonBlocking), "stream");
     // STRIX_DS41_SHARED_OVERLAP=1 (exact, default off): the shared expert's queue and its fork / join events
     // (Impl::shared_stream); admitted below once the shared expert's mode is known, else released.
-    if (strix::envcfg::flag("STRIX_DS41_SHARED_OVERLAP", false)) {
+    if (shared_overlap) {
         check(hipStreamCreateWithFlags(&m.shared_stream, hipStreamNonBlocking), "shared overlap stream");
         check(hipEventCreateWithFlags(&m.shared_fork, hipEventDisableTiming), "shared overlap fork event");
         check(hipEventCreateWithFlags(&m.shared_join, hipEventDisableTiming), "shared overlap join event");
@@ -1308,6 +1311,14 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             m.shared_stream_bytes = 0;
         }
     }
+    if (const char* pq = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_PROBE_HW_QUEUES"); pq != nullptr && *pq == '1') {
+        hipStream_t probe_streams[3]{m.stream, nullptr, nullptr};
+        std::size_t n_probe_streams = 1U;
+        if (m.shared_stream != nullptr) probe_streams[n_probe_streams++] = m.shared_stream;
+        if (m.prefetch_stream != nullptr) probe_streams[n_probe_streams++] = m.prefetch_stream;
+        const auto rep = strix::hip::core::probe_streams_concurrent(probe_streams, n_probe_streams);
+        std::fprintf(stderr, "%s\n", rep.summary().c_str());
+    }
     // also STRIX_DS41_BATCH_ENGRAM_ASYNC=1 (ds41/batch-perf cd5e640, the same per-layer reads on a host thread)
     const bool engram_async = strix::envcfg::flag("STRIX_DS41_ENGRAM_ASYNC", true);
     const bool batch_engram_async = strix::envcfg::flag("STRIX_DS41_BATCH_ENGRAM_ASYNC", true);
@@ -1346,8 +1357,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         m.logits_host.assign(std::size_t{W} * (options.gather_logits ? c.vocab_size : m.head_slice.count), 0.0F);
     check(hipStreamSynchronize(m.stream), "setup");
     // Opt-in screened greedy LM head (Q8_0 x FP32, not bit-exact with incumbent Q8_0 x A8).
-    // Disabled when sampling or host logit reads are enabled because the screened path does not populate m.logits.
-    if (!m.distributed() && !options.sampling && !options.gather_logits && !options.slice_logits &&
+    // Sampling capacity can coexist with screening. Each forward checks actual logit demand.
+    if (!m.distributed() && !options.gather_logits && !options.slice_logits &&
         m.hybrid_head.empty() && m.trellis_head.empty() &&
         m.head_slice.first == 0U && m.head_slice.count == c.vocab_size &&
         strix::envcfg::flag("STRIX_DS41_SCREENED_LM_HEAD", false) &&
@@ -1377,6 +1388,13 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                              static_cast<double>(m.screened_head->device_bytes()) / 1048576.0);
             }
         }
+    }
+    if (!m.screened_head && strix::envcfg::flag("STRIX_DS41_SCREENED_LM_HEAD", false)) {
+        const char* reason = m.distributed() ? "requires single rank"
+            : options.gather_logits || options.slice_logits ? "host logit reads enabled"
+            : "requires an enabled, supported resident Q8_0 output head";
+        profile::record_decline({"ds41-screened-lm-head", "screened", "dense",
+                                 profile::DeclineOrigin::load, "", reason}, std::cerr);
     }
     const auto expected_trellis = trellis_bytes_for(m.model, m.plan, options);
     const auto expected_hybrid = hybrid_bytes_for(m.model, options, expected_trellis.head_rows != 0U, hybrid_overlay, &routed_plan);
@@ -1490,12 +1508,10 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             if (m.decode_wire_fmt != xport::ExchangeFormat::f32)
                 m.decode_pair_join = xport::hip::PackedPairJoin("ds41", m.decode_wire_fmt);
         }
+        const auto requested_chunks = ::strix::envcfg::number<std::uint32_t>(
+            "STRIX_DS41_HALF_SUM_CHUNKS", 1U, 1U, Impl::max_half_sum_chunks);
         if (m.decode_xport) {
-            // STRIX_DS41_HALF_SUM_CHUNKS: the same chunk count on both ranks (each chunk is a message of the pair's
-            // sequence), else one message as before. At most the Channel's depth (four slots) is ever outstanding.
-            // Packed wire (e.g. bf16) sends a single frame and ignores HALF_SUM_CHUNKS.
-            const auto requested_chunks = ::strix::envcfg::number<std::uint32_t>("STRIX_DS41_HALF_SUM_CHUNKS", 1U, 1U,
-                                                                                  Impl::max_half_sum_chunks);
+            // Each chunk consumes a Channel slot and a message in the pair's sequence.
             const std::byte local_chunks{static_cast<unsigned char>(requested_chunks)};
             std::byte peer_chunks{};
             options.communicator->exchange_host({&local_chunks, 1U}, {&peer_chunks, 1U},
@@ -1508,10 +1524,16 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                                  requested_chunks, xport::exchange_format_name(m.decode_wire_fmt));
             } else {
                 m.half_sum_chunks = local_chunks == peer_chunks ? requested_chunks : 1U;
-                if (requested_chunks != 1U || m.half_sum_chunks != 1U)
+                if (local_chunks != peer_chunks)
+                    std::fprintf(stderr, "ds41 decode half-sum chunks: requested=%u effective=1 (peer requested=%u)\n",
+                                 requested_chunks, static_cast<unsigned>(peer_chunks));
+                else if (requested_chunks != 1U)
                     std::fprintf(stderr, "ds41 decode half-sum chunks: requested=%u effective=%u\n", requested_chunks,
                                  m.half_sum_chunks);
             }
+        } else if (requested_chunks != 1U) {
+            std::fprintf(stderr, "ds41 decode half-sum chunks: requested=%u effective=1 (requires decode Channel)\n",
+                         requested_chunks);
         }
         if (requested_channel || m.decode_xport || m.decode_wire_fmt != xport::ExchangeFormat::f32)
             std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s eager=%s wire=%s cap=%zu\n",

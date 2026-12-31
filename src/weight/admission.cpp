@@ -123,7 +123,7 @@ Status normalise(const Registry& registry,const TensorIndex& index,const RawTens
                 if(codebook->shape.rank!=1 || codebook->shape.dims[0]!=16)return {Error::malformed,"channel codebook requires sixteen entries"};
                 if(scalar==Scalar::f32)w.sidecars.push_back({"codebook",scalar,codebook->shape,codebook->payload});
                 else {
-                    std::vector<Byte> stored(std::size_t(codebook->payload.range.bytes));auto status=read_slice(codebook->payload,stored);if(!status)return status;
+                    std::vector<Byte> stored(std::size_t(codebook->payload.range.bytes));auto read_status=read_slice(codebook->payload,stored);if(!read_status)return read_status;
                     std::array<float,16> values{};ggml_dequant::dequantize_row(scalar==Scalar::f16?1U:30U,stored,values);
                     const auto bytes=std::as_bytes(std::span<const float>(values));auto owner=memory_source(bytes,"canonical-channel-codebook");
                     w.sidecars.push_back({"codebook",Scalar::f32,codebook->shape,{owner,{0,bytes.size()}}});

@@ -4,6 +4,9 @@
 #include "strix/ds41_pipeline_export.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
+#include "strix/profile/decline.hpp"
+
+#include <iostream>
 
 // The step mirrors DeviceForward::step_window op by op (same kernels, same views, same declared orders); what
 // differs is where each row's state lives: per request (slot) instead of one sequence. See the header.
@@ -516,6 +519,9 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         if (s.position + s.count > m.slots[s.slot].capacity) throw std::out_of_range("deepseek41 batch forward: a request's context is full");
     // pipeline TAIL (step_boundary): one boundary per segment, at its position, with its rows' tokens and the cut's sections
     const bool tail = first_layer != 0U;
+    // Resolve before either segment or whole-pass capture. Both graph keys include the effective schedule.
+    const bool dual_half_sum = R == 1U && !m.distributed() && !tail && !front_cut && !m.shexp_tp &&
+        m.shared_mode == 0 && ::strix::envcfg::flag("STRIX_DS41_HALF_SUM_DUAL", false, EnvFlagMatch::exact);
     ds41::pipe::BoundaryPlan cut;
     if (tail) {
         if (boundaries.size() != segments.size())
@@ -606,10 +612,15 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                      : caller == GraphRoute::untracked ? GraphRoute::plain : caller;
     const exec::GraphRouteScope target_route(route);
     const bool run_ahead_step = channel_step && m.run_ahead && !tr && !m.options.layer_timing && sampled_rows == 0U;
+    const bool want_logits = sampled_rows != 0U || score_slots_ != 0U ||
+                             m.options.gather_logits || m.options.slice_logits;
     const bool use_screened_head = m.screened_head && m.screened_head->usable() && !m.distributed() &&
-                                   !m.options.sampling && sampled_rows == 0U && score_slots_ == 0U &&
-                                   !m.options.gather_logits && !m.options.slice_logits &&
-                                   R <= m.screened_head->max_lanes();
+                                   !want_logits && R <= m.screened_head->max_lanes();
+    if (m.screened_head && !use_screened_head)
+        profile::record_decline({"ds41-screened-lm-head", "screened", "dense",
+            profile::DeclineOrigin::request, "",
+            want_logits ? "sampling, scores or logits requested" : "screened head unavailable for this width"},
+            std::cerr);
     auto* const logit_reply = run_ahead_step ? m.run_ahead_logits.p : m.logits_host.data();
     if (tr) tr->begin(R);
     const auto comm_at_start = m.distributed() ? m.options.communicator->stats() : dist::CommunicatorStats{};
@@ -1293,65 +1304,71 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             v.out = m.ekv.p;
             // ds41::engram_tp(): this rank's half of the output rows (the same per-row arithmetic), the peer's by exchange
             if (const std::uint32_t n = v.count, half = n / 2U;
-                m.distributed() && ds41::engram_tp(R) && v.weight_f8 && R <= 8U && n % 2U == 0U) {
+                m.distributed() && ds41::engram_tp(R) && v.weight_f8 && n % 2U == 0U) {
                 v.first = m.options.rank * half;
                 v.count = half;
                 v.out = m.ekv.p + v.first;
                 v.out_stride = n;
-                // STRIX_DS41_ENGRAM_READY (default on, =0 off): the halves through the ready views, in chunks of token rows that
-                // fit one view. Each chunk's product runs while the chunk before it is on the wire; no device copies or events.
-                // Same per-row products, plain copies: the same bits.
-                static const bool engram_views = strix::ds41::engram_ready_default();
-                const std::uint32_t chunk = engram_views ? wire.staged_ready_chunk_rows(R, std::size_t{half} * 4U) : 0U;
-                bool exchanged = false;
-                if (chunk != 0U) {
-                    const std::uint32_t other = (1U - m.options.rank) * half;
-                    const auto product = [&](std::uint32_t r0, std::uint32_t rn) {
-                        ds41::F16RowsView part = v;
-                        part.x = v.x + std::size_t{r0} * v.x_stride;
-                        part.out = v.out + std::size_t{r0} * n;
-                        part.rows = rn;
-                        ds41::enqueue_f16_rows(part, st);
-                    };
-                    product(0U, chunk);
-                    exchanged = true;
-                    for (std::uint32_t r0 = 0, ci = 0; r0 < R; r0 += chunk, ++ci) {
-                        const std::uint32_t rn = std::min(chunk, R - r0);
-                        const std::size_t bytes = std::size_t{rn} * half * 4U;
-                        const auto stage = wire.prepare_staged_ready(st, bytes);
-                        if (!stage.data) {  // retain the full-payload fallback even after a completed chunk
-                            exchanged = false;
-                            if (r0 + rn < R) product(r0 + rn, R - r0 - rn);
-                            break;
+                // The pack buffers hold eight token rows. Bound both paths, including a failed ready view.
+                std::uint32_t ci = 0;
+                for (std::uint32_t base = 0; base < R; base += ds41::engram_chunk_rows(R - base)) {
+                    const auto rows = ds41::engram_chunk_rows(R - base);
+                    auto* output = m.ekv.p + std::size_t{base} * n;
+                    auto part_view = v;
+                    part_view.rows = rows;
+                    part_view.x += std::size_t{base} * v.x_stride;
+                    part_view.out = output + v.first;
+                    // STRIX_DS41_ENGRAM_READY (default on, =0 off): the halves through the ready views, in chunks of token rows that
+                    // fit one view. Each chunk's product runs while the chunk before it is on the wire; no device copies or events.
+                    // Same per-row products, plain copies: the same bits.
+                    static const bool engram_views = strix::ds41::engram_ready_default();
+                    const std::uint32_t chunk = engram_views ? wire.staged_ready_chunk_rows(rows, std::size_t{half} * 4U) : 0U;
+                    bool exchanged = false;
+                    if (chunk != 0U) {
+                        const std::uint32_t other = (1U - m.options.rank) * half;
+                        const auto product = [&](std::uint32_t r0, std::uint32_t rn) {
+                            ds41::F16RowsView part = part_view;
+                            part.x = part_view.x + std::size_t{r0} * v.x_stride;
+                            part.out = part_view.out + std::size_t{r0} * n;
+                            part.rows = rn;
+                            ds41::enqueue_f16_rows(part, st);
+                        };
+                        product(0U, chunk);
+                        exchanged = true;
+                        for (std::uint32_t r0 = 0; r0 < rows; r0 += chunk) {
+                            const std::uint32_t rn = std::min(chunk, rows - r0);
+                            const std::size_t bytes = std::size_t{rn} * half * 4U;
+                            const auto stage = wire.prepare_staged_ready(st, bytes);
+                            if (!stage.data) {  // retain the current part fallback even after a completed chunk
+                                exchanged = false;
+                                if (r0 + rn < rows) product(r0 + rn, rows - r0 - rn);
+                                break;
+                            }
+                            ready_detail::gather_publish(output + std::size_t{r0} * n, rn, n, half, v.first, stage, st);
+                            xport::ds41_exchange_raw_slots_staged<true>(
+                                wire, st, stage.data, bytes,
+                                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), 0x10000U | static_cast<std::uint32_t>(layer), ci++},
+                                [&] {
+                                    if (r0 + chunk < rows) product(r0 + chunk, std::min(chunk, rows - r0 - chunk));
+                                },
+                                [&](const auto& peer_view) { ready_detail::scatter(peer_view, output + std::size_t{r0} * n, rn, n, half, other, st); });
                         }
-                        ready_detail::gather_publish(m.ekv.p + std::size_t{r0} * n, rn, n, half, v.first, stage, st);
-                        xport::ds41_exchange_raw_slots_staged<true>(
-                            wire, st, stage.data, bytes,
-                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), 0x10000U | static_cast<std::uint32_t>(layer), ci},
-                            [&] {
-                                if (r0 + chunk < R) product(r0 + chunk, std::min(chunk, R - r0 - chunk));
-                            },
-                            [&](const auto& peer_view) { ready_detail::scatter(peer_view, m.ekv.p + std::size_t{r0} * n, rn, n, half, other, st); });
+                    } else {
+                        ds41::enqueue_f16_step_rows(part_view, st);
                     }
-                } else {
-                    ds41::enqueue_f16_step_rows(v, st);
+                    if (exchanged) continue;
+                    const std::uint32_t total = rows * half, blocks = (total + 255U) / 256U;
+                    // Engram output-row TP: this rank's rows [first, first + half) of every token row packed for the
+                    // exchange, the peer's half placed back (shared pack / place copies, the same bits).
+                    core::tp_join::tp_pack_kernel<<<blocks, 256, 0, st>>>(output, m.ekv_tx.p, core::tp_join::Columns{rows, half, v.first, n});
+                    check(hipGetLastError(), "engram_pack");
+                    xport::ds41_exchange_raw_slots(
+                        wire, st, m.ekv_tx.p, m.ekv_rx.p, std::size_t{total} * 4U,
+                        dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), 0x10000U | static_cast<std::uint32_t>(layer), ci++}, [] {});
+                    core::tp_join::tp_place_kernel<<<blocks, 256, 0, st>>>(m.ekv_rx.p, output,
+                                                                            core::tp_join::Columns{rows, half, (1U - m.options.rank) * half, n});
+                    check(hipGetLastError(), "engram_scatter");
                 }
-                if (exchanged) {
-                    ds41::enqueue_engram_inject(stream_now(), m.ekv.p, m.devf(p + "engram_q_norm.weight"), m.devf(p + "engram_k_norm.weight"), R, H,
-                                                1e-20F, st);
-                    break;
-                }
-                const std::uint32_t total = R * half, blocks = (total + 255U) / 256U;
-                // Engram output-row TP: this rank's rows [first, first + half) of every token row packed for the
-                // exchange, the peer's half placed back (shared pack / place copies, the same bits).
-                core::tp_join::tp_pack_kernel<<<blocks, 256, 0, st>>>(m.ekv.p, m.ekv_tx.p, core::tp_join::Columns{R, half, v.first, n});
-                check(hipGetLastError(), "engram_pack");
-                xport::ds41_exchange_raw_slots(
-                    wire, st, m.ekv_tx.p, m.ekv_rx.p, std::size_t{total} * 4U,
-                    dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), 0x10000U | static_cast<std::uint32_t>(layer), 0U}, [] {});
-                core::tp_join::tp_place_kernel<<<blocks, 256, 0, st>>>(m.ekv_rx.p, m.ekv.p,
-                                                                        core::tp_join::Columns{R, half, (1U - m.options.rank) * half, n});
-                check(hipGetLastError(), "engram_scatter");
             } else {
                 ds41::enqueue_f16_step_rows(v, st);
             }
@@ -2155,6 +2172,16 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 if (addend) ds41::enqueue_add_inplace_f32(hv.out, addend, std::size_t{hv.rows} * hv.hidden, st);
             };
             if (m.distributed()) {
+                // Split partials already travel in the half sum. Only a deferred
+                // replicated expert needs the exchange window ahead of read-ahead.
+                const auto during_exchange = [&] {
+                    if (!partial_shared && deferred_shared) {
+                        enqueue_shared(*deferred_shared);
+                        deferred_shared = nullptr;
+                    } else if (m.prefetch_bytes) {
+                        prefetch_after(s);
+                    }
+                };
                 ds41::HalfSumView v;
                 v.raw = m.raw.p;
                 v.weights = m.route_w.p;
@@ -2174,14 +2201,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                         const auto plan = m.decode_pair_join.plan(ch, R, H);
                         m.decode_pair_join.send(ch, plan, m.half_own.p,
                             prefill_xport::Runtime::tag(dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}), false);
-                        if (!partial_shared) {
-                            if (deferred_shared) {
-                                enqueue_shared(*deferred_shared);
-                                deferred_shared = nullptr;
-                            } else if (m.prefetch_bytes) {
-                                prefetch_after(s);
-                            }
-                        }
+                        during_exchange();
                         m.decode_pair_join.join(ch, plan, m.y.p, partial_shared ? nullptr : m.shared.p);
                         ch.note_released(ch.sent());
                         break;
@@ -2213,14 +2233,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                             posted[parts].emplace(wire, st, own, part_bytes,
                                                   dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, parts});
                         }
-                        if (!partial_shared) {
-                            if (deferred_shared) {
-                                enqueue_shared(*deferred_shared);
-                                deferred_shared = nullptr;
-                            } else if (m.prefetch_bytes) {
-                                prefetch_after(s);
-                            }
-                        }
+                        during_exchange();
                         for (std::uint32_t k = 0, r0 = 0; k < parts; ++k, r0 += rows_per) {
                             const std::size_t at = std::size_t{r0} * H, n = std::size_t{std::min(rows_per, R - r0)} * H;
                             const auto* peer = static_cast<const float*>(posted[k]->finish(st));
@@ -2236,15 +2249,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     v.out = own;
                     half_sum_plus(v, partial_shared ? m.shared.p : nullptr);
                     xport::ds41_exchange_raw_slots_staged<false>(wire, st, own, bytes,
-                        dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [&] {
-                            if (partial_shared) return;
-                            if (deferred_shared) {
-                                enqueue_shared(*deferred_shared);
-                                deferred_shared = nullptr;
-                            } else if (m.prefetch_bytes) {
-                                prefetch_after(s);
-                            }
-                        }, [&](const void* peer_view) {
+                        dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, during_exchange, [&](const void* peer_view) {
                             const auto* peer = static_cast<const float*>(peer_view);
                             const float* low = m.options.rank == 0U ? own : peer;
                             const float* high = m.options.rank == 0U ? peer : own;
@@ -2261,14 +2266,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                         v.out = own;
                         ds41::enqueue_half_sum_ready(v, stage, st);
                         xport::ds41_exchange_half_sum_ready(wire, st, own, std::size_t{R} * H * 4U,
-                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [&] {
-                                if (deferred_shared) {
-                                    enqueue_shared(*deferred_shared);
-                                    deferred_shared = nullptr;
-                                } else if (m.prefetch_bytes) {
-                                    prefetch_after(s);
-                                }
-                            }, [&](const auto& half_peer_view) {
+                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, during_exchange, [&](const auto& half_peer_view) {
                                 const auto* half_peer_data = static_cast<const float*>(half_peer_view.data);
                                 ds41::enqueue_canonical_sum_ready(m.shared.p, m.options.rank == 0U ? own : half_peer_data,
                                     m.options.rank == 0U ? half_peer_data : own, std::size_t{R} * H, m.y.p, half_peer_view, st);
@@ -2279,22 +2277,14 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 half_sum_plus(v, partial_shared ? m.shared.p : nullptr);
                 if (partial_shared) {  // S_r + P_r travels, y = (S0 + P0) + (S1 + P1)
                     xport::ds41_exchange_half_sum(wire, st, m.half_own.p, m.half_other.p,
-                        std::size_t{R} * H * 4U, dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [] {});
+                        std::size_t{R} * H * 4U, dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, during_exchange);
                     const float* low = m.options.rank == 0U ? m.half_own.p : m.half_other.p;
                     const float* high = m.options.rank == 0U ? m.half_other.p : m.half_own.p;
                     ds41::enqueue_add_f32(low, high, std::size_t{R} * H, m.y.p, st);
                     break;
                 }
                 xport::ds41_exchange_half_sum(wire, st, m.half_own.p, m.half_other.p,
-                    std::size_t{R} * H * 4U, dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [&] {
-                        if (deferred_shared) {
-                            enqueue_shared(*deferred_shared);
-                            deferred_shared = nullptr;
-                            // no read-ahead here: the shared expert already fills the half-sum transfer (ds41/batch-perf 8f869e3)
-                        } else if (m.prefetch_bytes) {
-                            prefetch_after(s);
-                        }
-                    });
+                    std::size_t{R} * H * 4U, dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, during_exchange);
                 const float* low = m.options.rank == 0U ? m.half_own.p : m.half_other.p;
                 const float* high = m.options.rank == 0U ? m.half_other.p : m.half_own.p;
                 // the received half is in m.half_other on st (a model buffer, no transport lease); next written by the
@@ -2302,20 +2292,17 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 pending_sum = PendingSum{static_cast<std::int64_t>(layer), m.shared.p, low, high};
                 break;
             }
-            for (std::uint32_t half = 0; half < 2U; ++half) {
-                ds41::HalfSumView v;
-                v.raw = m.raw.p;
-                v.weights = m.route_w.p;
-                v.order = m.built.order.p;
-                v.low_counts = m.built.low_counts.p;
-                v.rows = R;
-                v.top_k = K;
-                v.hidden = H;
-                v.half = half;
-                v.out = half == 0U ? m.low.p : m.high.p;
-                // shexp-tp, both ranks here: each half takes its rank's partial (S0 + P0, S1 + P1)
-                if (m.shexp_tp && m.half_sum_add) ds41::enqueue_half_sum_add(v, half == 0U ? m.shared.p : m.tr_p1.p, st);
-                else ds41::enqueue_half_sum(v, st);
+            ds41::HalfSumView v{m.raw.p, m.route_w.p, m.built.order.p, m.built.low_counts.p, R, K, H, 0U, m.low.p};
+            if (dual_half_sum) {
+                ds41::enqueue_half_sum_dual(v, m.high.p, st);
+            } else {
+                for (std::uint32_t half = 0; half < 2U; ++half) {
+                    v.half = half;
+                    v.out = half == 0U ? m.low.p : m.high.p;
+                    // shexp-tp, both ranks here: each half takes its rank's partial (S0 + P0, S1 + P1)
+                    if (m.shexp_tp && m.half_sum_add) ds41::enqueue_half_sum_add(v, half == 0U ? m.shared.p : m.tr_p1.p, st);
+                    else ds41::enqueue_half_sum(v, st);
+                }
             }
             if (m.shexp_tp) {  // shexp-tp, both ranks here: y = (S0 + P0) + (S1 + P1)
                 if (!m.half_sum_add) {
@@ -2402,7 +2389,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 (!hybrid_head || m.segment_graphs) && ::strix::serve::capture_eligible({
                 .profiling = m.options.layer_timing, .tracing = static_cast<bool>(tr), .layer_dump = capture_at >= 0})
                 ? m.head_graphs.programs(key) : nullptr;
-            m.head_graphs.run(programs, 0U, st, enqueue_head);
+            // Keep the after-submit continuation even on the eager plan-building hit.
+            const bool warm_head = programs && !m.trellis_head.empty() && !programs->metadata.warmed;
+            m.head_graphs.run(warm_head ? nullptr : programs, 0U, st, enqueue_head);
+            if (warm_head) programs->metadata.warmed = true;
             if (fuse_hc && post.on) stored_post();
             if (m.options.gather_logits) {  // gate runs: every row's slices exchanged so both ranks hold every logit
                 const auto other = ds41::vocab_slice(c.vocab_size, 2U, 1U - m.options.rank);
@@ -2524,10 +2514,21 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         bool recent_ready = false;
         const auto segment_programs = [&](bool ready) {
             if (!recent || ready != recent_ready) {
-                recent = m.segment_graphs->programs({R, ready});
+                recent = m.segment_graphs->programs({R, ready, dual_half_sum});
                 recent_ready = ready;
             }
             return recent;
+        };
+        const auto report_refusal = [&](std::size_t stage) {
+            const auto& refusal = m.segment_graphs->capture_refusal();
+            if (refusal.count == 1U && !m.segment_refusal_reported) {
+                m.segment_refusal_reported = true;
+                strix::profile::record_decline({"STRIX_DS41_BATCH_GRAPHS", "graph", "eager",
+                    strix::profile::DeclineOrigin::backend, "stage=" + std::to_string(stage),
+                    std::string(refusal.cause) + " " + refusal.detail}, std::cerr);
+                std::fprintf(stderr, "deepseek41 batch graphs: stage %zu declined (%s %s), running eagerly\n",
+                             stage, refusal.cause, refusal.detail.c_str());
+            }
         };
         if (capture && m.graph_spans) {
             // STRIX_DS41_BATCH_GRAPH_SPANS: every maximal run of at least two device-only steps is one graph (stage = its
@@ -2612,12 +2613,21 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                                      "such spans run eagerly\n", first);
                     return eager(first, end);
                 }
+                // Trellis plans bind site, buffers and row count. The first real submission
+                // warms every plan in this span outside capture, including grouped o_a.
+                // Keep the entry guard active between warm-up and recording as well.
+                if (m.trellis && !rec.recorded) {
+                    eager(first, end);
+                    rec = Impl::SpanRecord{true, end, entry, host_state()};
+                    return;
+                }
                 bool ran = false;
                 m.segment_graphs->run(programs, first, st, [&] {
                     set_host_state(entry);  // a declined recording runs the span again, eagerly, from the same state
                     ran = true;
                     eager(first, end);
                 });
+                report_refusal(first);
                 if (ran) rec = Impl::SpanRecord{true, end, entry, host_state()};
                 else set_host_state(rec.exit);
             };
@@ -2655,6 +2665,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     q_a8 = false;
                     for (auto j = i; j <= i + 3U; ++j) (void)enqueue_op(j);
                 });
+                report_refusal(stage);
                 i += 3U;
                 continue;
             }
@@ -2666,9 +2677,20 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     steps[last].layer == layer && steps[i + 1].op == Op::shared_expert &&
                     steps[i + 1].layer == layer) {
                     auto* programs = segment_programs(x_a8);
-                    m.segment_graphs->run(programs, static_cast<std::size_t>(layer), st, [&] {
+                    const auto stage = static_cast<std::size_t>(layer);
+                    // Fixed segments bypass run_span. A trellis shared expert can also
+                    // build plans on the overlap stream during this first submission.
+                    auto* candidate = programs;
+                    if (programs && m.trellis) {
+                        auto& warmed = programs->metadata.ffn_warmed;
+                        if (warmed.size() <= stage) warmed.resize(stage + 1U);
+                        if (!warmed[stage]) candidate = nullptr;
+                    }
+                    m.segment_graphs->run(candidate, stage, st, [&] {
                         for (auto j = i; j <= last; ++j) (void)enqueue_op(j);
                     });
+                    if (programs && !candidate) programs->metadata.ffn_warmed[stage] = 1U;
+                    report_refusal(stage);
                     // Replay skips the host assignment in Op::shared_expert.
                     if (m.shared_mode == 1 && !m.shexp_tp) deferred_shared = &steps[i + 1];
                     i = last;
@@ -2700,6 +2722,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             m.native->enqueue_end(st);
         };
         bool launched = false;
+        Impl::PassRecord* warming = nullptr;
         if (whole_graph) {
             auto& layers = m.slots[segment.slot].layers;
             const auto snapshot = [&] {
@@ -2714,17 +2737,18 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 for (unsigned l = 0; l < state.carry.size(); ++l) layers[l].carry_cur = state.carry[l];
             };
             const auto entry = snapshot();
-            auto* program = m.warm_pass.programs({R, segment.slot, pass_grid, m.slots[segment.slot].pool_begin, entry});
-            if (program) {
+            auto* program = m.warm_pass.programs({R, segment.slot, pass_grid, m.slots[segment.slot].pool_begin, entry, dual_half_sum});
+            // Whole-pass capture bypasses the segment and head caches.
+            if (program && (!m.trellis || program->metadata.warmed)) {
                 launched = m.warm_pass.try_launch(*program, 0, st, [&] {
                     pass();
-                    program->metadata = snapshot();
+                    program->metadata.exit = snapshot();
                 }, [&] {
                     // Capture itself never opens a token.
                     m.native->begin_pass();
                     return true;
                 });
-                apply(launched ? program->metadata : entry);
+                apply(launched ? program->metadata.exit : entry);
                 if (!launched) {
                     post = {};
                     pending_sum = {};
@@ -2732,11 +2756,14 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     capture_at = -1;
                     shared_forked = x_a8 = q_a8 = kv_done = routes_ready = false;
                 }
+            } else if (program) {
+                warming = &program->metadata;
             }
         }
         if (!launched) {
             m.native->begin_pass();
             pass();
+            if (warming) warming->warmed = true;
         }
         m.native->retire_pass(R, launched);
         pass_lock.unlock();

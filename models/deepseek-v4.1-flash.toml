@@ -151,8 +151,8 @@ miss_trigger = 4
 
 # Launchers project these columns into the engine's native, gated registry.
 [presets]
-# FAST is the product default; the presets resolve the native granted cells, as the native CLI does for --profile fast.
-default = "fast"
+# TURBO is the product default (native HIP pair resolves TURBO; CUDA replica falls back to FAST via presets.turbo.cuda).
+default = "turbo"
 native_kv = "fp8 ring + fp4 compressed (model-defined)"
 
 [presets.exact]

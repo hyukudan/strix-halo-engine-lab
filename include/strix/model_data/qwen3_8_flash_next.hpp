@@ -234,7 +234,7 @@ inline constexpr std::int64_t ngram_vocab_divisor = 128;
 inline constexpr std::int64_t ngram_vocab_size_base = 20000000;
 } // namespace ple
 namespace presets {
-inline constexpr std::string_view default_ = "fast";
+inline constexpr std::string_view default_ = "turbo";
 namespace exact {
 inline constexpr std::string_view levers = "exact";
 } // namespace exact

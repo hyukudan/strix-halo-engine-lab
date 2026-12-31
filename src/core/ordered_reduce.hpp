@@ -22,6 +22,7 @@
 // The shuffle fallback does not establish wave64 support, including for CSR callers using scalarized wave_index.
 // CUDA: only the CSR wave scan below exists (warps are 32 lanes; __shfl_up_sync with the full mask, same sums).
 #if defined(__HIPCC__)
+#include "../../include/strix/hip_arch_caps.hpp"
 #include "../../include/strix/hip_wave32_dpp.hpp"
 
 #include <hip/hip_runtime.h>
@@ -131,7 +132,7 @@ __device__ __forceinline__ unsigned wave_inclusive_scan(unsigned x, unsigned lan
     }
     return x;
 #else
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && STRIX_HAS_DPP_ROW
     if constexpr (X::dpp) if (__builtin_amdgcn_wavefrontsize() == 32) {
         // row_shr:D (0x110 + D): lane l reads l - D inside its 16-lane row; the first D lanes of a row read old = 0.
         x += static_cast<unsigned>(__builtin_amdgcn_update_dpp(0, static_cast<int>(x), 0x111, 0xf, 0xf, false));

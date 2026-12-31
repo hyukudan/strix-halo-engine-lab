@@ -1098,7 +1098,8 @@ int run(int argc, char** argv) {
             (strix::q6p::kernels_enabled() ? 131072U : 0U) |
             (hr::tp_allreduce85_enabled(tp_fast) ? 262144U : 0U) |
             (dfly_tp_active ? 524288U : 0U) |
-            (hr::tp_ep2_enabled() ? 1048576U : 0U);  // both ranks agree on verify split head, engram TP shard, async/i8 format, timing, Q6P kernel gate, ar85, effective dfly TP shard, EP2, and pricing probe bypass
+            (hr::tp_ep2_enabled() ? 1048576U : 0U) |
+            (strix::hy4::hipbind::prime::ring_auto_width() ? 1ULL << 21U : 0ULL);  // both ranks agree on verify split head, engram TP shard, async/i8 format, timing, Q6P kernel gate, ar85, effective dfly TP shard, EP2, and pricing probe bypass
         const auto route_agreement = md::phase_route_fingerprint(prefill_route, phase_cost_text);
         agree_hy4_pair(*opened.host, static_cast<std::uint32_t>(tp_rank), pair_vote, profile.fingerprint(), pair_model_identity, o, prompt,
                        gen, repeat, route_agreement, flags, tp_trip_us, tp_rates, teacher);
@@ -1180,7 +1181,7 @@ int run(int argc, char** argv) {
         pair_prime.rows = o.prompt_rows;
         const std::uint32_t pw = fwd.window_rows(static_cast<std::uint32_t>(prompt.size()));
         if (placement_ring && prefill_route == "auto") {
-            prime_route = strix::pair::ring::admits(pw, pair_prime.rows) ? hpr::Route::ring : hpr::Route::one;
+            prime_route = strix::pair::ring::admits(pw, hpr::ring_width(pw, pair_prime.rows)) ? hpr::Route::ring : hpr::Route::one;
         } else {
             prime_route = hpr::route_for(fwd, prompt.size(), pair_prime);
         }

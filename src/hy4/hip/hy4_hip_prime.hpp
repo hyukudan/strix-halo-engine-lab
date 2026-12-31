@@ -6,6 +6,8 @@
 // anchor. Bits = the one-node prime at the same rows (each window runs the one-node kernels on the one-node inputs).
 // Only the Forward calls live here; the pipeline, ring, relayout and their win rule are the shared ones.
 #include "hy4/hip/hy4_hip_forward.hpp"
+#include "hy4/hip/hy4_hip_plan.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/dist/transport.hpp"
 #include "strix/pair/wire_mode.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
@@ -32,6 +34,17 @@
 #include <vector>
 
 namespace strix::hy4::hipbind::prime {
+
+[[nodiscard]] inline bool ring_auto_width() {
+    static const bool enabled = strix::envcfg::flag("STRIX_HY4_RING_AUTO_WIDTH", true);
+    return enabled;
+}
+
+[[nodiscard]] inline std::uint32_t ring_width(std::uint32_t prefix, std::uint32_t cap) {
+    return ring_auto_width() ? strix::pair::ring::pair_width(prefix, cap, kPromptRule.align,
+                                                             strix::pair::relayout::kStagePrimeMinRows)
+                             : cap;
+}
 
 // --prefill-route on a TP pair: the gather's transport, this rank, the pack identity and the prompt rows.
 struct PairPrime {
@@ -65,10 +78,9 @@ enum class Route { one, stages, ring };
     if (sp.route == "one") return Route::one;
     if (sp.route == "ring") return Route::ring;
     if (sp.route == "stages") return Route::stages;
-    std::uint64_t full = 0;
-    for (const auto& w : strix::pair::layers::windows(f.window_rows(static_cast<std::uint32_t>(prompt)), sp.rows))
-        full += w.rows == sp.rows ? 1U : 0U;
-    return strix::pair::relayout::stage_prime_wins(full, sp.rows) ? Route::ring : Route::one;
+    const auto prefix = f.window_rows(static_cast<std::uint32_t>(prompt));
+    const auto width = ring_width(prefix, sp.rows);
+    return width && strix::pair::relayout::stage_prime_wins(prefix / width, width) ? Route::ring : Route::one;
 }
 [[nodiscard]] inline const char* route_name(Route r) { return r == Route::ring ? "ring" : r == Route::stages ? "stages" : "one"; }
 
@@ -265,7 +277,7 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
     const unsigned rank = sp.rank;
     f.reset();
     const auto P = static_cast<std::uint32_t>(prompt.size());
-    const std::uint32_t Pw = f.window_rows(P), W = sp.rows;
+    const std::uint32_t Pw = f.window_rows(P), W = ring_width(Pw, sp.rows);
     const auto chunks = layers::windows(Pw, W);
     if (chunks.size() < 2U) throw std::invalid_argument("--prefill-route ring: the prompt needs two full windows of --prompt-rows");
     const std::size_t h = f.config().hidden;

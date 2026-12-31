@@ -11,6 +11,7 @@
 #include "ops/a8/a8_quant_device.hpp"  // shared A8 group (quantize_a8_kernel)
 #include "strix/ds41_scalar_codecs.hpp"
 
+#include <cstdio>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include "strix/levers.hpp"
@@ -1870,7 +1871,9 @@ void tp_down_rows(const RoutesProductView& view, const TpDownShape& s, hipStream
 }
 // The expert-TP down in the form above; false (nothing launched) when the flag is off or the shape is not 1152 wide.
 bool tp_down(const RoutesProductView& view, bool packed, hipStream_t stream) {
-    if (moe_kernel_tuning().tp_down <= 0 || view.width != tp_down_width) return false;
+    const auto& tuning = moe_kernel_tuning();
+    if (!expert_tp::admit_tp_down(tuning.tp_down, view.width, view.routes.max_rows, tuning.tp_down_max_rows))
+        return false;
     const auto s = tp_down_shape();
     if (mall_q2_nt_selected(WeightFormat::q2_k)) {
         if (packed) tp_down_rows<true, true>(view, s, stream);
@@ -1994,19 +1997,24 @@ void enqueue_resident_snapshot(ResidentRoutesView view, std::uint32_t count, std
 MoeKernelTuning& moe_kernel_tuning() {
     static MoeKernelTuning tuning = [] {
         MoeKernelTuning t;
-        const auto read = [](const char* name, int& form) {
-            if (const char* v = ::strix::envcfg::lookup_unrecorded(name); v && *v) form = std::atoi(v);
+        const auto parse_int = [](const char* v, int& form) {
+            if (v && *v) form = std::atoi(v);
         };
-        read("STRIX_DS41_MOE_ROUTED", t.routed);
-        read("STRIX_DS41_MOE_SHARED", t.shared);
-        read("STRIX_DS41_MOE_HEAD", t.head);
-        read("STRIX_DS41_MOE_PREFILL", t.prefill);
-        read("STRIX_DS41_EXPERT_SLOTS", t.slots);
-        read("STRIX_DS41_EXPERT_SLOTS_Y", t.slots_y);
-        read("STRIX_DS41_EXPERT_ROWS", t.rows);
-        read("STRIX_DS41_EXPERT_ROWS_FORM", t.rows_form);
-        read("STRIX_DS41_TP_DOWN", t.tp_down);
-        read("STRIX_DS41_TP_DOWN_FORM", t.tp_down_form);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_MOE_ROUTED"), t.routed);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_MOE_SHARED"), t.shared);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_MOE_HEAD"), t.head);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_MOE_PREFILL"), t.prefill);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_EXPERT_SLOTS"), t.slots);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_EXPERT_SLOTS_Y"), t.slots_y);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_EXPERT_ROWS"), t.rows);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_EXPERT_ROWS_FORM"), t.rows_form);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_TP_DOWN"), t.tp_down);
+        parse_int(::strix::envcfg::lookup_unrecorded("STRIX_DS41_TP_DOWN_FORM"), t.tp_down_form);
+        t.tp_down_max_rows = ::strix::envcfg::number<std::uint32_t>("STRIX_DS41_TP_DOWN_MAX_ROWS", 0U, 0U,
+                                                                    route_entry_max_rows);
+        if (t.tp_down_max_rows != 0U)
+            std::fprintf(stderr, "ds41 TP down: enabled=%d width=%u max_rows=%u\n",
+                         t.tp_down > 0, expert_tp::half, t.tp_down_max_rows);
         return t;
     }();
     return tuning;
@@ -2239,10 +2247,23 @@ bool enqueue_router_routes(const RouterView& view, const BuildRoutesView& routes
     enqueue_router_impl(view, stream, &routes);
     return true;
 }
-void enqueue_half_sum(const HalfSumView& view, void* stream) {
+static void validate_half_sum(const HalfSumView& view) {
     if (!view.raw || !view.weights || !view.order || !view.low_counts || !view.out || view.rows == 0U || view.top_k == 0U ||
         view.hidden == 0U || view.half > 1U)
         throw std::invalid_argument("ds41 half sum view is inconsistent");
+}
+void enqueue_half_sum_dual(const HalfSumView& low, float* high, void* stream) {
+    validate_half_sum(low);
+    if (low.half != 0U || !high || high == low.out)
+        throw std::invalid_argument("ds41 dual half sum requires a low view and separate high output");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(moe_core::half_sum_dual_kernel<>),
+                         moe_core::half_sum_dual_grid(low.hidden, low.rows), dim3(moe_core::half_sum_dual_threads), 0,
+                         static_cast<hipStream_t>(stream), low.raw, low.weights, low.order, low.low_counts,
+                         low.top_k, low.hidden, low.out, high);
+    check(hipGetLastError(), "dual half sum launch");
+}
+void enqueue_half_sum(const HalfSumView& view, void* stream) {
+    validate_half_sum(view);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, half_sum_kernel, dim3((view.hidden + 255U) / 256U, view.rows), dim3(256), 0, static_cast<hipStream_t>(stream), view);
     check(hipGetLastError(), "half sum launch");
 }

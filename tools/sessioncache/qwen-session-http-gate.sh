@@ -7,6 +7,12 @@
 # 5/6/7: preserved baseline / candidate OFF / candidate ON unnamed identity (one GPU turn each).
 # BASE_BIN is required in every phase. PASS is withheld until phase 7.
 set -euo pipefail
+# Independent chat regressions on already running routes (no phase receipts).
+# bash GATE chat --dry-run [--image PNG] or chat --cold URL --warm URL [--image PNG]
+if [[ ${1:-} == chat ]]; then
+  shift
+  exec python3 -B "$(dirname -- "${BASH_SOURCE[0]}")/chat_reuse.py" "$@"
+fi
 export SESSION_GATE_HELPERS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if (( $# < 6 )); then
   echo "usage: $0 {1|2|3|4|5|6|7} BIN MODEL P_IDS S_IDS OUT [-- COMMON_FLAGS...]" >&2

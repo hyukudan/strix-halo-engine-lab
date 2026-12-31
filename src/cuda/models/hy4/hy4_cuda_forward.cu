@@ -527,6 +527,7 @@ struct Hy4CudaForward::Impl {
     bool timing = false;
     bool graphs_enabled = true;
     bool whole_graphs_enabled = true;
+    bool short_mla_buckets = false;
     bool mma1_r2_enabled = true;
     bool dfly_lm_head_mma1_enabled = true;
     bool r1_dp4a_enabled = false;
@@ -534,6 +535,7 @@ struct Hy4CudaForward::Impl {
     bool q8_split_pack_enabled = true;
     bool q8_split_multi_enabled = true;
     bool a8_producer_fusion_enabled = true;
+    bool fuse_vb_a8 = false;
     bool int4_raw_bf16_enabled = false;
     ::strix::exec::PrefillOperandPolicy configured_prefill_policy{};
     ::strix::exec::PrefillOperandPolicy prefill_policy{};
@@ -569,7 +571,7 @@ struct Hy4CudaForward::Impl {
     // or 1 single graph when Engram is inactive; rollback: STRIX_HY4_CUDA_WHOLE_GRAPHS=0).
     struct WholeSpanGraphKey {
         std::uint32_t R = 0U;
-        std::uint32_t kv_bucket = 0U;   // 0: sparse, 1: dense <=512, 2: dense <=2048
+        std::uint32_t kv_bucket = 0U;   // 0: sparse, otherwise captured dense KV bound
         std::uint8_t head_mode = 0U;    // 0: none, 1: head_last, 2: head_all
         std::uint8_t engram_bank = 0U;  // double-buffered h_engram_stage bank (0 or 1)
         bool use_mma = false;
@@ -766,6 +768,7 @@ struct Hy4CudaForward::Impl {
         // 2. Allocate KV + indexer caches and workspace buffers FIRST so Engram PR-3 RAM sizing sees final RSS.
         graphs_enabled = opts.enable_cuda_graphs && ::strix::envcfg::flag("STRIX_HY4_CUDA_GRAPHS", true);
         whole_graphs_enabled = graphs_enabled && ::strix::envcfg::flag("STRIX_HY4_CUDA_WHOLE_GRAPHS", true);
+        short_mla_buckets = ::strix::envcfg::flag("STRIX_HY4_CUDA_SHORT_MLA_BUCKETS", false);
         const bool env_mma1_r2 = ::strix::envcfg::flag("STRIX_HY4_CUDA_MMA1_R2", true);
         mma1_r2_enabled = opts.q8_prefill_mma1 && env_mma1_r2;
         dfly_lm_head_mma1_enabled = opts.dfly_lm_head_mma1 && env_mma1_r2;
@@ -773,6 +776,7 @@ struct Hy4CudaForward::Impl {
         fused_hc_expand_enabled = ::strix::envcfg::flag("STRIX_HY4_FUSED_HC_EXPAND", true);
         q8_split_pack_enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_Q8_SPLIT_PACK", true);
         q8_split_multi_enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_Q8_SPLIT_MULTI", true);
+        fuse_vb_a8 = ::strix::envcfg::strict_flag("STRIX_HY4_CUDA_FUSE_VB_A8", false);
         a8_producer_fusion_enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_A8_PRODUCER_FUSE", true);
         // Promote BF16 MoE rawdots under FAST/TURBO tall-prefill IMMA (cos ~ 0.999993 vs F32 rawdots;
         // rollback via STRIX_CUDA_INT4_RAW_BF16=0; EXACT keeps default false).
@@ -2802,10 +2806,11 @@ struct Hy4CudaForward::Impl {
         }
     }
 
-    void q8_imma_project(const std::uint8_t* q8_w, const float* bias, std::uint32_t total_out, std::uint32_t width,
+    // Returns true only when the gated A8 epilogue replaced the float store.
+    bool q8_imma_project(const std::uint8_t* q8_w, const float* bias, std::uint32_t total_out, std::uint32_t width,
                          std::uint32_t per_group, std::int8_t* codes, float* deltas,
                          std::uint32_t R, std::uint32_t x_stride, float* y, std::uint32_t out_stride,
-                         bool round_bf16) {
+                         bool round_bf16, q8a8::SigmoidGateA8 gated = {}) {
         if (!q8_split_cache.empty() && (width % 64U) == 0U &&
             ((reinterpret_cast<std::uintptr_t>(codes) & 15U) == 0U) &&
             (per_group == total_out || ((per_group % 64U) == 0U && (total_out % per_group) == 0U))) {
@@ -2822,11 +2827,12 @@ struct Hy4CudaForward::Impl {
                 sd.deltas = deltas;
                 sd.rows = R;
                 sd.x_stride = x_stride;
-                sd.out = y;
+                sd.gate_a8 = gated;
+                sd.out = gated.gate ? nullptr : y;
                 sd.out_stride = out_stride;
                 sd.round_bf16 = round_bf16;
                 check_cuda(q8a8::launch_q8_0_split_a8_gemm_prefill(sd, stream), "prefill q8_0_split_a8_gemm");
-                return;
+                return gated.gate != nullptr;
             }
         }
         const auto dispatch = ::strix::exec::select_q8_a8_imma_dispatch(
@@ -2851,7 +2857,7 @@ struct Hy4CudaForward::Impl {
             gd.out_stride = out_stride;
             gd.round_bf16 = round_bf16;
             check_cuda(q8a8::launch_q8_0_a8_gemm_prefill(gd, stream), "prefill q8_0_a8_gemm64");
-            return;
+            return false;
         }
         q8a8::enqueue_q8_tiled_repack(q8_w, d_q8_tiled_codes, d_q8_tiled_scales, total_out, width, stream);
         q8a8::Q8A8View v{};
@@ -2886,6 +2892,7 @@ struct Hy4CudaForward::Impl {
         if (round_bf16 || bias != nullptr) {
             check_cuda(mla::enqueue_bf16_round_bias(y, bias, R, total_out, stream), "prefill imma bf16_round_bias");
         }
+        return false;
     }
 
     [[nodiscard]] bool can_prefill_linear_a8(std::uint32_t R, std::uint32_t in_cols) const noexcept {
@@ -2984,7 +2991,8 @@ struct Hy4CudaForward::Impl {
     bool linear_q8_single(const DeviceTensor* tw, const float* x, float* y,
                           std::uint32_t in_cols, std::uint32_t out_rows, std::uint32_t R,
                           bool round_bf16, const float* bias = nullptr,
-                          bool x_a8_ready = false, std::size_t a8_row_offset = 0U) {
+                          bool x_a8_ready = false, std::size_t a8_row_offset = 0U,
+                          q8a8::SigmoidGateA8 gated = {}) {
         if (nvfp4_decode && tw->nvfp4_data) {
             check_cuda(cc::nvfp4_dense_rows(compact_weight(tw, in_cols, out_rows), x, y, R, nullptr, stream),
                        "Hy4 NVFP4 dense");
@@ -2996,8 +3004,8 @@ struct Hy4CudaForward::Impl {
             if (d_pf_a8_codes != nullptr && d_q8_tiled_codes != nullptr &&
                 ::strix::exec::admit_q8_a8_imma_linear(
                     active_prefill_decision, R, in_cols, out_rows, pf_a8_max_elems, q8_tiled_max_elems)) {
-                std::int8_t* c_ptr = d_pf_a8_codes;
-                float* d_ptr = d_pf_a8_deltas;
+                std::int8_t* c_ptr = gated.codes ? gated.codes : d_pf_a8_codes;
+                float* d_ptr = gated.deltas ? gated.deltas : d_pf_a8_deltas;
                 if (x_a8_ready) {
                     c_ptr += a8_row_offset * static_cast<std::size_t>(in_cols);
                     d_ptr += a8_row_offset * static_cast<std::size_t>(in_cols / 32U);
@@ -3217,12 +3225,13 @@ struct Hy4CudaForward::Impl {
         return false;
     }
 
-    void head_q8_linear(const DeviceTensor* tw, const float* x, float* y,
+    // Returns true only when the gated A8 epilogue replaced the float store.
+    bool head_q8_linear(const DeviceTensor* tw, const float* x, float* y,
                         std::uint32_t R, std::uint32_t heads,
                         std::uint32_t head_in, std::uint32_t head_out,
                         std::uint32_t x_row_stride, std::uint32_t x_head_stride,
                         std::uint32_t y_row_stride, std::uint32_t y_head_stride,
-                        bool round_bf16, const char* what, bool x_a8_ready = false) {
+                        bool round_bf16, const char* what, bool x_a8_ready = false, q8a8::SigmoidGateA8 gated = {}) {
         if (d_pf_a8_codes != nullptr && d_q8_tiled_codes != nullptr &&
             x_row_stride == heads * x_head_stride && y_head_stride == head_out &&
             y_row_stride == heads * head_out &&
@@ -3233,9 +3242,8 @@ struct Hy4CudaForward::Impl {
                                                     d_pf_a8_codes, d_pf_a8_deltas, nullptr, head_in, stream),
                            "prefill head quantize_a8");
             }
-            q8_imma_project(static_cast<const std::uint8_t*>(tw->data), nullptr, heads * head_out, head_in, head_out,
-                            d_pf_a8_codes, d_pf_a8_deltas, R, heads * head_in, y, heads * head_out, round_bf16);
-            return;
+            return q8_imma_project(static_cast<const std::uint8_t*>(tw->data), nullptr, heads * head_out, head_in, head_out,
+                            d_pf_a8_codes, d_pf_a8_deltas, R, heads * head_in, y, heads * head_out, round_bf16, gated);
         }
         if (R == 1U && r1_dp4a_enabled && (head_in % 32U == 0U) &&
             std::size_t{heads} * head_in <= a8_max_elems && y_head_stride == head_out) {
@@ -3261,13 +3269,14 @@ struct Hy4CudaForward::Impl {
             if (round_bf16) {
                 check_cuda(mla::enqueue_bf16_round_bias(y, nullptr, 1U, heads * head_out, stream), "r1 head bf16_round");
             }
-            return;
+            return false;
         }
         check_cuda(mla::enqueue_head_q8_linear_f32(
                        static_cast<const std::uint8_t*>(tw->data), x, y,
                        R, heads, head_in, head_out, x_row_stride, x_head_stride,
                        y_row_stride, y_head_stride, round_bf16, stream),
                    what);
+        return false;
     }
 
     // ---- Stage runners ---------------------------------------------------------------------------------------------
@@ -3496,20 +3505,29 @@ struct Hy4CudaForward::Impl {
         const std::uint32_t kl = cfg.kv_lora;
         const std::uint32_t vd = cfg.v_head;
         const auto t_vb0 = (active_tm != nullptr) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        head_q8_linear(lw.attn_v_b, o_lat, o, R, H, kl, vd, H * kl, kl, H * vd, vd, true, "attn_v_b expand",
-                       o_lat_a8_ready);
+        const bool o_a8 = a8_producer_fusion_enabled && can_prefill_linear_q8_single(lw.attn_output, R, H * vd, cfg.hidden);
+        q8a8::SigmoidGateA8 gated{};
+        if (fuse_vb_a8 && o_a8 && R > 16U && vd % 32U == 0U) {
+            // V_b still reads d_pf_a8. Reuse its dead float output for disjoint packed codes and scales.
+            auto* codes = reinterpret_cast<std::int8_t*>(o);
+            gated = {gate, codes, reinterpret_cast<float*>(codes + std::size_t{R} * H * vd)};
+        }
+        const bool fused = head_q8_linear(lw.attn_v_b, o_lat, o, R, H, kl, vd, H * kl, kl, H * vd, vd,
+                                          true, "attn_v_b expand", o_lat_a8_ready, gated);
         if (active_tm != nullptr) {
             check_cuda(cudaStreamSynchronize(stream), "attn_v_b timing sync");
             active_tm->attn_head_q8 +=
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vb0).count();
         }
         const auto t_op0 = (active_tm != nullptr) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const bool o_a8 = a8_producer_fusion_enabled && can_prefill_linear_q8_single(lw.attn_output, R, H * vd, cfg.hidden);
-        check_cuda(mla::enqueue_sigmoid_gate_bf16(
-                       o, gate, o_a8 ? nullptr : o, std::size_t{R} * H * vd, stream,
-                       o_a8 ? d_pf_a8_codes : nullptr, o_a8 ? d_pf_a8_deltas : nullptr),
-                   "attn sigmoid gate");
-        linear_q8_single(lw.attn_output, o, f, H * vd, cfg.hidden, R, true, nullptr, o_a8);
+        if (!fused) {
+            check_cuda(mla::enqueue_sigmoid_gate_bf16(
+                           o, gate, o_a8 ? nullptr : o, std::size_t{R} * H * vd, stream,
+                           o_a8 ? d_pf_a8_codes : nullptr, o_a8 ? d_pf_a8_deltas : nullptr),
+                       "attn sigmoid gate");
+        }
+        linear_q8_single(lw.attn_output, o, f, H * vd, cfg.hidden, R, true, nullptr, o_a8, 0U,
+                         fused ? gated : q8a8::SigmoidGateA8{});
         check_cuda(mla::enqueue_rmsnorm_bf16_double(
                        f, cfg.hidden, static_cast<const float*>(lw.post_attention_norm->data),
                        f, cfg.hidden, R, cfg.hidden, cfg.rms_eps, stream),
@@ -3562,7 +3580,7 @@ struct Hy4CudaForward::Impl {
                            "router dense_big_split");
                 check_cuda(cc::dense_big_gemm(router_w, b_act, rlog, nullptr, cc::BigEpi::none, stream, big_ctx),
                            "router dense_big_gemm");
-            } else if (!(router_w.format == cc::WeightFormat::bf16 && R >= 2U && R <= i4::kMaxUnionRows &&
+            } else if (!(router_w.format == cc::WeightFormat::bf16 && R <= i4::kMaxUnionRows &&
                          ::strix::serve::router_rows_split_enabled()) &&
                        R >= active_mma_min_rows && opts.q8_prefill_mma1) {
                 dense_rows_batched(router_w, xn, rlog, R, cc::DenseArith::mma1, "router dense_rows mma1");
@@ -4227,11 +4245,31 @@ struct Hy4CudaForward::Impl {
         }
     }
 
+    enum class VerifyWarmup { none, split, staged };
+
+    // Constructor only. Exercise the normal capture, first launch and sync on the
+    // initial dense bucket. Other buckets stay lazy until their KV prefix exists.
+    void prewarm_verify_graphs() {
+        const auto limit = std::min({max_rows, max_head_rows, opts.context, i4::kMaxUnionRows});
+        const std::uint32_t token = cfg.pad_token == 0U ? 1U : 0U;
+        if (token >= cfg.vocab) return;
+        auto& tokens = slot_tokens[0];
+        for (std::uint32_t rows = 1U; rows <= limit; ++rows) {
+            tokens.assign(rows, token);
+            run_chunk(0U, tokens, 0U, true, false, false, true, {}, VerifyWarmup::split);
+            if (async_engram.worker.joinable() && !engram_span_starts.empty()) {
+                run_chunk(0U, tokens, 0U, true, false, false, true, {}, VerifyWarmup::staged);
+            }
+        }
+        last_time = {};
+    }
+
     // Executes R tokens starting at pos0 on `slot` through all active trunk layers, optionally running the LM head
     // on either all R rows (head_all = true) or just the last row R-1 (head_last = true).
     void run_chunk(std::uint32_t slot, std::span<const std::uint32_t> chunk, std::uint32_t pos0,
                    bool head_all, bool head_last, bool copy_logits_to_host, bool speculative,
-                   std::span<const std::uint32_t> next_chunk_lookahead = {}) {
+                   std::span<const std::uint32_t> next_chunk_lookahead = {},
+                   VerifyWarmup warmup = VerifyWarmup::none) {
         validate_chunk(chunk, pos0);
         const auto R = static_cast<std::uint32_t>(chunk.size());
         if (head_all && R > max_head_rows) {
@@ -4282,9 +4320,13 @@ struct Hy4CudaForward::Impl {
             const bool engram_on =
                 async_engram.worker.joinable() && async_engram.active && !engram_span_starts.empty();
             const bool sparse_mode = all_sparse;
-            const bool short_dense = !sparse_mode && pos0 + R <= 512U;
-            const std::uint32_t kv_bucket = sparse_mode ? 0U : (short_dense ? 1U : 2U);
-            const std::uint32_t dense_split_max_kv = short_dense ? 512U : 2048U;
+            const std::uint32_t end_kv = pos0 + R;
+            std::uint32_t dense_split_max_kv = 2048U;
+            if (!sparse_mode && end_kv <= 512U) {
+                // Round the last row's prefix up to a pair of 64-key splits.
+                dense_split_max_kv = short_mla_buckets ? ((end_kv + 127U) / 128U) * 128U : 512U;
+            }
+            const std::uint32_t kv_bucket = sparse_mode ? 0U : dense_split_max_kv;
 
             const bool use_screened_q8 = want_head && !copy_logits_to_host && screened_q8 && screened_q8->usable() &&
                                          head_rows <= screened_q8->max_lanes();
@@ -4296,12 +4338,20 @@ struct Hy4CudaForward::Impl {
             const bool capture_dfly_hidden = want_head && !head_all && df.on;
             const std::uint8_t head_mode = !want_head ? 0U : ((head_all || R == 1U) ? 2U : 1U);
 
-            // Only join an already completed job. A cold read must overlap the earlier spans.
+            // Only join an already completed job (R=1..8). A cold read must overlap the earlier spans.
             bool all_staged = false;
-            if (engram_on && R == 1U) {
-                std::lock_guard<std::mutex> lk(async_engram.mu);
-                all_staged = !async_engram.busy && !async_engram.error &&
+            if (engram_on && R >= 1U && R <= i4::kMaxUnionRows && active_engram_ordinals > 0U) {
+                std::unique_lock<std::mutex> lk(async_engram.mu);
+                if (warmup == VerifyWarmup::staged) {
+                    async_engram.cv_done.wait(lk, [&] { return !async_engram.busy; });
+                }
+                all_staged = warmup != VerifyWarmup::split && !async_engram.busy && !async_engram.error &&
+                             async_engram.job.R == R &&
+                             (async_engram.job.stage_bank % kEngramStageBanks) == (cur_engram_bank % kEngramStageBanks) &&
                              async_engram.ready[active_engram_ordinals - 1U];
+                for (std::uint32_t ord = 0U; all_staged && ord < active_engram_ordinals; ++ord) {
+                    all_staged = async_engram.ready[ord];
+                }
             }
             if (all_staged) wait_engram_h2d_on_stream(cur_engram_bank, active_engram_ordinals - 1U);
             auto* wg = whole_trunk_graphs.find_or_create(WholeSpanGraphKey{
@@ -4882,7 +4932,12 @@ struct Hy4CudaForward::Impl {
 
 // ---- Public API ----------------------------------------------------------------------------------------------------
 
-Hy4CudaForward::Hy4CudaForward(const ForwardOptions& options) : impl_(std::make_unique<Impl>(options)) {}
+Hy4CudaForward::Hy4CudaForward(const ForwardOptions& options) : impl_(std::make_unique<Impl>(options)) {
+    if (impl_->whole_graphs_enabled && !impl_->timing && ::strix::envcfg::flag("STRIX_HY4_CUDA_PREWARM_VERIFY_GRAPHS", true)) {
+        impl_->prewarm_verify_graphs();
+        reset();
+    }
+}
 Hy4CudaForward::~Hy4CudaForward() = default;
 
 void Hy4CudaForward::reset() noexcept {

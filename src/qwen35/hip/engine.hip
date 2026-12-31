@@ -1,4 +1,6 @@
 #include "engine_impl.hpp"
+#include "strix/profile/decline.hpp"
+#include <iostream>
 
 #include "../../attn_core/dense_decode_flash.hpp"
 #include "../../attn_core/cache_shadow.hpp"
@@ -600,6 +602,7 @@ void HipEngine::Impl::load(const std::string& path) {
     if (own_begin >= own_end || own_end > cfg.layers) throw std::invalid_argument("owned layer range must be 0 <= begin < end <= layers");
     stage_begin = own_begin; stage_end = own_end;
     HK(hipStreamCreate(&stream));
+    probe_hw_queues_if_enabled(stream);
     if (own_begin == 0U) embd = loader.load("token_embd");
     if (own_end == cfg.layers) { onorm = loader.load("output_norm"); head = loader.load("output"); }
     L.assign(cfg.layers, Layer{});
@@ -710,6 +713,11 @@ void HipEngine::Impl::load(const std::string& path) {
             std::printf("prefill windows: %u -> %u rows (EXACT wide windows need IU4 dense projections; a format %u tensor is loaded)\n",
                         requested, opt.prefill_rows, other->fmt);
     }
+    int graph_device = 0;
+    hipDeviceProp_t graph_props{};
+    HK(hipGetDevice(&graph_device));
+    HK(hipGetDeviceProperties(&graph_props, graph_device));
+    graph_arch = graph_props.gcnArchName;
     const unsigned RS = scratch_rows();
     // Captured FFN stages own addresses into this allocation and the layer
     // weights from the same load. Slot growth only replaces sequence state.
@@ -730,11 +738,7 @@ void HipEngine::Impl::load(const std::string& path) {
         alloc0(&wide.xt, core::f16_dense_tall::x16_bytes(RS, unsigned(maxin)));
         const auto allocation = ::strix::qwen::prefill_lowbit::from_environment(opt.prefill_allocation);
         if (allocation) {
-            int device = 0;
-            hipDeviceProp_t props{};
-            HK(hipGetDevice(&device));
-            HK(hipGetDeviceProperties(&props, device));
-            const auto caps = lowprec::capabilities(lowprec::device_for_gfx(props.gcnArchName));
+            const auto caps = lowprec::capabilities(lowprec::device_for_gfx(graph_arch));
             if (caps.family == lowprec::InstructionFamily::rdna_wmma && caps.supports(lowprec::MatrixClass::iu4))
                 load_a4(RS, unsigned(maxin), allocation);
         } else if (a4w4_on()) {
@@ -762,8 +766,58 @@ void HipEngine::Impl::load(const std::string& path) {
     pick.init();
     // Screened LM head: bit-exact (EXACT) Q8_0 identity-transform binding for greedy decode
     // (default-on; STRIX_QWEN_SCREENED_LM_HEAD=0 or STRIX_SCREENED_HEAD=0 disables).
-    if (own_end == cfg.layers && head.fmt == 8U && !tp.slots &&
-        strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD", true) && core::screened_head_plan::enabled()) {
+    if (own_end == cfg.layers) {
+        const auto* legacy = strix::envcfg::text("STRIX_QWEN_SCREEN_HEAD_4BIT");
+        if (legacy && std::string_view(legacy) == "1")
+            std::fprintf(stderr, "STRIX_QWEN_SCREEN_HEAD_4BIT=1 ignored: 4-bit plane dispatch is not bound in Qwen3.5 HIP\n");
+    }
+    const bool screen_requested = own_end == cfg.layers &&
+        strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD", true) && core::screened_head_plan::enabled();
+    const bool rot_requested = own_end == cfg.layers && qwen35::Qwen35RotHead::enabled();
+    if (rot_requested) {
+        qwen35::Qwen35RotHead::require_profile(opt.profile);
+        if (!screen_requested) {
+            std::fprintf(stderr, "STRIX_QWEN_SCREEN_HEAD_ROT=1 ignored: screened head disabled\n");
+        } else if (!qwen35::Qwen35RotHead::admits_device(
+                       true, opt.profile, own_end == cfg.layers, tp.slots != nullptr,
+                       head.fmt, H, V, head.bytes, graph_arch, graph_props.warpSize)) {
+            strix::profile::record_decline({"STRIX_QWEN_SCREEN_HEAD_ROT", "1", "0",
+                strix::profile::DeclineOrigin::load, graph_arch,
+                "requires TURBO, gfx1151 wave32 and a supported single-rank IU4 head"}, std::cerr);
+            std::fprintf(stderr,
+                         "STRIX_QWEN_SCREEN_HEAD_ROT declined: requires TURBO, gfx1151 wave32, single-rank IU4 %ux%u "
+                         "(got profile=%s arch=%s warp=%d fmt=%u %ux%u bytes=%zu)\n",
+                         qwen35::Qwen35RotHead::vocab, qwen35::Qwen35RotHead::width,
+                         strix::profile::name(opt.profile),
+                         graph_arch.c_str(), graph_props.warpSize, unsigned(head.fmt), V, H, head.bytes);
+        } else {
+            namespace rot = core::screen_head_rot;
+            auto rs = std::make_unique<RotScreen>();
+            rs->sigma = qwen35::Qwen35RotHead::configured_sigma();
+            rs->head.w = head.data;
+            alloc0(&rs->index, sizeof(*rs->index));
+            alloc0(&rs->workspace, sizeof(*rs->workspace));
+            alloc0(&rs->part_val, qwen35::Qwen35RotHead::max_rows * rot::partials * sizeof(float));
+            alloc0(&rs->part_id, qwen35::Qwen35RotHead::max_rows * rot::partials * sizeof(unsigned));
+            alloc0(&rs->bad, sizeof(unsigned));
+            HK(rot::build(rs->index, rs->head, stream));
+            rot_screen = std::move(rs);
+            if (!opt.quiet)
+                std::printf("screened-head: rotated-sign-v1 IU4 opt-in statistical %.2f sigma, "
+                            "%u rows x %u, %u-bit prefix (%.1f MiB scan), fallback > %u rows\n",
+                            double(rot_screen->sigma), V, H, qwen35::Qwen35RotHead::prefix,
+                            double(qwen35::Qwen35RotHead::prefix_scan_bytes) / double(1U << 20),
+                            rot::limit);
+        }
+    }
+    if (screen_requested && head.fmt != 8U && !rot_screen) {
+        strix::profile::record_decline({"STRIX_QWEN_SCREENED_LM_HEAD", "screened", "full",
+            strix::profile::DeclineOrigin::load, "fmt=" + std::to_string(unsigned(head.fmt)),
+            "only Q8_0 supported"}, std::cerr);
+        std::fprintf(stderr, "STRIX_QWEN_SCREENED_LM_HEAD declined: %s (fmt=%u) requires full head, only Q8_0 supported\n",
+                     head.fmt == kIu4Fmt ? "IU4" : "non-Q8_0", unsigned(head.fmt));
+    }
+    if (screen_requested && head.fmt == 8U && !tp.slots) {
         const unsigned lanes = std::min(std::max(kMaxRows, opt.packed_rows), core::screened_head_plan::kMaxLanes);
         screen.emplace(head.data, head.row_bytes, V, H, 0.0F, stream, core::screened_head_plan::kQ8PlaneBits, lanes);
         if (screen->usable()) {
@@ -1106,6 +1160,10 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     tp.qkv_channels = std::move(qkv_s);
     tp.value_heads = vh;
     slice_tp_state();
+    if (rot_screen) {
+        HK(hipStreamSynchronize(stream));
+        rot_screen.reset();
+    }
     tp.on = true;
     char buf[768];
     std::snprintf(buf, sizeof buf,
@@ -1615,6 +1673,10 @@ void HipEngine::begin_tp_decode() {
     p_->tp.on = true;
 }
 bool HipEngine::tp_on() const { return p_->tp.on; }
+std::optional<float> HipEngine::screen_head_rot_sigma() const {
+    if (!p_->rot_screen) return std::nullopt;
+    return p_->rot_screen->sigma;
+}
 std::string HipEngine::tp_receipt() const { return p_->tp.receipt; }
 void HipEngine::sync() const { HK(hipStreamSynchronize(p_->stream)); }
 

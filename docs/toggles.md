@@ -163,6 +163,7 @@ The tables below list the curated flags. The full list of environment variables 
 | `--no-prefix-cache`, `--no-prefix-disk`, `--prefix-cache-mb`, `--prefix-cache-dir` | deepseek serve | on | Prefix cache in RAM and on disk. | Smaller `--prefix-cache-mb` with less memory; move `--prefix-cache-dir` to fast storage. |
 | `--prefix-cache-ceiling-mb` | deepseek serve | 1024 MiB or `--prefix-cache-mb` | Host cache all servers of one user on a host may reserve; a request that does not fit fails at startup. | Raise it when two ranks share one host (at least twice `--prefix-cache-mb`). |
 | `--capacity`, `--slots` | minimax / deepseek serve | per model | Context per slot and number of slots. | Fewer slots or less capacity with less memory. |
+| `STRIX_DS41_COPY15=1` | DeepSeek V4.1 cohort | off | Try up to 15 history tokens before DSpark in eligible greedy context-draft rounds. The target verifies every proposal. | Unset or set to `0` to restore the usual copy selector. |
 | `--prefill-rows auto\|N` | deepseek serve | `auto` | Prefill piece size that fits both ranks after weights and drafter. | Set `N` when auto refuses, or to trade memory for prefill speed. |
 
 ### Prefill
@@ -281,6 +282,201 @@ Environment variables whose names contain `TRACE`, `DUMP`, `DEBUG`, `LOG`, `PROB
 | `STRIX_DS41_PREFILL_FP16_DENSE` | OFF | Dense FP16 prefill when the hipBLASLt backend is available. | GPUs with fast FP16 matrix cores. |
 | `STRIX_DPP_REDUCE` | OFF | Exact DPP exchanges in guarded Qwen reductions. | Try ON on RDNA GPUs with DPP; leave OFF elsewhere. |
 | `STRIX_MINIMAX_GU4_SCALAR` | ON | Exact MiniMax gu4 MoE expert addressing. OFF builds the former reader. | - |
+
+## NemoChonk Nano GGUF
+
+The Nano GGUF CLI and HIP HTTP server default to `--profile turbo`. Use
+`--profile fast` to retain the previous HTTP tier. Only HIP gfx1151 wave32
+enables both of these switches automatically in TURBO. EXACT and FAST
+defaults are unchanged for both switches.
+
+- `STRIX_NANO_T16_Q8_1=0` disables dense IU4 Q8_1 for ordinary 16-row decode.
+- `STRIX_NANO_MULTI_Q8_1=0` disables shared activation packing for eligible
+  IU4 GDP, attention and MoE projections at widths 8 and 16 or masked decode.
+
+Restart after changing either switch. Set both to `0` to disable both paths.
+
+`STRIX_NANO_GDP_PANEL_EPI=1` fuses the HIP GDP6 conv1d, SiLU and Q/K L2
+normalization directly into the Q/K/V IU4A4 GEMM epilogue (`TileRows=32`,
+followed by `fix_prefix<32, false, X>`), eliminating intermediate Q/K/V
+writes/reads and the standalone `packed_panel` launch. Off by default and
+rejected by the exact profile. Requires fast or turbo with
+`STRIX_NANO_DENSE_IU4A4=1`, `STRIX_NANO_GDP6_EPILOGUE=1`,
+`STRIX_NANO_GDP_DIRECT_PF=1` and
+`STRIX_NANO_GDP_QKV_FP16 == STRIX_NANO_GDP_XCONV_FP16`. Un-normalized Q/K SiLU
+values stay in FP32 registers across the wave-pair reduction and are converted
+once on store; V is bitwise identical when `QKV_FP16 == XCONV_FP16`, while Q/K
+can differ by ~1 ULP from `packed_panel`'s single-wave 4-way FMA order.
+
+`STRIX_NANO_GDP_QKV_FP16=1` rounds the three separate HIP A4 projections to
+FP16 in existing Q/K/V scratch before the GDP6 panel reads them. Off by default.
+Requires fast or turbo with `STRIX_NANO_DENSE_IU4A4=1`,
+`STRIX_NANO_GDP6_EPILOGUE=1` and `STRIX_NANO_GDP_DIRECT_PF=1`.
+Other projection paths and ineligible calls retain their existing layouts.
+Convolution output precision is independent. Quality gate not run.
+
+`STRIX_NANO_GDP_XCONV_FP16=1` stores the HIP GDP6 convolution output in
+FP16 for direct prefill. This experimental switch defaults to off and
+is rejected by the exact profile. It requires `STRIX_NANO_GDP6_EPILOGUE=1`
+and `STRIX_NANO_GDP_DIRECT_PF=1`. Calls ineligible for either path keep
+FP32 storage. The existing scratch allocation is reused.
+
+`STRIX_NANO_GDP_DIRECT_PF_FULL_HEAD=1` selects one 256-thread block per
+head when HIP direct GDP prefill is active. It shares Q/K across all 64
+values. Experimental and off by default pending native parity and timing.
+
+With `STRIX_NANO_DENSE_IU4A4=1`, two independent HIP load options default off.
+`STRIX_NANO_A4_FROM_BF16=1` builds rotated images directly from BF16 with
+`mse_s16` before IU4 conversion, including paired gates and GDP6. This
+increases load time and peak memory. The default uses IU4 G64 with `amax`.
+`STRIX_NANO_A4_SKIP_ROUTER=1` leaves MoE routers on W4A16 during prefill.
+
+`STRIX_NANO_GDP_BETA_ALPHA_A4=1` enables an experimental 96-row HIP A4
+projection for 24-head GDP prefill. It defaults off and requires fast or
+turbo with `STRIX_NANO_DENSE_IU4A4=1` and `--dense-fmt iu4`. On a dense A4
+activation cache hit, the GEMM writes compact beta and alpha outputs.
+Fused GDP6 paths take precedence. Projection timing charges both to beta.
+
+`STRIX_NANO_GDP6_SINGLE_A4=1` opts into experimental HIP GDP prefill with
+`STRIX_NANO_DENSE_IU4A4=1`. Restart to build one additional 18,528-row image
+per eligible layer. This requires 24 local heads, six projections of the selected type
+and an input width divisible by 128. Prefill with at least 16 tokens can use
+one activation pack and one GEMM followed by six strided copies. The image
+and contiguous output scratch cost extra memory. Ineligible calls retain
+the existing dispatch. The switch defaults off and has no device qualification.
+
+`STRIX_NANO_B17_FULLHIT16=1` opts into packed HIP Q8_1 B17 projections for
+16-token decode when an expert occurs exactly once per token. Other experts
+retain the mask path. Default off pending device identity and timing checks.
+Set to `0` and restart to restore the incumbent.
+
+Both experimental HIP prefill switches below default to off. Set to `0`
+and restart to restore the incumbent. Neither path is qualified for EXACT.
+
+- `STRIX_NANO_DSA_TOPK=1` retains index keys from row zero for contexts
+  above 2048. Contiguous single-request, single-rank gfx1151 wave32 WMMA
+  prefill uses dense attention through 2048 visible keys and selected
+  16-head attention thereafter. Decode retains its existing attention.
+- `STRIX_NANO_DSA_SELECTED_64=1` opts into experimental 64-key WMMA/DPP
+  attention for the selected suffix of Nano DSA top-k prefill. It defaults
+  off. Unsupported cache layouts or unavailable FP16 scratch retain the
+  existing selected attention path.
+- `STRIX_NANO_MOE_DUMP_LAYER=N` (zero-based, unset or -1 disables) replays B17
+  alongside HIP REGW on each admitted prefill at layer N. Requires uncaptured
+  execution and extra scratch. Stderr reports FNV-1a hashes and the first
+  differing byte (-1 for equality) in sorted Up and Down outputs. A Down
+  difference isolates Down only when Up matches. Exclude these runs from timing.
+- `STRIX_NANO_MOE_REGW=1` selects register-weight B17 up and down ahead
+  of VAR16 on single-rank gfx1151 wave32 prefill with both widths divisible
+  by 256 and at most 65535 routed slots. Other layouts keep their dispatch.
+- `STRIX_NANO_MOE_REGW_FAST_UP16=1` experiments with approximate squared
+  tanh on REGW Up with clamp 16. Off by default and unavailable in exact.
+  Requires REGW. Device accuracy, quality and speed gates remain open.
+
+`STRIX_NANO_MOE_VAR16=1` selects experimental HIP B17 routed prefill with
+16–112 rows per tile. Up and down share sorted slots and a tile list.
+This overrides BM32 and BK64 on that path. Default off pending device
+identity and timing checks. Set to `0` and restart to restore prior selection.
+
+`STRIX_NANO_MOE_MASK6_TILE16=1` selects 16 hits per tile for both HIP Q8_1
+decode projections with six-word masks (257–384 routed slots). Four- and
+ten-word masks are unchanged. The default stays at eight hits pending
+register, spill, identity and timing checks. Set to `0` and restart to restore it.
+
+`STRIX_NANO_ROUTE_COMBINE_FAST=1` selects experimental multiwave routing and
+register-resident RMSNorm combine for single-row Nano target execution on
+gfx1151 wave32 under TURBO (512 experts, top 10, latent width 768).
+Unset or `0` keeps the incumbent kernels. Restart to change the setting.
+Device identity and speed remain unqualified.
+
+`STRIX_NANO_B17_WAVE32=1` opts into four rows per wave for compact interleaved
+B17 up projections on HIP gfx1151 with latent width 768 and intermediate
+width 4096. Down always uses one row per wave, as does up by default (`0`). This schedule retains the
+logical reduction order and awaits native bitwise and performance qualification.
+
+The CLI automatically discovers MTP sidecars only at concurrency one in
+EXACT, FAST and TURBO; the HTTP server does the same except single-device HIP
+TURBO with `--slots 2..4`, which also defaults `STRIX_NANO_HTTP_K1` on. Batched
+decode otherwise defaults to target-only. Discovery
+looks for `mtp-*.gguf` in the model's `mtp/` directory, a sibling `mtp/` directory,
+then the model directory. Use `--mtp <path>` to select a sidecar (default depth
+one) or `--target-only` / `--no-mtp` to skip loading it.
+
+For batched CLI generation, use `--mtp <path>` or `--mtp-draft 1` to opt in.
+The latter requests discovery. `--mtp-draft 0` disables drafting. EXACT limits
+batched CLI drafting to four slots (eight verify rows).
+
+Nano HTTP supports MTP with `--slots 1`, and single-device HIP `turbo` with
+`--slots 2..4` defaults `STRIX_NANO_HTTP_K1` on via `NanoCohortBackend`
+(where `C` means live lanes: `C=2..4` draft, `C=5..8` use plain decode). Set
+`STRIX_NANO_HTTP_K1=0` to opt out. `exact`, `fast`, non-HIP builds, and
+`--slots 5..8` default off; set `STRIX_NANO_HTTP_K1=1` to opt in (`exact` limits
+multi-slot K=1 to four slots, and discovery is capped at eight slots). Pair mode
+refuses `--slots > 1`, so it cannot opt in to multi-slot K=1. `/status` reports
+`multislot_k1_supported=true`.
+
+Single-device, single-request MTP tries an eight-token history match by default
+at K=1. Set `STRIX_NANO_COPY_NGRAM=1` to opt in at K=2–5 or `0` to skip lookup.
+With `STRIX_NANO_COPY_MAX=1` through `7`, a lookup hit verifies only the
+agreed prefix up to that cap. Misses retain the configured MTP depth.
+At the default (`0`), copy and MTP share a depth and the predictor fills any remaining positions after the agreed history
+prefix. The target verifies the entire window. CLI decode profiling and
+speculative timing use the learned predictor.
+
+`STRIX_NANO_COPY15=1` opts single-slot, single-device Nano CLI and stdin MTP
+into a separate policy (default off). It supersedes the n-gram and adaptive
+depth settings outside profiling and speculative timing. Matches of 16 tokens
+allow up to 15 candidates, matches of 3–15 allow up to three. Hits run target
+verification only. The next miss repairs skipped drafter KV and drafts one token.
+Decode graphs default on (`--no-graph`), including eligible EP2 batches through
+eight rows (`STRIX_NANO_EP2_GRAPH_T8=0` restores the four-row limit).
+Split KV defaults on in fast and turbo (`STRIX_NANO_SPLIT_KV=0`). Exact mode
+forbids it because it changes reduction order. Single-request CUDA turbo enables
+fused GDP verification (`STRIX_NANO_GDP_FUSE_VERIFY=0`). The token-changing
+`STRIX_NANO_IU4_T3T4=1` experiment remains opt-in.
+
+`STRIX_NANO_IU4_HEAD_SCREEN=1` enables experimental IU4 G64 head screening
+for single-rank, single-request Nano target-only generation. The default is off.
+The first eight rows set a score floor. Invalid bounds or more than 25% of
+rows surviving trigger exhaustive scoring. Device parity and speed are pending.
+
+HIP builds with BLAS overlap the shared FFN with routed expert work by default
+for eligible single-rank, four-row multislot batches with IU4_G64_SOA shared
+projections. Set `STRIX_NANO_SHARED_FFN_OVERLAP=0` before startup to disable it.
+On gfx1151 wave32, eligible 8-row and 16-row batches also overlap by default.
+Single-row batches stay serial by default.
+`STRIX_NANO_SHARED_FFN_OVERLAP_ALL=0` keeps only four rows and
+`STRIX_NANO_SHARED_FFN_OVERLAP_ALL=1` admits 1, 4, 8 and 16 rows when the
+master switch is on. Masked decode and two-row verification stay serial.
+Wider projections can change arithmetic. Target-only token parity does
+not establish bitwise logit identity.
+
+Set `STRIX_NANO_HC_ONE_BARRIER=1` before startup to try a single block
+barrier for the fused float4 HC prefill reductions on gfx1151 wave32
+(TURBO, width 3072, three lanes). Each wave repeats the final sum.
+Unset or `0` keeps the incumbent pending device identity and timing checks.
+The startup lever line reports `hc_one_barrier`.
+
+Set `STRIX_NANO_DENSE_REGW=1` before startup to try register-resident IU4 G64
+SoA weights on the gfx1151 wave32 TURBO dense x16 prefill path. The default
+is `0`. This experiment requires positive multiples of 16 for tokens and
+outputs and a positive multiple of 128 for input width. Other shapes retain
+their existing dispatch. Native identity and performance remain unqualified.
+
+On gfx1151 wave32, `STRIX_NANO_IU4_GDP6_RETILE` and
+`STRIX_NANO_IU4_DENSE_RETILE` default on only for BM=4. Set either to
+`0` to disable that retile or `1` to include BM=1. Existing operand and
+device checks still apply. CUDA defaults remain off.
+
+Set `STRIX_NANO_ROUND_RATE_PLANNER=1` with `--mtp-adaptive` to choose between
+AR and MTP depths by emitted tokens per synchronized round time. This experiment
+is off by default and applies to single-slot, single-rank Nano CLI and stdin
+requests. AR maintains draft state for later probes. Fixed depth is unchanged.
+
+Set `STRIX_NANO_GRAPH_DEVICE_POS=1` to try device-side token and position
+updates during single-rank, multislot target-only CLI graph replay. The default
+is off (`0`). Decode profiling retains host uploads. The host checks results
+and errors each step and reseeds the graph after slot compaction.
 
 ## Environment index
 
@@ -598,13 +794,15 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_DS41_TRELLIS_SITES` | deepseek | auto | [ds-packs-trellis](optimizations.md#ds-packs-trellis) |
 | `STRIX_EAGER_CODE_LOAD` | qwen | ON | [eager-code-object-loading](optimizations.md#eager-code-object-loading) |
 | `STRIX_F422_COST_OVERLAP` | nemochonk (HIP) | on (`1`, exact flag) | Cost-aware TP/EP overlap partitioning for routed MoE experts across `attn_ar` and `sh_ar` on the host-binned path (`STRIX_F422_GPU_GROUPED_MOE=0`; shared `include/strix/moe/overlap_partition.hpp`, rollback `=0`; `src/models/nemochonk/flash_fast.cuh`). |
+| `STRIX_F422_DECODE_AR_OVERLAP` | nemochonk (HIP) | on (`1`, exact flag) | Overlaps decode all-reduce for `world=2` only. Set `=0` to roll back. |
 | `STRIX_F422_GPU_GROUPED_MOE` | nemochonk (HIP) | off (`0`, exact flag) | Opt-in GPU-resident grouped MoE dispatch via `src/moe_core/grouped_mxfp4_dispatch.hpp` (replaces per-layer host binning and serial per-expert kernel launches with GPU CSR planning, `ItemQueue` grouped W1/W2 WMMA launches, and deterministic ascending-expert-ID combine with zero unordered atomics; rollback `=0`; `src/models/nemochonk/flash_fast.cuh`). |
+| `STRIX_F422_Q8_HEAD_BATCH` | nemochonk (HIP) | on (`1`, exact flag) | Batches Q8 head work. The EP2 handshake checks that both ranks agree. Set `=0` to roll back. |
 | `STRIX_F422_REPLICATE_SHARED` | nemochonk (HIP TP2+EP2) | off (`0`, exact flag) | Opt-in full shared-expert replication on both TP2+EP2 ranks via `include/strix/moe/shared_expert_partition.hpp` (`+736.3 MiB`/rank IU4 for 36 trunk MoE layers, `+756.8 MiB` with MTP); cuts decode wire `-35.36%` (`1,146,880 → 741,376 B/tok/dir`), overlaps replicated shared GEMV on `stream_sh_` with EP2 exchange, and eliminates 36 shared all-reduces in prefill; verified across ranks at pair open (`src/models/nemochonk/flash_fast.cuh`, `src/models/nemochonk/run.cu`). |
 | `STRIX_F422_SMALLM_TILES` | nemochonk (HIP) | on (`1`, exact flag) | Small-M Wave32 `W4A16` tile specialization (`16/32/48/64/80/96`-row CTA wave counts + narrow-N `TC=4/8` column tiles and full LDS W2 scale caching for `TC<=8` via shared `src/core/f16_dense_tall_plan.hpp`, rollback `=0`; `src/models/nemochonk/flash_w4a16.cuh`). |
 | `STRIX_F422_TS_T1_OVERLAP` | nemochonk (CUDA) | on (`1`, strict flag) | TierStream T1 overlap when built with `STRIX_ROW_TIERSTREAM`; `0` disables overlap (`src/models/nemochonk/flash_fast_cuda.cuh`). |
 | `STRIX_FORWARD_GRAPH_UMA_ZERO_COPY` | shared serve (HIP UMA) | on (`1`, exact flag) | Enables UMA zero-copy graph input staging on integrated HIP devices (discrete GPUs and CUDA always keep separate pinned host + device staging); `0` disables (`include/strix/serve/forward_graphs.hpp`). |
 | `STRIX_HY4_FUSED_HC` | hy4 (HIP) | on (`1`, strict flag) | Fused HC mix + collapse + RMSNorm via `src/core/hc_collapse_rms.hpp` (−168 launches/pass, `−0.30..−0.50 ms` @ 6L `gfx1151`, bit-identical); `0` restores unfused (`src/hy4/hip/hy4_hip_forward.hip`). |
-| `STRIX_HY4_SCREENED_LM_HEAD` | hy4 (HIP) | off (`0`, strict flag) | Opt-in EXACT Cauchy-Schwarz screened greedy LM head (`src/hy4/hip/hy4_hip_forward.hip`). |
+| `STRIX_HY4_SCREENED_LM_HEAD` | hy4 (HIP, CUDA) | on (`1`, flag) | Auto-enabled EXACT Cauchy-Schwarz screened greedy LM head on single-node decode when VRAM headroom allows (`0` disables; reset on TP2; `src/hy4/hip/hy4_hip_forward.hip`, `src/cuda/models/hy4/hy4_cuda_forward.cu`). |
 | `STRIX_HY4_SEAM_BF16` | hy4 (HIP layer pair) | on (`1`) | Exact BF16 layer-pipeline seam (`49,152 → 24,576 B/row`, fail-closed); `0` restores FP32 (`src/hy4/hip/hy4_hip_forward.hip`, `src/hy4/hip/hy4_hip_plan.hpp`). |
 | `STRIX_HY4_TP_DEVICE_EXCHANGE` | hy4 (HIP TP2 serve) | off (`0`) | Opt-in `DeviceExchange` A/B with `--transport usb4gpu`; reports real `gather_route` (`src/hy4/serve/session_service.cpp`, `src/hy4/serve/hip_session.cpp`). |
 | `STRIX_HY4_TP_PREFILL_ROUTE` | hy4 (HIP TP2 serve) | `auto` (`auto` / `one` / `stages` / `ring`) | TP2 served prompt prefill route (same values as `--prefill-route`; `src/hy4/serve/session_service.cpp`). |

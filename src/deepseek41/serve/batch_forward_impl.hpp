@@ -199,6 +199,7 @@ struct PassKey {
     unsigned rows, slot, grid;
     std::uint64_t pool_begin;
     PassState entry;
+    bool dual_half_sum;
     bool operator==(const PassKey&) const = default;
 };
 #endif
@@ -207,7 +208,11 @@ struct BatchForward::Impl {
     BatchForwardOptions options;
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     std::unique_ptr<HipTierSite> native;
-    using WarmPassGraph = ::strix::serve::ForwardGraphs<PassKey, 16, PassState>;
+    struct PassRecord {
+        bool warmed = false;
+        PassState exit;
+    };
+    using WarmPassGraph = ::strix::serve::ForwardGraphs<PassKey, 16, PassRecord>;
     WarmPassGraph warm_pass{1, true};
     struct Shadow {
         Dev<float> residual, expanded, x, scores, weights;
@@ -278,6 +283,7 @@ struct BatchForward::Impl {
     struct SegmentBinding {
         unsigned rows;
         bool input_ready;
+        bool dual_half_sum;
         bool operator==(const SegmentBinding&) const = default;
     };
     // The host bookkeeping of the step loop that a captured span reads and changes (run_step's enqueue_op). A replay
@@ -310,12 +316,14 @@ struct BatchForward::Impl {
     // Per cohort width: one record per stage (the span's first step); empty until the first span of the width runs.
     struct SpanRecords {
         std::vector<SpanRecord> spans;
+        std::vector<unsigned char> ffn_warmed;
     };
-    // Two input states per cohort width. After a cache worth of recaptures, stay eager.
+    // Two input states per cohort width and half-sum policy. After a cache worth of recaptures, stay eager.
     static constexpr std::size_t graph_capacity = 64U;
     using SegmentGraphs = ::strix::serve::ForwardGraphs<SegmentBinding, graph_capacity, SpanRecords>;
     std::unique_ptr<SegmentGraphs> segment_graphs;
     bool graph_spans = false;               // STRIX_DS41_BATCH_GRAPH_SPANS with STRIX_DS41_BATCH_GRAPHS
+    bool segment_refusal_reported = false;
     std::uint64_t span_entry_mismatches = 0;  // spans run eagerly: the entry state differed from the recorded one
     struct HeadBinding {
         const float* stream_rows;
@@ -329,7 +337,11 @@ struct BatchForward::Impl {
         bool screened = false;
         bool operator==(const HeadBinding&) const = default;
     };
-    ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, graph_capacity>> head_graphs;
+    struct HeadRecord {
+        HeadRecord() noexcept = default;
+        bool warmed = false;
+    };
+    ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, graph_capacity, HeadRecord>> head_graphs;
     // Opt-in Cauchy-Schwarz screened greedy LM head (core/hip_screened_head.hpp, STRIX_DS41_SCREENED_LM_HEAD=1).
     // Evaluates Q8_0 x FP32 (exact w.r.t. Q8_0 x FP32, skipping A8 activation quantization; not bit-exact with the
     // incumbent Q8_0 x A8 head because core::hip_screened_head has no Q8_0 x A8 pass-2 kernel).

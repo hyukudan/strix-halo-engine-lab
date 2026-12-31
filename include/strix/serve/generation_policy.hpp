@@ -2,6 +2,7 @@
 
 #include "strix/serve/model_sampling.hpp"
 #include "strix/serve/stop_tokens.hpp"
+#include "strix/session/embed_rows.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -35,7 +36,9 @@ struct GenerationPolicy {
         if (job.copy_rows || job.window_rows)
             throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
         if (job.prompt.size() < minimum_prompt ||
-            std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
+            std::ranges::any_of(job.prompt, [vocab, embeds = bool(job.embeds)](auto id) {
+                return id >= vocab && !(embeds && session::is_embed_id(id));
+            }))
             throw std::invalid_argument("invalid dense prompt token IDs");
     }
 };

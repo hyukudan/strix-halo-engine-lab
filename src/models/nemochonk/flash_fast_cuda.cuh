@@ -20,11 +20,19 @@
 #include "cuda/core/common.cuh"
 #include "cuda/core/attn_mqa_h4.cuh"
 #include "cuda/core/dense/bf16_gemv.cuh"
+#include "cuda/core/moe_verify_dedup.cuh"
+#include "cuda/core/rot_lut325_cuda.cuh"
+#include "core/rot_lut225_device.hpp"
+#include "core/rot_lut275_device.hpp"
+#include "cuda/core/hybrid_rot_lut_cuda.cuh"
+#include "flash_mxf8.hpp"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
+#include "spec/adaptive_mtp_planner.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/gpu_rows.cuh"
+#include "strix/nemochonk/rot_lut_experts.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/reference_checkpoint.hpp"
 #ifdef STRIX_ROW_TIERSTREAM
@@ -136,6 +144,48 @@ struct DevBuf {
     }
 };
 
+template <typename T>
+struct PinnedBuf {
+    T *ptr = nullptr;
+    std::size_t count = 0;
+
+    PinnedBuf() = default;
+    PinnedBuf(const PinnedBuf &) = delete;
+    PinnedBuf &operator=(const PinnedBuf &) = delete;
+    PinnedBuf(PinnedBuf &&o) noexcept : ptr(o.ptr), count(o.count) {
+        o.ptr = nullptr;
+        o.count = 0;
+    }
+    PinnedBuf &operator=(PinnedBuf &&o) noexcept {
+        if (this != &o) {
+            release();
+            ptr = o.ptr;
+            count = o.count;
+            o.ptr = nullptr;
+            o.count = 0;
+        }
+        return *this;
+    }
+    ~PinnedBuf() { release(); }
+
+    void alloc(std::size_t n) {
+        release();
+        if (n == 0) return;
+        gpu::check(cudaHostAlloc(reinterpret_cast<void **>(&ptr), n * sizeof(T), cudaHostAllocDefault));
+        count = n;
+    }
+    void ensure(std::size_t n) {
+        if (n > count) alloc(n);
+    }
+    void release() {
+        if (ptr) {
+            (void)cudaFreeHost(ptr);
+            ptr = nullptr;
+        }
+        count = 0;
+    }
+};
+
 struct Bf16Mat {
     DevBuf<std::uint16_t> w;
     DevBuf<std::uint8_t> iu4_q;    // [rows * (cols/64) * 32] packed uint4 nibbles
@@ -209,44 +259,49 @@ __global__ void dequant_iu4_g64_to_bf16_kernel(const std::uint8_t *__restrict__ 
     reinterpret_cast<__nv_bfloat162 *>(dst)[idx] = __floats2bfloat162_rn(v0, v1);
 }
 
+// Coalesced half-group (16 B uint4 = 32 weights = 8 float4) warp dot product:
+// - Adjacent lanes load contiguous 16 B uint4 words (perfect 512 B/warp coalescing;
+//   eliminates 2x strided sector traffic vs 32 B/lane).
+// - Splits k=1536 (n_grp=24 -> n_half=48) across all 32 lanes (0% completely idle lanes
+//   vs 25% idle previously) and k=5632 (n_grp=88 -> n_half=176).
+// - Uses 0x0F0F0F0FU nibble masking + dual independent accumulators to break FMA chains.
 __device__ __forceinline__ float dot_iu4_g64_row_warp(const std::uint8_t *__restrict__ row_q,
                                                       const std::uint32_t *__restrict__ row_dm,
                                                       const float *__restrict__ X,
                                                       unsigned n_grp,
                                                       unsigned lane) {
     float acc = 0.0f;
+    const unsigned n_half = n_grp << 1U;
     const uint4 *q4 = reinterpret_cast<const uint4 *>(row_q);
     const float4 *x4 = reinterpret_cast<const float4 *>(X);
-    for (unsigned g = lane; g < n_grp; g += 32U) {
-        const std::uint32_t dm = __ldg(row_dm + g);
+    for (unsigned hg = lane; hg < n_half; hg += 32U) {
+        const std::uint32_t dm = __ldg(row_dm + (hg >> 1U));
         const float lo = bf16_lo(dm);
         const float sc = bf16_hi(dm);
-        const uint4 w0 = __ldg(q4 + (g << 1U));
-        const uint4 w1 = __ldg(q4 + (g << 1U) + 1U);
-        const unsigned xb = g << 4U; // 64 floats = 16 float4
-        float qx = 0.0f, sx = 0.0f;
+        const uint4 w = __ldg(q4 + hg);
+        const unsigned xb = hg << 3U; // 32 floats = 8 float4
+        float qx0 = 0.0f, qx1 = 0.0f, sx0 = 0.0f, sx1 = 0.0f;
         auto acc_u32 = [&](std::uint32_t u, unsigned off) {
             const float4 a = __ldg(x4 + xb + off);
             const float4 b = __ldg(x4 + xb + off + 1U);
-            sx += a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w;
-            qx = fmaf(float(u & 0xFU), a.x, qx);
-            qx = fmaf(float((u >> 4U) & 0xFU), a.y, qx);
-            qx = fmaf(float((u >> 8U) & 0xFU), a.z, qx);
-            qx = fmaf(float((u >> 12U) & 0xFU), a.w, qx);
-            qx = fmaf(float((u >> 16U) & 0xFU), b.x, qx);
-            qx = fmaf(float((u >> 20U) & 0xFU), b.y, qx);
-            qx = fmaf(float((u >> 24U) & 0xFU), b.z, qx);
-            qx = fmaf(float((u >> 28U) & 0xFU), b.w, qx);
+            const std::uint32_t even = u & 0x0F0F0F0FU;
+            const std::uint32_t odd = (u >> 4U) & 0x0F0F0F0FU;
+            sx0 += a.x + a.z + b.x + b.z;
+            sx1 += a.y + a.w + b.y + b.w;
+            qx0 = fmaf(float(even & 0xFU), a.x, qx0);
+            qx1 = fmaf(float(odd & 0xFU), a.y, qx1);
+            qx0 = fmaf(float((even >> 8U) & 0xFU), a.z, qx0);
+            qx1 = fmaf(float((odd >> 8U) & 0xFU), a.w, qx1);
+            qx0 = fmaf(float((even >> 16U) & 0xFU), b.x, qx0);
+            qx1 = fmaf(float((odd >> 16U) & 0xFU), b.y, qx1);
+            qx0 = fmaf(float((even >> 24U) & 0xFU), b.z, qx0);
+            qx1 = fmaf(float((odd >> 24U) & 0xFU), b.w, qx1);
         };
-        acc_u32(w0.x, 0U);
-        acc_u32(w0.y, 2U);
-        acc_u32(w0.z, 4U);
-        acc_u32(w0.w, 6U);
-        acc_u32(w1.x, 8U);
-        acc_u32(w1.y, 10U);
-        acc_u32(w1.z, 12U);
-        acc_u32(w1.w, 14U);
-        acc = fmaf(lo, sx, fmaf(sc, qx, acc));
+        acc_u32(w.x, 0U);
+        acc_u32(w.y, 2U);
+        acc_u32(w.z, 4U);
+        acc_u32(w.w, 6U);
+        acc = fmaf(lo, sx0 + sx1, fmaf(sc, qx0 + qx1, acc));
     }
     return acc;
 }
@@ -366,38 +421,102 @@ __global__ void norm_batch_kernel(const float *__restrict__ src,
     if (t >= T) return;
     const float *x = src + std::size_t(t) * n;
     float *y = dst + std::size_t(t) * n;
-    __shared__ float work[256];
+    __shared__ float warp_red[8];
+    __shared__ float s_scalar;
     const unsigned tid = threadIdx.x;
+    const unsigned wid = tid >> 5U;
+    const unsigned lane = tid & 31U;
+
+    const bool vec4 = ((n & 3U) == 0U);
+    const unsigned n4 = n >> 2U;
 
     float mean = 0.0f;
     if (bias) {
-        for (unsigned j = tid; j < n; j += 256U)
-            mean += x[j];
-        work[tid] = mean;
-        for (unsigned s = 128U; s; s >>= 1) {
-            __syncthreads();
-            if (tid < s) work[tid] += work[tid + s];
+        if (vec4) {
+            const float4 *x4 = reinterpret_cast<const float4 *>(x);
+            for (unsigned j = tid; j < n4; j += 256U) {
+                const float4 v = __ldg(x4 + j);
+                mean += v.x + v.y + v.z + v.w;
+            }
+        } else {
+            for (unsigned j = tid; j < n; j += 256U)
+                mean += x[j];
+        }
+        mean = ::strix::cuda_core::warp_sum_xor(mean);
+        if (lane == 0U) warp_red[wid] = mean;
+        __syncthreads();
+        if (wid == 0U) {
+            float ws = (lane < 8U) ? warp_red[lane] : 0.0f;
+            ws = ::strix::cuda_core::warp_sum_xor(ws);
+            if (lane == 0U) s_scalar = ws / float(n);
         }
         __syncthreads();
-        mean = work[0] / float(n);
-        __syncthreads();
+        mean = s_scalar;
     }
 
     float ss = 0.0f;
-    for (unsigned j = tid; j < n; j += 256U) {
-        const float v = x[j] - mean;
-        ss += v * v;
+    if (vec4) {
+        const float4 *x4 = reinterpret_cast<const float4 *>(x);
+        for (unsigned j = tid; j < n4; j += 256U) {
+            const float4 v = __ldg(x4 + j);
+            const float d0 = v.x - mean;
+            const float d1 = v.y - mean;
+            const float d2 = v.z - mean;
+            const float d3 = v.w - mean;
+            ss = fmaf(d0, d0, ss);
+            ss = fmaf(d1, d1, ss);
+            ss = fmaf(d2, d2, ss);
+            ss = fmaf(d3, d3, ss);
+        }
+    } else {
+        for (unsigned j = tid; j < n; j += 256U) {
+            const float v = x[j] - mean;
+            ss = fmaf(v, v, ss);
+        }
     }
-    work[tid] = ss;
-    for (unsigned s = 128U; s; s >>= 1) {
-        __syncthreads();
-        if (tid < s) work[tid] += work[tid + s];
+    ss = ::strix::cuda_core::warp_sum_xor(ss);
+    if (lane == 0U) warp_red[wid] = ss;
+    __syncthreads();
+    if (wid == 0U) {
+        float ws = (lane < 8U) ? warp_red[lane] : 0.0f;
+        ws = ::strix::cuda_core::warp_sum_xor(ws);
+        if (lane == 0U) s_scalar = rsqrtf(ws / float(n) + eps);
     }
     __syncthreads();
-    const float inv = rsqrtf(work[0] / float(n) + eps);
-    for (unsigned j = tid; j < n; j += 256U) {
-        const float v = (x[j] - mean) * inv * gain[j];
-        y[j] = bias ? v + bias[j] : v;
+    const float inv = s_scalar;
+
+    if (vec4) {
+        const float4 *x4 = reinterpret_cast<const float4 *>(x);
+        const float4 *g4 = reinterpret_cast<const float4 *>(gain);
+        float4 *y4 = reinterpret_cast<float4 *>(y);
+        if (bias) {
+            const float4 *b4 = reinterpret_cast<const float4 *>(bias);
+            for (unsigned j = tid; j < n4; j += 256U) {
+                const float4 vx = __ldg(x4 + j);
+                const float4 vg = __ldg(g4 + j);
+                const float4 vb = __ldg(b4 + j);
+                y4[j] = make_float4(
+                    fmaf((vx.x - mean) * inv, vg.x, vb.x),
+                    fmaf((vx.y - mean) * inv, vg.y, vb.y),
+                    fmaf((vx.z - mean) * inv, vg.z, vb.z),
+                    fmaf((vx.w - mean) * inv, vg.w, vb.w));
+            }
+        } else {
+            for (unsigned j = tid; j < n4; j += 256U) {
+                const float4 vx = __ldg(x4 + j);
+                const float4 vg = __ldg(g4 + j);
+                y4[j] = make_float4(
+                    vx.x * inv * vg.x,
+                    vx.y * inv * vg.y,
+                    vx.z * inv * vg.z,
+                    vx.w * inv * vg.w);
+            }
+        }
+    } else {
+        for (unsigned j = tid; j < n; j += 256U) {
+            const float v = (x[j] - mean) * inv * gain[j];
+            y[j] = bias ? v + bias[j] : v;
+        }
     }
 }
 
@@ -412,21 +531,6 @@ __global__ void concat_eh_batch_kernel(const float *__restrict__ e_norm,
     const unsigned j = unsigned(i - std::size_t(t) * d);
     eh[std::size_t(t) * 2U * d + j] = e_norm[i];
     eh[std::size_t(t) * 2U * d + d + j] = h_norm[i];
-}
-
-__global__ void init_lanes_batch_kernel(const float *__restrict__ emb,
-                                        float *__restrict__ lanes,
-                                        unsigned d, unsigned T) {
-    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::size_t total = std::size_t(T) * d;
-    if (i >= total) return;
-    const unsigned t = unsigned(i / d);
-    const unsigned j = unsigned(i - std::size_t(t) * d);
-    const float v = emb[i];
-    float *base = lanes + std::size_t(t) * 3U * d;
-    base[j] = v;
-    base[d + j] = v;
-    base[2U * d + j] = v;
 }
 
 __global__ void init_lanes_bf16_batch_kernel(const std::uint16_t *__restrict__ emb,
@@ -483,44 +587,43 @@ __global__ void matmat_iu4_g64_small_kernel(const std::uint8_t *__restrict__ Wq,
     const unsigned r = blockIdx.x * RPB + wid;
     if (r >= rows) return;
     const unsigned n_grp = k >> 6U;
+    const unsigned n_half = n_grp << 1U;
     const uint4 *q4 = reinterpret_cast<const uint4 *>(Wq + std::size_t(r) * (n_grp * 32U));
     const std::uint32_t *row_dm = Wdm + std::size_t(r) * n_grp;
     float sum[TM];
 #pragma unroll
     for (int t = 0; t < TM; ++t) sum[t] = 0.0f;
-    for (unsigned g = lane; g < n_grp; g += 32U) {
-        const std::uint32_t dm = __ldg(row_dm + g);
+    for (unsigned hg = lane; hg < n_half; hg += 32U) {
+        const std::uint32_t dm = __ldg(row_dm + (hg >> 1U));
         const float lo = bf16_lo(dm);
         const float sc = bf16_hi(dm);
-        const uint4 w0 = __ldg(q4 + (g << 1U));
-        const uint4 w1 = __ldg(q4 + (g << 1U) + 1U);
-        const unsigned xb = g << 4U; // 64 floats = 16 float4
+        const uint4 w = __ldg(q4 + hg);
+        const unsigned xb = hg << 3U; // 32 floats = 8 float4
 #pragma unroll
         for (int t = 0; t < TM; ++t) {
             const float4 *x4 = reinterpret_cast<const float4 *>(X + std::size_t(t) * k);
-            float qx = 0.0f, sx = 0.0f;
+            float qx0 = 0.0f, qx1 = 0.0f, sx0 = 0.0f, sx1 = 0.0f;
             auto acc_u32 = [&](std::uint32_t u, unsigned off) {
                 const float4 a = __ldg(x4 + xb + off);
                 const float4 b = __ldg(x4 + xb + off + 1U);
-                sx += a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w;
-                qx = fmaf(float(u & 0xFU), a.x, qx);
-                qx = fmaf(float((u >> 4U) & 0xFU), a.y, qx);
-                qx = fmaf(float((u >> 8U) & 0xFU), a.z, qx);
-                qx = fmaf(float((u >> 12U) & 0xFU), a.w, qx);
-                qx = fmaf(float((u >> 16U) & 0xFU), b.x, qx);
-                qx = fmaf(float((u >> 20U) & 0xFU), b.y, qx);
-                qx = fmaf(float((u >> 24U) & 0xFU), b.z, qx);
-                qx = fmaf(float((u >> 28U) & 0xFU), b.w, qx);
+                const std::uint32_t even = u & 0x0F0F0F0FU;
+                const std::uint32_t odd = (u >> 4U) & 0x0F0F0F0FU;
+                sx0 += a.x + a.z + b.x + b.z;
+                sx1 += a.y + a.w + b.y + b.w;
+                qx0 = fmaf(float(even & 0xFU), a.x, qx0);
+                qx1 = fmaf(float(odd & 0xFU), a.y, qx1);
+                qx0 = fmaf(float((even >> 8U) & 0xFU), a.z, qx0);
+                qx1 = fmaf(float((odd >> 8U) & 0xFU), a.w, qx1);
+                qx0 = fmaf(float((even >> 16U) & 0xFU), b.x, qx0);
+                qx1 = fmaf(float((odd >> 16U) & 0xFU), b.y, qx1);
+                qx0 = fmaf(float((even >> 24U) & 0xFU), b.z, qx0);
+                qx1 = fmaf(float((odd >> 24U) & 0xFU), b.w, qx1);
             };
-            acc_u32(w0.x, 0U);
-            acc_u32(w0.y, 2U);
-            acc_u32(w0.z, 4U);
-            acc_u32(w0.w, 6U);
-            acc_u32(w1.x, 8U);
-            acc_u32(w1.y, 10U);
-            acc_u32(w1.z, 12U);
-            acc_u32(w1.w, 14U);
-            sum[t] = fmaf(lo, sx, fmaf(sc, qx, sum[t]));
+            acc_u32(w.x, 0U);
+            acc_u32(w.y, 2U);
+            acc_u32(w.z, 4U);
+            acc_u32(w.w, 6U);
+            sum[t] = fmaf(lo, sx0 + sx1, fmaf(sc, qx0 + qx1, sum[t]));
         }
     }
 #pragma unroll
@@ -531,7 +634,9 @@ __global__ void matmat_iu4_g64_small_kernel(const std::uint8_t *__restrict__ Wq,
     }
 }
 
-template <int RPB = 4>
+static constexpr unsigned kLmHeadMaxCtas = 2048U;
+
+template <int RPB = 8>
 __global__ void lm_head_argmax_iu4_g64_s1(const std::uint8_t *__restrict__ Wq,
                                           const std::uint32_t *__restrict__ Wdm,
                                           const float *__restrict__ X,
@@ -540,16 +645,16 @@ __global__ void lm_head_argmax_iu4_g64_s1(const std::uint8_t *__restrict__ Wq,
                                           unsigned k, unsigned vocab) {
     const unsigned wid = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31U;
-    const unsigned r = blockIdx.x * RPB + wid;
+    const unsigned n_grp = k >> 6U;
+    const unsigned stride_r = gridDim.x * unsigned(RPB);
     float best_v = -INFINITY;
     unsigned best_i = 0;
-    if (r < vocab) {
-        const unsigned n_grp = k >> 6U;
+    for (unsigned r = blockIdx.x * unsigned(RPB) + wid; r < vocab; r += stride_r) {
         const float v = ::strix::cuda_core::warp_sum_xor(dot_iu4_g64_row_warp(
             Wq + std::size_t(r) * (n_grp * 32U),
             Wdm + std::size_t(r) * n_grp,
             X, n_grp, lane));
-        if (lane == 0) {
+        if (lane == 0 && (v > best_v || (v == best_v && r < best_i))) {
             best_v = v;
             best_i = r;
         }
@@ -575,7 +680,7 @@ __global__ void lm_head_argmax_iu4_g64_s1(const std::uint8_t *__restrict__ Wq,
     }
 }
 
-template <int RPB = 4, int MAX_BM = 4>
+template <int RPB = 8, int MAX_BM = 4>
 __global__ void lm_head_argmax_iu4_g64_batch_s1(const std::uint8_t *__restrict__ Wq,
                                                 const std::uint32_t *__restrict__ Wdm,
                                                 const float *__restrict__ X,
@@ -585,7 +690,9 @@ __global__ void lm_head_argmax_iu4_g64_batch_s1(const std::uint8_t *__restrict__
                                                 unsigned bm, unsigned n_blocks) {
     const unsigned wid = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31U;
-    const unsigned r = blockIdx.x * RPB + wid;
+    const unsigned n_grp = k >> 6U;
+    const unsigned n_half = n_grp << 1U;
+    const unsigned stride_r = gridDim.x * unsigned(RPB);
     float best_v[MAX_BM];
     unsigned best_i[MAX_BM];
 #pragma unroll
@@ -593,47 +700,44 @@ __global__ void lm_head_argmax_iu4_g64_batch_s1(const std::uint8_t *__restrict__
         best_v[b] = -INFINITY;
         best_i[b] = 0;
     }
-    if (r < vocab) {
-        const unsigned n_grp = k >> 6U;
+    for (unsigned r = blockIdx.x * unsigned(RPB) + wid; r < vocab; r += stride_r) {
         const uint4 *q4 = reinterpret_cast<const uint4 *>(Wq + std::size_t(r) * (n_grp * 32U));
         const std::uint32_t *row_dm = Wdm + std::size_t(r) * n_grp;
         float sum[MAX_BM];
 #pragma unroll
         for (int b = 0; b < MAX_BM; ++b) sum[b] = 0.0f;
-        for (unsigned g = lane; g < n_grp; g += 32U) {
-            const std::uint32_t dm = __ldg(row_dm + g);
+        for (unsigned hg = lane; hg < n_half; hg += 32U) {
+            const std::uint32_t dm = __ldg(row_dm + (hg >> 1U));
             const float lo = bf16_lo(dm);
             const float sc = bf16_hi(dm);
-            const uint4 w0 = __ldg(q4 + (g << 1U));
-            const uint4 w1 = __ldg(q4 + (g << 1U) + 1U);
-            const unsigned xb = g << 4U;
+            const uint4 w = __ldg(q4 + hg);
+            const unsigned xb = hg << 3U;
 #pragma unroll
             for (int b = 0; b < MAX_BM; ++b) {
                 if (unsigned(b) < bm) {
                     const float4 *x4 = reinterpret_cast<const float4 *>(X + std::size_t(b) * k);
-                    float qx = 0.0f, sx = 0.0f;
+                    float qx0 = 0.0f, qx1 = 0.0f, sx0 = 0.0f, sx1 = 0.0f;
                     auto acc_u32 = [&](std::uint32_t u, unsigned off) {
                         const float4 a = __ldg(x4 + xb + off);
                         const float4 bb = __ldg(x4 + xb + off + 1U);
-                        sx += a.x + a.y + a.z + a.w + bb.x + bb.y + bb.z + bb.w;
-                        qx = fmaf(float(u & 0xFU), a.x, qx);
-                        qx = fmaf(float((u >> 4U) & 0xFU), a.y, qx);
-                        qx = fmaf(float((u >> 8U) & 0xFU), a.z, qx);
-                        qx = fmaf(float((u >> 12U) & 0xFU), a.w, qx);
-                        qx = fmaf(float((u >> 16U) & 0xFU), bb.x, qx);
-                        qx = fmaf(float((u >> 20U) & 0xFU), bb.y, qx);
-                        qx = fmaf(float((u >> 24U) & 0xFU), bb.z, qx);
-                        qx = fmaf(float((u >> 28U) & 0xFU), bb.w, qx);
+                        const std::uint32_t even = u & 0x0F0F0F0FU;
+                        const std::uint32_t odd = (u >> 4U) & 0x0F0F0F0FU;
+                        sx0 += a.x + a.z + bb.x + bb.z;
+                        sx1 += a.y + a.w + bb.y + bb.w;
+                        qx0 = fmaf(float(even & 0xFU), a.x, qx0);
+                        qx1 = fmaf(float(odd & 0xFU), a.y, qx1);
+                        qx0 = fmaf(float((even >> 8U) & 0xFU), a.z, qx0);
+                        qx1 = fmaf(float((odd >> 8U) & 0xFU), a.w, qx1);
+                        qx0 = fmaf(float((even >> 16U) & 0xFU), bb.x, qx0);
+                        qx1 = fmaf(float((odd >> 16U) & 0xFU), bb.y, qx1);
+                        qx0 = fmaf(float((even >> 24U) & 0xFU), bb.z, qx0);
+                        qx1 = fmaf(float((odd >> 24U) & 0xFU), bb.w, qx1);
                     };
-                    acc_u32(w0.x, 0U);
-                    acc_u32(w0.y, 2U);
-                    acc_u32(w0.z, 4U);
-                    acc_u32(w0.w, 6U);
-                    acc_u32(w1.x, 8U);
-                    acc_u32(w1.y, 10U);
-                    acc_u32(w1.z, 12U);
-                    acc_u32(w1.w, 14U);
-                    sum[b] = fmaf(lo, sx, fmaf(sc, qx, sum[b]));
+                    acc_u32(w.x, 0U);
+                    acc_u32(w.y, 2U);
+                    acc_u32(w.z, 4U);
+                    acc_u32(w.w, 6U);
+                    sum[b] = fmaf(lo, sx0 + sx1, fmaf(sc, qx0 + qx1, sum[b]));
                 }
             }
         }
@@ -641,7 +745,7 @@ __global__ void lm_head_argmax_iu4_g64_batch_s1(const std::uint8_t *__restrict__
         for (int b = 0; b < MAX_BM; ++b) {
             if (unsigned(b) < bm) {
                 const float v = ::strix::cuda_core::warp_sum_xor(sum[b]);
-                if (lane == 0) {
+                if (lane == 0 && (v > best_v[b] || (v == best_v[b] && r < best_i[b]))) {
                     best_v[b] = v;
                     best_i[b] = r;
                 }
@@ -677,7 +781,7 @@ __global__ void lm_head_argmax_iu4_g64_batch_s1(const std::uint8_t *__restrict__
 // ---------------------------------------------------------------------------
 // 2-stage BF16 LM-head argmax (zero logit transfer to host)
 // ---------------------------------------------------------------------------
-template <int RPB = 4>
+template <int RPB = 8>
 __global__ void lm_head_argmax_bf16_s1(const std::uint16_t *__restrict__ W,
                                        const float *__restrict__ X,
                                        float *__restrict__ block_val,
@@ -685,11 +789,11 @@ __global__ void lm_head_argmax_bf16_s1(const std::uint16_t *__restrict__ W,
                                        unsigned k, unsigned vocab) {
     const unsigned wid = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31U;
-    const unsigned r = blockIdx.x * RPB + wid;
+    const unsigned n8 = k >> 3;
+    const unsigned stride_r = gridDim.x * unsigned(RPB);
     float best_v = -INFINITY;
     unsigned best_i = 0;
-    if (r < vocab) {
-        const unsigned n8 = k >> 3;
+    for (unsigned r = blockIdx.x * unsigned(RPB) + wid; r < vocab; r += stride_r) {
         const uint4 *w4 = reinterpret_cast<const uint4 *>(W + std::size_t(r) * k);
         float sum = 0.0f;
         for (unsigned j = lane; j < n8; j += 32U) {
@@ -706,7 +810,7 @@ __global__ void lm_head_argmax_bf16_s1(const std::uint16_t *__restrict__ W,
             sum = fmaf(bf16_hi(wv.w), x1.w, sum);
         }
         const float v = ::strix::cuda_core::warp_sum_xor(sum);
-        if (lane == 0) {
+        if (lane == 0 && (v > best_v || (v == best_v && r < best_i))) {
             best_v = v;
             best_i = r;
         }
@@ -766,7 +870,7 @@ __global__ void lm_head_argmax_s2(const float *__restrict__ block_val,
 }
 
 // Batched 2-stage BF16 LM-head argmax: streams W [vocab, k] ONCE across up to MAX_BM rows.
-template <int RPB = 4, int MAX_BM = 4>
+template <int RPB = 8, int MAX_BM = 4>
 __global__ void lm_head_argmax_bf16_batch_s1(const std::uint16_t *__restrict__ W,
                                              const float *__restrict__ X,
                                              float *__restrict__ block_val,
@@ -775,7 +879,8 @@ __global__ void lm_head_argmax_bf16_batch_s1(const std::uint16_t *__restrict__ W
                                              unsigned bm, unsigned n_blocks) {
     const unsigned wid = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31U;
-    const unsigned r = blockIdx.x * RPB + wid;
+    const unsigned n8 = k >> 3;
+    const unsigned stride_r = gridDim.x * unsigned(RPB);
     float best_v[MAX_BM];
     unsigned best_i[MAX_BM];
 #pragma unroll
@@ -783,8 +888,7 @@ __global__ void lm_head_argmax_bf16_batch_s1(const std::uint16_t *__restrict__ W
         best_v[b] = -INFINITY;
         best_i[b] = 0;
     }
-    if (r < vocab) {
-        const unsigned n8 = k >> 3;
+    for (unsigned r = blockIdx.x * unsigned(RPB) + wid; r < vocab; r += stride_r) {
         const uint4 *w4 = reinterpret_cast<const uint4 *>(W + std::size_t(r) * k);
         float sum[MAX_BM];
 #pragma unroll
@@ -820,7 +924,7 @@ __global__ void lm_head_argmax_bf16_batch_s1(const std::uint16_t *__restrict__ W
         for (int b = 0; b < MAX_BM; ++b) {
             if (unsigned(b) < bm) {
                 const float v = ::strix::cuda_core::warp_sum_xor(sum[b]);
-                if (lane == 0) {
+                if (lane == 0 && (v > best_v[b] || (v == best_v[b] && r < best_i[b]))) {
                     best_v[b] = v;
                     best_i[b] = r;
                 }
@@ -925,100 +1029,6 @@ __global__ void gdp_pack_qkv_batch_kernel(const float *__restrict__ q_in,
     qkv_out[idx] = val;
 }
 
-__global__ void gdp_recurrence_batch_kernel(float *__restrict__ memory,
-                                            float *__restrict__ history,
-                                            const float *__restrict__ qkv,
-                                            const float *__restrict__ taps,
-                                            const float *__restrict__ beta,
-                                            const float *__restrict__ decay,
-                                            const float *__restrict__ log_a,
-                                            const float *__restrict__ bias,
-                                            const float *__restrict__ gate,
-                                            const float *__restrict__ gain,
-                                            float *__restrict__ out,
-                                            unsigned T,
-                                            float *__restrict__ snap_mem,
-                                            float *__restrict__ snap_hist,
-                                            bool save_snaps) {
-    const int h = blockIdx.x;
-    const int j = threadIdx.x;
-    __shared__ float x[kGdpW], y[kGdpV], inv[kGdpR + 1];
-
-    const std::size_t mem_head_n = std::size_t(kGdpV) * kGdpK;
-    const std::size_t hist_head_n = std::size_t(kGdpW) * kGdpTap;
-    const std::size_t mem_total_n = std::size_t(kGdpHeads) * mem_head_n;
-    const std::size_t hist_total_n = std::size_t(kGdpHeads) * hist_head_n;
-
-    for (unsigned tok = 0; tok < T; ++tok) {
-        const float *inp = qkv + std::size_t(tok) * kGdpHeads * kGdpW;
-        for (int i = j; i < kGdpW; i += blockDim.x) {
-            const int c = h * kGdpW + i;
-            float *p = history + c * kGdpTap;
-            float a = 0.0f;
-            for (int t = 0; t < kGdpTap; ++t) {
-                p[t] = (t + 1 < kGdpTap) ? p[t + 1] : inp[c];
-                a += p[t] * taps[c * kGdpTap + t];
-            }
-            x[i] = a / (1.0f + expf(-a));
-        }
-        __syncthreads();
-        if (j <= kGdpR) {
-            float ss = 1e-6f;
-            for (int i = 0; i < kGdpK; ++i)
-                ss += x[j * kGdpK + i] * x[j * kGdpK + i];
-            inv[j] = 1.0f / sqrtf(ss);
-        }
-        __syncthreads();
-        for (int i = j; i < (1 + kGdpR) * kGdpK; i += blockDim.x)
-            x[i] *= inv[i / kGdpK];
-        __syncthreads();
-        if (j < kGdpV) {
-            const float dt = decay[std::size_t(tok) * kGdpHeads + h] + bias[h];
-            const float retain = expf(fmaxf(-20.0f, -expf(log_a[h]) * (fmaxf(dt, 0.0f) + log1pf(expf(-fabsf(dt))))));
-            float *s = memory + (std::size_t(h) * kGdpV + j) * kGdpK;
-            for (int i = 0; i < kGdpK; ++i)
-                s[i] *= retain;
-            for (int r = 0; r < kGdpR; ++r) {
-                const float *key = x + (r + 1) * kGdpK;
-                float d = x[(1 + kGdpR) * kGdpK + r * kGdpV + j];
-                for (int i = 0; i < kGdpK; ++i)
-                    d -= key[i] * s[i];
-                d /= 1.0f + expf(-beta[(std::size_t(tok) * kGdpHeads + h) * kGdpR + r]);
-                for (int i = 0; i < kGdpK; ++i)
-                    s[i] += key[i] * d;
-            }
-            float a = 0.0f;
-            for (int i = 0; i < kGdpK; ++i)
-                a += x[i] * s[i];
-            const float g = gate[(std::size_t(tok) * kGdpHeads + h) * kGdpV + j];
-            y[j] = a / sqrtf(float(kGdpK)) * (g / (1.0f + expf(-g)));
-        }
-        __syncthreads();
-        if (j < kGdpV) {
-            float ss = 0.0f;
-            for (int i = 0; i < kGdpV; ++i)
-                ss += y[i] * y[i];
-            const int b = h * kGdpV + j;
-            out[std::size_t(tok) * kGdpHeads * kGdpV + b] = y[j] * gain[b] / sqrtf(ss / kGdpV + 1e-5f);
-        }
-        if (save_snaps && snap_mem && snap_hist && tok + 1 < T) {
-            float *sm = snap_mem + std::size_t(tok) * mem_total_n + std::size_t(h) * mem_head_n;
-            float *sh = snap_hist + std::size_t(tok) * hist_total_n + std::size_t(h) * hist_head_n;
-            if (j < kGdpV) {
-                const float *s = memory + (std::size_t(h) * kGdpV + j) * kGdpK;
-                for (int i = 0; i < kGdpK; ++i)
-                    sm[j * kGdpK + i] = s[i];
-            }
-            for (int i = j; i < kGdpW; i += blockDim.x) {
-                const int c = h * kGdpW + i;
-                for (int t = 0; t < kGdpTap; ++t)
-                    sh[i * kGdpTap + t] = history[c * kGdpTap + t];
-            }
-        }
-        __syncthreads();
-    }
-}
-
 // Fast parallel prefill kernels for GDP (T > 1 && !save_snaps):
 // 1. Conv1d + SiLU + L2-norm across all (h, tok) in parallel
 // 2. Update conv1d history buffer (race-free after step 1)
@@ -1095,6 +1105,70 @@ __global__ void gdp_update_history_batch_kernel(const float *__restrict__ qkv,
         hist_p[t] = tmp[t];
 }
 
+// Fused conv1d + SiLU + L2-norm + history update (and optional per-token snapshot for MTP verify).
+__global__ void gdp_conv_norm_update_kernel(const float *__restrict__ qkv,
+                                            float *__restrict__ history,
+                                            const float *__restrict__ taps,
+                                            float *__restrict__ x_out,
+                                            float *__restrict__ snap_hist,
+                                            unsigned T,
+                                            bool save_snaps) {
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    const std::size_t hist_head_n = std::size_t(kGdpW) * kGdpTap;
+    const std::size_t hist_total_n = std::size_t(kGdpHeads) * hist_head_n;
+    __shared__ float x[kGdpW], inv[kGdpR + 1];
+
+    for (unsigned tok = 0; tok < T; ++tok) {
+        const float *inp = qkv + std::size_t(tok) * kGdpHeads * kGdpW;
+        for (int i = j; i < kGdpW; i += blockDim.x) {
+            const int c = h * kGdpW + i;
+            float *hist_p = history + c * kGdpTap;
+            const float *tap_p = taps + c * kGdpTap;
+            float a = 0.0f;
+            #pragma unroll
+            for (int t = 0; t < kGdpTap; ++t) {
+                const float v = (t + 1 < kGdpTap) ? hist_p[t + 1] : inp[c];
+                hist_p[t] = v;
+                a += v * tap_p[t];
+            }
+            x[i] = a / (1.0f + expf(-a));
+        }
+        __syncthreads();
+
+        const int warp = j >> 5;
+        const int lane = j & 31;
+        if (warp <= kGdpR) {
+            const int base = warp * kGdpK;
+            float ss = x[base + lane] * x[base + lane]
+                     + x[base + lane + 32] * x[base + lane + 32]
+                     + x[base + lane + 64] * x[base + lane + 64]
+                     + x[base + lane + 96] * x[base + lane + 96];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                ss += __shfl_xor_sync(0xffffffffu, ss, off);
+            if (lane == 0)
+                inv[warp] = 1.0f / sqrtf(ss + 1e-6f);
+        }
+        __syncthreads();
+
+        float *dst = x_out + (std::size_t(tok) * kGdpHeads + h) * kGdpW;
+        for (int i = j; i < kGdpW; i += blockDim.x) {
+            dst[i] = (i < (1 + kGdpR) * kGdpK) ? (x[i] * inv[i / kGdpK]) : x[i];
+        }
+        if (save_snaps && snap_hist && tok + 1 < T) {
+            float *sh = snap_hist + std::size_t(tok) * hist_total_n + std::size_t(h) * hist_head_n;
+            for (int i = j; i < kGdpW; i += blockDim.x) {
+                const float *hist_p = history + (h * kGdpW + i) * kGdpTap;
+                #pragma unroll
+                for (int t = 0; t < kGdpTap; ++t)
+                    sh[i * kGdpTap + t] = hist_p[t];
+            }
+        }
+        if (T > 1U) __syncthreads();
+    }
+}
+
 // Grid: (kGdpHeads=40, kGdpV/4=16) = 640 blocks; Block: 128 threads (4 warps)
 __global__ void gdp_state_batch_kernel(float *__restrict__ memory,
                                        const float *__restrict__ x_in,
@@ -1104,7 +1178,9 @@ __global__ void gdp_state_batch_kernel(float *__restrict__ memory,
                                        const float *__restrict__ bias,
                                        const float *__restrict__ gate,
                                        float *__restrict__ out,
-                                       unsigned T) {
+                                       unsigned T,
+                                       float *__restrict__ snap_mem = nullptr,
+                                       bool save_snaps = false) {
     const int h = blockIdx.x;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1122,6 +1198,7 @@ __global__ void gdp_state_batch_kernel(float *__restrict__ memory,
     const std::size_t x_stride = std::size_t(kGdpHeads) * kGdpW;
     const std::size_t b_stride = std::size_t(kGdpHeads) * kGdpR;
     const std::size_t v_stride = std::size_t(kGdpHeads) * kGdpV;
+    const std::size_t mem_total_n = std::size_t(kGdpHeads) * kGdpV * kGdpK;
 
     for (unsigned tok = 0; tok < T; ++tok) {
         const float dt = decay[std::size_t(tok) * kGdpHeads + h] + bias_h;
@@ -1162,6 +1239,13 @@ __global__ void gdp_state_batch_kernel(float *__restrict__ memory,
             const std::size_t out_idx = std::size_t(tok) * v_stride + h * kGdpV + j;
             const float g = gate[out_idx];
             out[out_idx] = a * inv_sqrt_k * (g / (1.0f + expf(-g)));
+        }
+        if (save_snaps && snap_mem && tok + 1 < T) {
+            float *sm = snap_mem + std::size_t(tok) * mem_total_n + (std::size_t(h) * kGdpV + j) * kGdpK;
+            sm[lane] = s0;
+            sm[lane + 32] = s1;
+            sm[lane + 64] = s2;
+            sm[lane + 96] = s3;
         }
     }
 
@@ -1266,25 +1350,6 @@ __global__ void dsa_round_iq_e4m3_kernel(const float *__restrict__ iq_in,
     const float scale = dev_group_scale(src, kDsaIdxDim);
     for (unsigned j = 0; j < kDsaIdxDim; ++j)
         dst[j] = scale * sf::e4m3(sf::e4m3_encode(src[j] / scale));
-}
-
-__global__ void dsa_index_scores_kernel(const std::uint8_t *__restrict__ keys,
-                                        const float *__restrict__ scales,
-                                        const float *__restrict__ q,
-                                        const float *__restrict__ w,
-                                        float *__restrict__ scores,
-                                        unsigned n) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float sc = scales[i];
-    float sum = 0.0f;
-    for (unsigned h = 0; h < kDsaIdxHeads; ++h) {
-        float a = 0.0f;
-        for (unsigned j = 0; j < kDsaIdxDim; ++j)
-            a += q[h * kDsaIdxDim + j] * sf::e4m3(keys[std::size_t(i) * kDsaIdxDim + j]) * sc;
-        sum += w[h] * fmaxf(a, 0.0f);
-    }
-    scores[i] = sum / sqrtf(float(kDsaIdxDim * kDsaIdxHeads));
 }
 
 // Causal full-context attention (when n <= kDsaTop) or selected top-k attention (when n > kDsaTop).
@@ -1433,48 +1498,6 @@ __global__ void dsa_attend_causal_batch_online_kernel(const std::uint8_t *__rest
         out[tid] = acc / running_sum;
 }
 
-__global__ void dsa_attend_selected_kernel(const std::uint8_t *__restrict__ kv,
-                                           const float *__restrict__ kv_scales,
-                                           const unsigned *__restrict__ ids,
-                                           const float *__restrict__ q_all,
-                                           float *__restrict__ out_all,
-                                           unsigned n_sel) {
-    const unsigned h = blockIdx.x;
-    const unsigned tid = threadIdx.x;
-    const float *q = q_all + h * kDsaDim;
-    float *out = out_all + h * kDsaDim;
-    extern __shared__ float scores[];
-    const float inv_sqrt_d = 1.0f / sqrtf(float(kDsaDim));
-    for (unsigned s = tid; s < n_sel; s += blockDim.x) {
-        const unsigned p = ids[s];
-        const std::uint8_t *kp = kv + std::size_t(p) * 2U * kDsaDim;
-        const float sc0 = kv_scales[std::size_t(p) * 4U];
-        const float sc1 = kv_scales[std::size_t(p) * 4U + 1U];
-        float a = 0.0f;
-        for (unsigned i = 0; i < 128U; ++i)
-            a += q[i] * sf::e4m3(kp[i]) * sc0;
-        for (unsigned i = 128U; i < kDsaDim; ++i)
-            a += q[i] * sf::e4m3(kp[i]) * sc1;
-        scores[s] = a * inv_sqrt_d;
-    }
-    __syncthreads();
-    if (tid < kDsaDim) {
-        float peak = -INFINITY;
-        for (unsigned s = 0; s < n_sel; ++s)
-            peak = fmaxf(peak, scores[s]);
-        float total = 0.0f, sum = 0.0f;
-        for (unsigned s = 0; s < n_sel; ++s) {
-            const float w = expf(scores[s] - peak);
-            total += w;
-            const unsigned p = ids[s];
-            const float v = sf::e4m3(kv[(std::size_t(p) * 2U + 1U) * kDsaDim + tid]) *
-                            kv_scales[std::size_t(p) * 4U + 2U + (tid >> 7)];
-            sum += w * v;
-        }
-        out[tid] = sum / total;
-    }
-}
-
 // IEEE-754 float -> descending monotonic uint32 key (larger float => smaller key, NaN => 0xFFFFFFFF)
 __device__ __forceinline__ std::uint32_t dsa_float_to_desc_key(float f) {
     if (isnan(f)) return 0xFFFFFFFFU;
@@ -1484,7 +1507,7 @@ __device__ __forceinline__ std::uint32_t dsa_float_to_desc_key(float f) {
 }
 
 // Tiled batched DSA indexer score kernel: loads/dequantizes BK=16 E4M3 keys once per BQ=8 queries.
-// Exact math matches dsa_index_scores_kernel: sum_h w[h] * max(dot(q_h, k), 0) / sqrt(128 * 8).
+// Exact math: sum_h w[h] * max(dot(q_h, k), 0) / sqrt(128 * 8).
 __global__ __launch_bounds__(128) void dsa_index_scores_batch_kernel(
     const std::uint8_t *__restrict__ keys,
     const float *__restrict__ scales,
@@ -1501,7 +1524,7 @@ __global__ __launch_bounds__(128) void dsa_index_scores_batch_kernel(
     constexpr unsigned M = 128U;
     constexpr unsigned HEADS = 8U;
 
-    __shared__ float s_k[BK][M]; // 8 KiB
+    __shared__ float s_k[BK][M + 1U]; // +1 pad eliminates 16-way shared memory bank conflict
 
     const unsigned tid = threadIdx.x;
     const unsigned kt = blockIdx.x * BK;
@@ -1692,50 +1715,6 @@ __global__ __launch_bounds__(256) void dsa_topk_batch_kernel(
     }
 }
 
-__global__ void dsa_attend_selected_batch_kernel(const std::uint8_t *__restrict__ kv,
-                                                 const float *__restrict__ kv_scales,
-                                                 const unsigned *__restrict__ ids_all,
-                                                 const float *__restrict__ q_all,
-                                                 float *__restrict__ out_all,
-                                                 unsigned n_sel) {
-    const unsigned h = blockIdx.x;
-    const unsigned t = blockIdx.y;
-    const unsigned tid = threadIdx.x;
-    const unsigned *ids = ids_all + std::size_t(t) * n_sel;
-    const float *q = q_all + (std::size_t(t) * kDsaHeads + h) * kDsaDim;
-    float *out = out_all + (std::size_t(t) * kDsaHeads + h) * kDsaDim;
-    extern __shared__ float scores[];
-    const float inv_sqrt_d = 1.0f / sqrtf(float(kDsaDim));
-    for (unsigned s = tid; s < n_sel; s += blockDim.x) {
-        const unsigned p = ids[s];
-        const std::uint8_t *kp = kv + std::size_t(p) * 2U * kDsaDim;
-        const float sc0 = kv_scales[std::size_t(p) * 4U];
-        const float sc1 = kv_scales[std::size_t(p) * 4U + 1U];
-        float a = 0.0f;
-        for (unsigned i = 0; i < 128U; ++i)
-            a += q[i] * sf::e4m3(kp[i]) * sc0;
-        for (unsigned i = 128U; i < kDsaDim; ++i)
-            a += q[i] * sf::e4m3(kp[i]) * sc1;
-        scores[s] = a * inv_sqrt_d;
-    }
-    __syncthreads();
-    if (tid < kDsaDim) {
-        float peak = -INFINITY;
-        for (unsigned s = 0; s < n_sel; ++s)
-            peak = fmaxf(peak, scores[s]);
-        float total = 0.0f, sum = 0.0f;
-        for (unsigned s = 0; s < n_sel; ++s) {
-            const float w = expf(scores[s] - peak);
-            total += w;
-            const unsigned p = ids[s];
-            const float v = sf::e4m3(kv[(std::size_t(p) * 2U + 1U) * kDsaDim + tid]) *
-                            kv_scales[std::size_t(p) * 4U + 2U + (tid >> 7)];
-            sum += w * v;
-        }
-        out[tid] = sum / total;
-    }
-}
-
 // Grouped 4-head selected attention: decodes shared E4M3 K/V once per 4 heads (4x fewer decodes/reads).
 // Grid: (kDsaHeads/4, q_cnt); Block: 256; smem: 4 * n_sel * sizeof(float) (32 KiB for n_sel=2048).
 __global__ __launch_bounds__(256) void dsa_attend_selected_batch_h4_kernel(
@@ -1747,11 +1726,6 @@ __global__ __launch_bounds__(256) void dsa_attend_selected_batch_h4_kernel(
     unsigned n_sel) {
     ::strix::cuda_core::attend_mqa_h4<kDsaHeads, kDsaDim, true>(
         kv, kv_scales, nullptr, ids_all, q_all, out_all, n_sel, n_sel);
-}
-
-__global__ void fill_iota_kernel(unsigned *out, unsigned n) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = i;
 }
 
 // ---------------------------------------------------------------------------
@@ -1854,21 +1828,34 @@ __global__ void ts_residency_mask_kernel(ts_dg_device_view view,
 // Planar MXFP4+E8M0 TierStream kernels (zero 11.73 MiB staging copy!)
 // ---------------------------------------------------------------------------
 #ifdef STRIX_ROW_TIERSTREAM
-// Single-token routed W1: grid = (ceil(kHidden/4), kTopK), block = 128 (4 warps)
+// Single-token or batched 1-pass routed W1: grid = (ceil(kHidden/8), T * kTopK), block = 256 (8 warps)
+// Thread 0 resolves ts_dg_slot once per CTA (256x fewer volatile loads) and caches
+// z (6 KiB) in shared memory across all 8 warps.
+template <bool Batched = false>
 __global__ void mxfp4_w1_routed_ts_kernel(ts_dg_device_view view,
                                           int gated_layer,
                                           const unsigned *__restrict__ routed_ids,
                                           const float *__restrict__ z,
                                           float *__restrict__ act_slots,
                                           float clamp) {
+    __shared__ int64_t s_ts_slot;
+    __shared__ float4 s_z4[kLatent >> 2]; // 6 KiB
     const unsigned slot_k = blockIdx.y;
-    const unsigned unit = routed_ids[slot_k];
-    const int64_t ts_slot = ts_dg_slot(&view, gated_layer, int32_t(unit));
+    const unsigned tok = Batched ? (slot_k / kTopK) : 0U;
+    if (threadIdx.x == 0U) {
+        const unsigned unit = routed_ids[slot_k];
+        s_ts_slot = ts_dg_slot(&view, gated_layer, int32_t(unit));
+    }
+    const float4 *z4_in = reinterpret_cast<const float4 *>(z + std::size_t(tok) * kLatent);
+    for (unsigned i = threadIdx.x; i < (kLatent >> 2); i += blockDim.x)
+        s_z4[i] = __ldg(z4_in + i);
+    __syncthreads();
+    const int64_t ts_slot = s_ts_slot;
     if (ts_slot < 0) return;
 
     const unsigned wid = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31U;
-    const unsigned r = blockIdx.x * 4U + wid;
+    const unsigned r = blockIdx.x * 8U + wid;
     if (r >= kHidden) return;
 
     const auto part = view.parts[0];
@@ -1876,7 +1863,6 @@ __global__ void mxfp4_w1_routed_ts_kernel(ts_dg_device_view view,
     constexpr unsigned n_grp = kLatent >> 5; // 48
     const uint4 *w4 = reinterpret_cast<const uint4 *>(base + kW1WOff + std::size_t(r) * (kLatent >> 1));
     const std::uint8_t *s_row = base + kW1SOff + std::size_t(r) * n_grp;
-    const float4 *x4 = reinterpret_cast<const float4 *>(z);
 
     float acc = 0.0f;
     for (unsigned g = lane; g < n_grp; g += 32U) {
@@ -1885,8 +1871,8 @@ __global__ void mxfp4_w1_routed_ts_kernel(ts_dg_device_view view,
         const unsigned xb = g << 3;
         float part_sum = 0.0f;
         auto dot_u32 = [&](std::uint32_t u, unsigned off) {
-            const float4 a = __ldg(x4 + xb + off);
-            const float4 b = __ldg(x4 + xb + off + 1U);
+            const float4 a = s_z4[xb + off];
+            const float4 b = s_z4[xb + off + 1U];
             part_sum = fmaf(dev_e2m1_2x(u), a.x, part_sum);
             part_sum = fmaf(dev_e2m1_2x(u >> 4), a.y, part_sum);
             part_sum = fmaf(dev_e2m1_2x(u >> 8), a.z, part_sum);
@@ -1913,9 +1899,14 @@ __global__ void mxfp4_w2_routed_ts_kernel(ts_dg_device_view view,
                                           const unsigned *__restrict__ routed_ids,
                                           const float *__restrict__ act_slots,
                                           float *__restrict__ y_slots) {
+    __shared__ int64_t s_ts_slot;
     const unsigned slot_k = blockIdx.y;
-    const unsigned unit = routed_ids[slot_k];
-    const int64_t ts_slot = ts_dg_slot(&view, gated_layer, int32_t(unit));
+    if (threadIdx.x == 0U) {
+        const unsigned unit = routed_ids[slot_k];
+        s_ts_slot = ts_dg_slot(&view, gated_layer, int32_t(unit));
+    }
+    __syncthreads();
+    const int64_t ts_slot = s_ts_slot;
     if (ts_slot < 0) return;
 
     const unsigned wid = threadIdx.x >> 5;
@@ -1959,6 +1950,25 @@ __global__ void mxfp4_w2_routed_ts_kernel(ts_dg_device_view view,
         y_slots[std::size_t(slot_k) * kLatent + r] = acc;
 }
 
+using VerifyExpertGroup = ::strix::cuda_core::moe_verify_dedup::VerifyExpertGroup;
+
+struct FlashVerifyDedupTraits {
+    static constexpr std::size_t kW1WOff = ::strix::nemochonk::flash_fast_cuda::kW1WOff;
+    static constexpr std::size_t kW1SOff = ::strix::nemochonk::flash_fast_cuda::kW1SOff;
+    static constexpr std::size_t kW2WOff = ::strix::nemochonk::flash_fast_cuda::kW2WOff;
+    static constexpr std::size_t kW2SOff = ::strix::nemochonk::flash_fast_cuda::kW2SOff;
+    static constexpr float kUnit = ::strix::core::rot_lut_pair::kUnit;
+    static __device__ __forceinline__ int64_t slot(const ts_dg_device_view &view, int gated_layer, int32_t unit) {
+        return ts_dg_slot(&view, gated_layer, unit);
+    }
+    static __device__ __forceinline__ float e2m1_2x(std::uint32_t nib) { return dev_e2m1_2x(nib); }
+    static __device__ __forceinline__ float e8m0(std::uint8_t e) { return dev_e8m0(e); }
+    static __device__ __forceinline__ float apply_act(float v, float clamp) { return apply_sq_clamp(v, clamp); }
+    static __device__ __forceinline__ std::uint16_t half_bits(std::uint32_t f) {
+        return ::strix::core::rot_lut_pair::half_bits(f);
+    }
+};
+
 __global__ void reduce_routed_slots_kernel(const float *__restrict__ y_slots,
                                            const float *__restrict__ wts,
                                            float *__restrict__ mixed,
@@ -1970,6 +1980,445 @@ __global__ void reduce_routed_slots_kernel(const float *__restrict__ y_slots,
         sum += scale * wts[k] * y_slots[std::size_t(k) * kLatent + r];
     mixed[r] = sum;
 }
+
+// ---------------------------------------------------------------------------
+// Opt-in H64 rot-lut (225 / 275 / 325) TierStream kernels (zero NVMe stalls,
+// ts_dg_slot() thread-0 + __shared__ broadcast for AR + MTP CUDA Graphs!)
+// ---------------------------------------------------------------------------
+namespace rot_lut_ts {
+
+struct Tables225 {
+    using Format = ::strix::core::rot_lut225::device::Pair225;
+    static constexpr auto x = ::strix::cuda::core::rot_lut325::table8(::strix::core::rot_lut225::kX);
+    static constexpr auto y = ::strix::cuda::core::rot_lut325::table8(::strix::core::rot_lut225::kY);
+    static constexpr auto x_levels = ::strix::cuda::core::rot_lut325::signed_table8(::strix::core::rot_lut225::kX);
+    static constexpr auto y_levels = ::strix::cuda::core::rot_lut325::signed_table8(::strix::core::rot_lut225::kY);
+};
+struct Tables275 {
+    using Format = ::strix::core::rot_lut275::device::Pair275;
+    static constexpr auto x = ::strix::cuda::core::rot_lut325::table(::strix::core::rot_lut275::kX);
+    static constexpr auto y = ::strix::cuda::core::rot_lut325::table(::strix::core::rot_lut275::kY);
+    static constexpr auto x_levels = ::strix::cuda::core::rot_lut325::signed_table(::strix::core::rot_lut275::kX);
+    static constexpr auto y_levels = ::strix::cuda::core::rot_lut325::signed_table(::strix::core::rot_lut275::kY);
+};
+using Warp225 = ::strix::cuda::core::rot_lut325::Warp32Of<Tables225>;
+using Warp275 = ::strix::cuda::core::rot_lut325::Warp32Of<Tables275>;
+using Warp325 = ::strix::cuda::core::rot_lut325::Warp32;
+
+inline constexpr unsigned kGroup = ::strix::core::rot_lut_pair::kGroup;       // 64
+inline constexpr unsigned kW1Groups = kLatent / kGroup;                       // 24
+inline constexpr unsigned kW1Lanes = 8U;                                      // 24 & -24
+inline constexpr unsigned kW1PanelRows = 32U / kW1Lanes;                      // 4
+inline constexpr unsigned kW1Panels = kHidden / kW1PanelRows;                 // 1792
+inline constexpr unsigned kW1KSteps = kW1Groups / kW1Lanes;                   // 3
+
+inline constexpr unsigned kW2Groups = kHidden / kGroup;                       // 112
+inline constexpr unsigned kW2Lanes = 16U;                                     // 112 & -112
+inline constexpr unsigned kW2PanelRows = 32U / kW2Lanes;                      // 2
+inline constexpr unsigned kW2Panels = kLatent / kW2PanelRows;                 // 768
+inline constexpr unsigned kW2KSteps = kW2Groups / kW2Lanes;                   // 7
+
+template <class Ops>
+__global__ void stage_a8_kernel(const float *__restrict__ input,
+                                std::int8_t *__restrict__ codes,
+                                float *__restrict__ steps,
+                                unsigned groups) {
+    ::strix::core::rot_lut325::device::stage_a8_row<Ops>(
+        ::strix::core::rot_lut325::device::StageA8{input, codes, steps, groups, nullptr, nullptr},
+        blockIdx.y);
+}
+
+// Routed W1 with thread-0 ts_dg_slot() + __shared__ broadcast (Chunk=1 / Batched T<=4).
+// Grid: (ceil(kW1Panels / 4), T * kTopK), Block: 128 (4 warps).
+template <class Ops, bool Batched = false>
+__global__ __launch_bounds__(128) void w1_routed_ts_kernel(ts_dg_device_view view,
+                                                           int gated_layer,
+                                                           const unsigned *__restrict__ routed_ids,
+                                                           const std::int8_t *__restrict__ z_codes,
+                                                           const float *__restrict__ z_steps,
+                                                           float *__restrict__ act_slots,
+                                                           float clamp) {
+    using Format = typename Ops::Format;
+    constexpr unsigned kTileBytes = Format::kTileBytes;
+    constexpr unsigned kZVecs = kLatent / 16U; // 96 uint4s (1.5 KiB)
+    __shared__ int64_t s_ts_slot;
+    __shared__ uint4 s_z_codes[kZVecs];
+    __shared__ float s_z_steps[kW1Groups];
+
+    const unsigned slot_k = blockIdx.y;
+    const unsigned tok = Batched ? (slot_k / kTopK) : 0U;
+    if (threadIdx.x == 0U) {
+        const unsigned unit = routed_ids[slot_k];
+        s_ts_slot = ts_dg_slot(&view, gated_layer, int32_t(unit));
+    }
+    const uint4 *zc_in = reinterpret_cast<const uint4 *>(z_codes + std::size_t(tok) * kLatent);
+    const float *zs_in = z_steps + std::size_t(tok) * kW1Groups;
+    if (threadIdx.x < kZVecs) s_z_codes[threadIdx.x] = __ldg(zc_in + threadIdx.x);
+    if (threadIdx.x < kW1Groups) s_z_steps[threadIdx.x] = __ldg(zs_in + threadIdx.x);
+    __syncthreads();
+
+    const int64_t ts_slot = s_ts_slot;
+    if (ts_slot < 0) return;
+
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned panel = blockIdx.x * 4U + wid;
+    if (panel >= kW1Panels) return;
+
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned within = lane & (kW1Lanes - 1U);
+    const unsigned row = panel * kW1PanelRows + (lane >> 3U);
+
+    const auto part = view.parts[0];
+    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride;
+    const std::size_t tile0 = std::size_t(panel) * (kW1KSteps * kTileBytes);
+    const std::size_t tile_end = tile0 + std::size_t(kW1KSteps) * kTileBytes;
+
+    typename Format::Words pref = Format::load_global(base + tile0, lane);
+    float sum = 0.0f;
+    #pragma unroll 1
+    for (unsigned step = 0U; step < kW1KSteps; ++step) {
+        const typename Format::Words cur = pref;
+        const std::size_t next_off = tile0 + std::size_t(step + 1U) * kTileBytes;
+        const std::size_t fetch_off = (next_off < tile_end) ? next_off : (tile_end - kTileBytes);
+        if (step + 1U < kW1KSteps) pref = Format::load_global(base + fetch_off, lane);
+
+        const unsigned g = step * kW1Lanes + within;
+        const uint4 *qp = s_z_codes + g * 4U;
+        const uint4 q[4]{qp[0], qp[1], qp[2], qp[3]};
+        const float x = s_z_steps[g];
+        const float sc = Ops::widen(::strix::core::rot_lut_pair::half_bits(cur.f)) * ::strix::core::rot_lut_pair::kUnit;
+        const int dot = Format::template dot_group<Ops>(cur, q);
+        sum = fmaf(static_cast<float>(dot), sc * x, sum);
+    }
+    sum += Ops::template peer<1>(sum);
+    sum += Ops::template peer<2>(sum);
+    sum += Ops::template peer<4>(sum);
+    if (within == 0U)
+        act_slots[std::size_t(slot_k) * kHidden + row] = apply_sq_clamp(sum, clamp);
+}
+
+// Routed W2 with thread-0 ts_dg_slot() + __shared__ broadcast (Chunk=1 / Batched T<=4).
+// Grid: (ceil(kW2Panels / 4), T * kTopK), Block: 128 (4 warps).
+template <class Ops>
+__global__ __launch_bounds__(128) void w2_routed_ts_kernel(ts_dg_device_view view,
+                                                           int gated_layer,
+                                                           std::size_t w2_offset,
+                                                           const unsigned *__restrict__ routed_ids,
+                                                           const std::int8_t *__restrict__ h_codes,
+                                                           const float *__restrict__ h_steps,
+                                                           float *__restrict__ y_slots) {
+    using Format = typename Ops::Format;
+    constexpr unsigned kTileBytes = Format::kTileBytes;
+    __shared__ int64_t s_ts_slot;
+
+    const unsigned slot_k = blockIdx.y;
+    if (threadIdx.x == 0U) {
+        const unsigned unit = routed_ids[slot_k];
+        s_ts_slot = ts_dg_slot(&view, gated_layer, int32_t(unit));
+    }
+    __syncthreads();
+
+    const int64_t ts_slot = s_ts_slot;
+    if (ts_slot < 0) return;
+
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned panel = blockIdx.x * 4U + wid;
+    if (panel >= kW2Panels) return;
+
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned within = lane & (kW2Lanes - 1U);
+    const unsigned row = panel * kW2PanelRows + (lane >> 4U);
+
+    const auto part = (view.n_parts >= 2U) ? view.parts[1] : view.parts[0];
+    const std::size_t w2_off = (view.n_parts >= 2U) ? 0U : w2_offset;
+    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride + w2_off;
+    const std::size_t tile0 = std::size_t(panel) * (kW2KSteps * kTileBytes);
+    const std::size_t tile_end = tile0 + std::size_t(kW2KSteps) * kTileBytes;
+    const uint4 *h_c = reinterpret_cast<const uint4 *>(h_codes + std::size_t(slot_k) * kHidden);
+    const float *h_s = h_steps + std::size_t(slot_k) * kW2Groups;
+
+    typename Format::Words pref = Format::load_global(base + tile0, lane);
+    float sum = 0.0f;
+    #pragma unroll 1
+    for (unsigned step = 0U; step < kW2KSteps; ++step) {
+        const typename Format::Words cur = pref;
+        const std::size_t next_off = tile0 + std::size_t(step + 1U) * kTileBytes;
+        const std::size_t fetch_off = (next_off < tile_end) ? next_off : (tile_end - kTileBytes);
+        if (step + 1U < kW2KSteps) pref = Format::load_global(base + fetch_off, lane);
+
+        const unsigned g = step * kW2Lanes + within;
+        const uint4 *qp = h_c + g * 4U;
+        const uint4 q[4]{__ldg(qp), __ldg(qp + 1), __ldg(qp + 2), __ldg(qp + 3)};
+        const float x = __ldg(h_s + g);
+        const float sc = Ops::widen(::strix::core::rot_lut_pair::half_bits(cur.f)) * ::strix::core::rot_lut_pair::kUnit;
+        const int dot = Format::template dot_group<Ops>(cur, q);
+        sum = fmaf(static_cast<float>(dot), sc * x, sum);
+    }
+    sum += Ops::template peer<1>(sum);
+    sum += Ops::template peer<2>(sum);
+    sum += Ops::template peer<4>(sum);
+    sum += Ops::template peer<8>(sum);
+    if (within == 0U)
+        y_slots[std::size_t(slot_k) * kLatent + row] = sum;
+}
+
+// Per-expert W1/W2 for prefill (T > 4) when TierStream holds a single expert `eid`.
+template <class Ops>
+__global__ __launch_bounds__(128) void w1_expert_ts_kernel(ts_dg_device_view view,
+                                                           int gated_layer,
+                                                           unsigned eid,
+                                                           const std::int8_t *__restrict__ z_codes,
+                                                           const float *__restrict__ z_steps,
+                                                           const unsigned *__restrict__ tok_idx,
+                                                           unsigned n_rows,
+                                                           float *__restrict__ act_out,
+                                                           float clamp) {
+    using Format = typename Ops::Format;
+    constexpr unsigned kTileBytes = Format::kTileBytes;
+    __shared__ int64_t s_ts_slot;
+    if (threadIdx.x == 0U) s_ts_slot = ts_dg_slot(&view, gated_layer, int32_t(eid));
+    __syncthreads();
+    const int64_t ts_slot = s_ts_slot;
+    if (ts_slot < 0) return;
+
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned panel = blockIdx.x * 4U + wid;
+    const unsigned ri = blockIdx.y;
+    if (panel >= kW1Panels || ri >= n_rows) return;
+    const unsigned tok = tok_idx[ri];
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned within = lane & (kW1Lanes - 1U);
+    const unsigned row = panel * kW1PanelRows + (lane >> 3U);
+
+    const auto part = view.parts[0];
+    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride;
+    const std::size_t tile0 = std::size_t(panel) * (kW1KSteps * kTileBytes);
+    const uint4 *z_c = reinterpret_cast<const uint4 *>(z_codes + std::size_t(tok) * kLatent);
+    const float *z_s = z_steps + std::size_t(tok) * kW1Groups;
+    float sum = 0.0f;
+    #pragma unroll 1
+    for (unsigned step = 0U; step < kW1KSteps; ++step) {
+        const typename Format::Words cur = Format::load_global(base + tile0 + std::size_t(step) * kTileBytes, lane);
+        const unsigned g = step * kW1Lanes + within;
+        const uint4 *qp = z_c + g * 4U;
+        const uint4 q[4]{__ldg(qp), __ldg(qp + 1), __ldg(qp + 2), __ldg(qp + 3)};
+        const float sc = Ops::widen(::strix::core::rot_lut_pair::half_bits(cur.f)) * ::strix::core::rot_lut_pair::kUnit;
+        sum = fmaf(static_cast<float>(Format::template dot_group<Ops>(cur, q)), sc * __ldg(z_s + g), sum);
+    }
+    sum += Ops::template peer<1>(sum);
+    sum += Ops::template peer<2>(sum);
+    sum += Ops::template peer<4>(sum);
+    if (within == 0U)
+        act_out[std::size_t(ri) * kHidden + row] = apply_sq_clamp(sum, clamp);
+}
+
+template <class Ops>
+__global__ __launch_bounds__(128) void w2_expert_ts_kernel(ts_dg_device_view view,
+                                                           int gated_layer,
+                                                           std::size_t w2_offset,
+                                                           unsigned eid,
+                                                           const std::int8_t *__restrict__ h_codes,
+                                                           const float *__restrict__ h_steps,
+                                                           const unsigned *__restrict__ slot_idx,
+                                                           unsigned n_rows,
+                                                           float *__restrict__ y_slots) {
+    using Format = typename Ops::Format;
+    constexpr unsigned kTileBytes = Format::kTileBytes;
+    __shared__ int64_t s_ts_slot;
+    if (threadIdx.x == 0U) s_ts_slot = ts_dg_slot(&view, gated_layer, int32_t(eid));
+    __syncthreads();
+    const int64_t ts_slot = s_ts_slot;
+    if (ts_slot < 0) return;
+
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned panel = blockIdx.x * 4U + wid;
+    const unsigned ri = blockIdx.y;
+    if (panel >= kW2Panels || ri >= n_rows) return;
+    const unsigned dst_slot = slot_idx[ri];
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned within = lane & (kW2Lanes - 1U);
+    const unsigned row = panel * kW2PanelRows + (lane >> 4U);
+
+    const auto part = (view.n_parts >= 2U) ? view.parts[1] : view.parts[0];
+    const std::size_t w2_off = (view.n_parts >= 2U) ? 0U : w2_offset;
+    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride + w2_off;
+    const std::size_t tile0 = std::size_t(panel) * (kW2KSteps * kTileBytes);
+    const uint4 *h_c = reinterpret_cast<const uint4 *>(h_codes + std::size_t(ri) * kHidden);
+    const float *h_s = h_steps + std::size_t(ri) * kW2Groups;
+    float sum = 0.0f;
+    #pragma unroll 1
+    for (unsigned step = 0U; step < kW2KSteps; ++step) {
+        const typename Format::Words cur = Format::load_global(base + tile0 + std::size_t(step) * kTileBytes, lane);
+        const unsigned g = step * kW2Lanes + within;
+        const uint4 *qp = h_c + g * 4U;
+        const uint4 q[4]{__ldg(qp), __ldg(qp + 1), __ldg(qp + 2), __ldg(qp + 3)};
+        const float sc = Ops::widen(::strix::core::rot_lut_pair::half_bits(cur.f)) * ::strix::core::rot_lut_pair::kUnit;
+        sum = fmaf(static_cast<float>(Format::template dot_group<Ops>(cur, q)), sc * __ldg(h_s + g), sum);
+    }
+    sum += Ops::template peer<1>(sum);
+    sum += Ops::template peer<2>(sum);
+    sum += Ops::template peer<4>(sum);
+    sum += Ops::template peer<8>(sum);
+    if (within == 0U)
+        y_slots[std::size_t(dst_slot) * kLatent + row] = sum;
+}
+
+template <class Ops, bool Batched>
+inline void launch_routed_pair(ts_dg_device_view view,
+                               int gated_layer,
+                               std::size_t w2_offset,
+                               unsigned T,
+                               const unsigned *d_route_ids,
+                               const float *d_z,
+                               std::int8_t *d_z_codes,
+                               float *d_z_steps,
+                               float *d_act_slots,
+                               std::int8_t *d_h_codes,
+                               float *d_h_steps,
+                               float *d_y_slots,
+                               float clamp,
+                               cudaStream_t stream) {
+    const unsigned n_slots = Batched ? (T * kTopK) : kTopK;
+    stage_a8_kernel<Ops><<<dim3((kW1Groups + 3U) / 4U, Batched ? T : 1U), 128, 0, stream>>>(
+        d_z, d_z_codes, d_z_steps, kW1Groups);
+    w1_routed_ts_kernel<Ops, Batched><<<dim3((kW1Panels + 3U) / 4U, n_slots), 128, 0, stream>>>(
+        view, gated_layer, d_route_ids, d_z_codes, d_z_steps, d_act_slots, clamp);
+    stage_a8_kernel<Ops><<<dim3((kW2Groups + 3U) / 4U, n_slots), 128, 0, stream>>>(
+        d_act_slots, d_h_codes, d_h_steps, kW2Groups);
+    w2_routed_ts_kernel<Ops><<<dim3((kW2Panels + 3U) / 4U, n_slots), 128, 0, stream>>>(
+        view, gated_layer, w2_offset, d_route_ids, d_h_codes, d_h_steps, d_y_slots);
+}
+
+template <class Ops>
+inline void launch_routed_pair_dedup(ts_dg_device_view view,
+                                     int gated_layer,
+                                     std::size_t w2_offset,
+                                     unsigned T,
+                                     const VerifyExpertGroup *d_groups,
+                                     const float *d_z,
+                                     std::int8_t *d_z_codes,
+                                     float *d_z_steps,
+                                     float *d_act_slots,
+                                     std::int8_t *d_h_codes,
+                                     float *d_h_steps,
+                                     float *d_y_slots,
+                                     float clamp,
+                                     cudaStream_t stream) {
+    const unsigned n_slots = T * kTopK;
+    stage_a8_kernel<Ops><<<dim3((kW1Groups + 3U) / 4U, T), 128, 0, stream>>>(
+        d_z, d_z_codes, d_z_steps, kW1Groups);
+    ::strix::cuda_core::moe_verify_dedup::rot_lut_w1_routed_ts_dedup_kernel<
+        Ops, FlashVerifyDedupTraits, ts_dg_device_view,
+        kLatent, kHidden, kTopK,
+        kW1Groups, kW1Lanes, kW1PanelRows, kW1Panels, kW1KSteps>
+        <<<dim3((kW1Panels + 3U) / 4U, n_slots), 128, 0, stream>>>(
+            view, gated_layer, d_groups, d_z_codes, d_z_steps, d_act_slots, clamp);
+    stage_a8_kernel<Ops><<<dim3((kW2Groups + 3U) / 4U, n_slots), 128, 0, stream>>>(
+        d_act_slots, d_h_codes, d_h_steps, kW2Groups);
+    ::strix::cuda_core::moe_verify_dedup::rot_lut_w2_routed_ts_dedup_kernel<
+        Ops, FlashVerifyDedupTraits, ts_dg_device_view,
+        kLatent, kHidden,
+        kW2Groups, kW2Lanes, kW2PanelRows, kW2Panels, kW2KSteps>
+        <<<dim3((kW2Panels + 3U) / 4U, n_slots), 128, 0, stream>>>(
+            view, gated_layer, w2_offset, d_groups, d_h_codes, d_h_steps, d_y_slots);
+}
+
+namespace hybrid = ::strix::cuda::core::hybrid_rot_lut;
+
+struct ExpertLookup {
+    ts_dg_device_view view;
+    int layer;
+    __device__ int32_t operator()(unsigned eid) const {
+        return ts_dg_slot(&view, layer, int32_t(eid));
+    }
+};
+
+// Keep opt-in until CUDA parity and throughput are measured.
+inline bool rotlut_imma_enabled() {
+    static const bool enabled = [] {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_F422_ROTLUT_IMMA");
+        const bool res = v && std::strcmp(v, "1") == 0;
+        strix::envcfg::record("STRIX_F422_ROTLUT_IMMA", v, res ? "1" : "0");
+        return res;
+    }();
+    return enabled;
+}
+
+template <unsigned Bits>
+inline bool launch_rotlut_imma_prefill(ExpertLookup lookup, std::size_t w2_offset,
+                                       unsigned eid, unsigned n_rows, const unsigned *slots,
+                                       const std::int8_t *codes, const float *steps,
+                                       float *out, cudaStream_t stream) {
+    constexpr unsigned shift = 4U;
+    static_assert(kW2Lanes == (1U << shift) && kW2KSteps * kW2Lanes * kGroup == kHidden);
+    static_assert(kLatent % 16U == 0U && kW2Panels * kW2PanelRows == kLatent);
+    if (!hybrid::should_use_imma(n_rows, kLatent, shift) || !rotlut_imma_enabled()) return false;
+
+    const bool split = lookup.view.n_parts >= 2U;
+    const auto &part = lookup.view.parts[split ? 1 : 0];
+    const std::size_t offset = split ? 0U : w2_offset;
+    constexpr auto bytes = std::size_t(kW2Panels) * kW2KSteps * hybrid::FormatTraits<Bits>::kTileBytes;
+    if (!part.base || offset > part.bytes || bytes > part.bytes - offset ||
+        part.stride < offset + bytes || part.stride % 16U ||
+        (reinterpret_cast<std::uintptr_t>(part.base) + offset) % 16U ||
+        reinterpret_cast<std::uintptr_t>(codes) % 16U) return false;
+
+    using Plain = hybrid::rld::Plain;
+    // The device body is empty for images compiled below sm_80.
+    cudaFuncAttributes attr{};
+    gpu::check(cudaFuncGetAttributes(&attr, hybrid::prefill_imma_slot_kernel<Bits, Plain, kW2Lanes, true, ExpertLookup>));
+    if (attr.binaryVersion < 80 || attr.ptxVersion < 80) return false;
+
+    hybrid::PrefillImmaArgs<ExpertLookup> args{};
+    args.arenas[0] = {static_cast<const std::uint8_t *>(part.base) + offset, part.stride};
+    args.lookup = lookup;
+    args.codes = codes;
+    args.steps = steps;
+    args.out = out;
+    args.single_count = n_rows;
+    args.single_expert = eid;
+    args.pairs.pair_inputs = true; // compact H rows, scatter Y to original route slots
+    args.pairs.output_slots = slots;
+    args.rows = kLatent;
+    args.lane_shift = shift;
+    args.ksteps = kW2KSteps;
+    args.panels = kW2Panels;
+    args.groups = kW2Groups;
+    gpu::check(hybrid::launch_prefill_imma_slot<Bits, Plain>(args, 1U, (n_rows + 15U) / 16U, stream));
+    return true;
+}
+
+template <class Ops>
+inline void launch_expert_pair(ts_dg_device_view view,
+                               int gated_layer,
+                               std::size_t w2_offset,
+                               unsigned eid,
+                               unsigned n_rows,
+                               const unsigned *toks_p,
+                               const unsigned *slots_p,
+                               const std::int8_t *d_z_codes,
+                               const float *d_z_steps,
+                               float *d_act_slots,
+                               std::int8_t *d_h_codes,
+                               float *d_h_steps,
+                               float *d_y_slots,
+                               float clamp,
+                               cudaStream_t stream) {
+    w1_expert_ts_kernel<Ops><<<dim3((kW1Panels + 3U) / 4U, n_rows), 128, 0, stream>>>(
+        view, gated_layer, eid, d_z_codes, d_z_steps, toks_p, n_rows, d_act_slots, clamp);
+    stage_a8_kernel<Ops><<<dim3((kW2Groups + 3U) / 4U, n_rows), 128, 0, stream>>>(
+        d_act_slots, d_h_codes, d_h_steps, kW2Groups);
+    // W1 has eight lanes per row (unsupported by IMMA). Only W2 uses 16.
+    if constexpr (std::is_same_v<Ops, Warp275> || std::is_same_v<Ops, Warp325>) {
+        constexpr unsigned bits = std::is_same_v<Ops, Warp275> ? 275U : 325U;
+        if (launch_rotlut_imma_prefill<bits>({view, gated_layer}, w2_offset, eid, n_rows,
+                                             slots_p, d_h_codes, d_h_steps, d_y_slots, stream)) return;
+    }
+    w2_expert_ts_kernel<Ops><<<dim3((kW2Panels + 3U) / 4U, n_rows), 128, 0, stream>>>(
+        view, gated_layer, w2_offset, eid, d_h_codes, d_h_steps, slots_p, n_rows, d_y_slots);
+}
+
+} // namespace rot_lut_ts
 
 // Coalesced MXFP4+E8M0 planar -> BF16 dequant directly from TierStream VRAM slot!
 // Reads each expert weight byte EXACTLY ONCE (eliminates n_rows x redundant weight reads).
@@ -2294,6 +2743,13 @@ inline void launch_mxfp4_multi_ts_pair(ts_dg_device_view view,
 // Native Blackwell sm_120a mxf8f6f4 (FP4xFP8) prefill path for Flash-422B
 // 2-matrix clamped ReLU(x)^2 experts. Opt-in via STRIX_F422_PF_MXF8=1.
 // ---------------------------------------------------------------------------
+// Read once at binding, from the same device image as the two kernel bodies.
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+static __device__ __constant__ int mxf8_native_image = 1;
+#else
+static __device__ __constant__ int mxf8_native_image = 0;
+#endif
+
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
 __device__ __forceinline__ unsigned mxf8_expand4(unsigned short value) {
     unsigned x = value;
@@ -2536,6 +2992,8 @@ class FlashFastCudaRunner {
 
     std::vector<CudaLayer> layers_;
     std::unique_ptr<CudaMTP> mtp_;
+    strix::spec::AdaptiveMtpPlanner adaptive_mtp_planner_{};
+    bool adaptive_mtp_enabled_ = false; // opt-in; default preserves fixed mtp_k_ behavior
     DevBuf<float> final_norm_;
     ReadCoeff final_read_{};
     Bf16Mat lm_head_;
@@ -2544,16 +3002,37 @@ class FlashFastCudaRunner {
 
     // Expert backends (non-owning, owned by caller/Runner)
 #ifdef STRIX_ROW_TIERSTREAM
+    struct TsExpertLayout {
+        unsigned rot_lut_bits = 0;         // 0 = default planar MXFP4+E8M0; 225/275/325 = rot-lut
+        std::size_t expert_bytes = kExpertBytes;
+        std::size_t w1_bytes = kW1WBytes + kW1SBytes;
+        std::size_t w2_offset = kW2WOff;
+    };
     gpu::GatedBank *ts_bank_ = nullptr;
     tier::HintPriorRecorder *hint_prior_recorder_ = nullptr;
-    std::vector<unsigned> h_capture_routes_;
     ts_dg_device_view ts_view_{};
+    unsigned rot_lut_ts_bits_ = 0;
+    TsExpertLayout ts_layout_{};
+    // Empty for uniform banks. Device launches receive a gated index, not a model slot.
+    std::vector<TsExpertLayout> ts_layouts_;
+    const TsExpertLayout &ts_layout_for(int g) const {
+        return ts_layouts_.empty() ? ts_layout_ : ts_layouts_.at(std::size_t(g));
+    }
+    static TsExpertLayout rot_lut_layout(unsigned bits) {
+        if (!rot_lut::valid_bits(bits))
+            throw std::invalid_argument("flash_fast_cuda: invalid rot-lut bits (expected 225, 275, or 325)");
+        const auto s = rot_lut::byte_summary(static_cast<rot_lut::Bits>(bits), 1U, kHidden, kLatent, 1U);
+        return {bits, std::size_t(s.layer_bytes), std::size_t(s.w1_bytes), std::size_t(s.w1_bytes)};
+    }
+    DevBuf<std::int8_t> d_rlut_z_codes_, d_rlut_h_codes_;
+    DevBuf<float> d_rlut_z_steps_, d_rlut_h_steps_;
     bool ts_1pass_enabled_ = true; // default on; override with STRIX_F422_TS_1PASS=0
     bool ts_t1_overlap_enabled_ = true; // default on; override with STRIX_F422_TS_T1_OVERLAP=0
     bool ts_1pass_open_ = false;
     std::unique_ptr<gpu::Buffer<unsigned>> ts_route_view_buf_;
     std::vector<std::vector<int32_t>> ts_last_hot_;
     DevBuf<uint32_t> d_res_mask_;
+    DevBuf<VerifyExpertGroup> d_verify_groups_;
     std::array<uint32_t, kExperts / 32U> h_res_mask_{};
     std::vector<unsigned> h_hits_, h_misses_;
     std::vector<int32_t> h_pf_ids_;
@@ -2586,27 +3065,49 @@ class FlashFastCudaRunner {
     DevBuf<unsigned> d_idx_ids_;
     DevBuf<float> d_arg_val_;
     DevBuf<unsigned> d_arg_idx_, d_arg_out_;
-    // Full-step T=1 AR decode CUDA Graph state (opt-in via STRIX_F422_CUDA_GRAPHS=1)
+    // Full-step T=1 AR decode CUDA Graph state (default ON when eligible under non-compacted TS 1-pass; disable via STRIX_F422_CUDA_GRAPHS=0)
     bool cuda_graphs_enabled_ = false;
     bool graph_warmup_done_ = false;
     bool graph_inelig_logged_ = false;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
     int graph_mode_ = -1; // 0 = causal (n_end <= kDsaTop), 1 = selected (n_end > kDsaTop)
     unsigned graph_dsa_cap_ = 0U;
+    struct VerifyGraphSlot {
+        cudaGraphExec_t exec = nullptr;
+        int mode = -1;
+        unsigned dsa_cap = 0U;
+    };
+    static constexpr unsigned kMaxVerifyGraphBm = 4U;
+    VerifyGraphSlot verify_graphs_[kMaxVerifyGraphBm + 1U]{}; // keyed by BM in [2, kMaxVerifyGraphBm]
     std::uint64_t graphs_captured_ = 0ULL;
     std::uint64_t graphs_replayed_ = 0ULL;
     DevBuf<unsigned> d_dsa_pos_;
-    std::vector<float> h_emb_buf_;
     const weight::RawTensor *emb_tensor_ = nullptr;
     weight::MappedBytes emb_map_{};
     bool emb_mapped_ = false;
     std::vector<std::uint16_t> h_emb_bf16_;
+    struct EmbedOverrideRef {
+        std::size_t prompt_pos = 0;
+        std::uint32_t rows = 0;
+        const std::uint16_t *bf16 = nullptr;
+    };
+    std::vector<EmbedOverrideRef> embed_overrides_{};
+    std::size_t embed_cursor_ = 0;
+    const std::uint16_t *find_embed_override(std::size_t prompt_pos) const noexcept {
+        for (const auto &ov : embed_overrides_) {
+            if (ov.bf16 && prompt_pos >= ov.prompt_pos && prompt_pos - ov.prompt_pos < ov.rows)
+                return ov.bf16 + (prompt_pos - ov.prompt_pos) * kD;
+        }
+        return nullptr;
+    }
+    PinnedBuf<std::uint16_t> h_emb_bf16_pin_;
+    PinnedBuf<unsigned> h_dsa_pos_pin_;
+    PinnedBuf<unsigned> h_pick_pin_;
     DevBuf<std::uint16_t> d_emb_bf16_;
     std::vector<unsigned> h_route_ids_, h_row_idx_, h_slot_idx_;
     std::vector<unsigned> h_union_, h_hot_;
     std::array<unsigned, kExperts> exp_cnt_{}, exp_off_{}, exp_cur_{};
     std::vector<std::uint8_t> h_bf16_stage_;
-    std::vector<float> h_f32_stage_;
 
     DevBuf<std::uint16_t> d_stage_bf16_;
     DevBuf<__nv_bfloat16> d_dense_w_bf16_;
@@ -2722,12 +3223,12 @@ class FlashFastCudaRunner {
         d_route_ids_.ensure(std::size_t(T) * kTopK);
         d_row_idx_.ensure(std::size_t(T) * kTopK);
         d_slot_idx_.ensure(std::size_t(T) * kTopK);
-        // For T==1 decode, act_slots holds kTopK*kHidden. For prefill, max per-expert rows can be up to T.
-        d_act_slots_.ensure(std::size_t(std::max(T, kTopK)) * kHidden);
+        // Reserve full verify-batch capacity (kMaxVerifyGraphBm * kTopK) up front so
+        // late growth on the MXFP4 path can never free a buffer referenced by a captured graph.
+        d_act_slots_.ensure(std::size_t(std::max(T, kMaxVerifyGraphBm * kTopK)) * kHidden);
         d_y_slots_.ensure(std::size_t(T) * kTopK * kLatent);
         d_h_final_.ensure(std::size_t(T) * kD);
         d_x_bf16_.ensure(std::size_t(T) * 22528U);
-        h_emb_buf_.resize(std::size_t(T) * kD);
         h_route_ids_.resize(std::size_t(T) * kTopK);
         h_row_idx_.reserve(std::size_t(T) * kTopK);
         h_slot_idx_.reserve(std::size_t(T) * kTopK);
@@ -2735,6 +3236,7 @@ class FlashFastCudaRunner {
         h_hot_.reserve(kExperts);
 #ifdef STRIX_ROW_TIERSTREAM
         d_res_mask_.ensure(kExperts / 32U);
+        d_verify_groups_.ensure(kMaxVerifyGraphBm * kTopK);
         h_hits_.reserve(kExperts);
         h_misses_.reserve(kExperts);
         h_pf_ids_.reserve(kExperts);
@@ -2751,7 +3253,8 @@ class FlashFastCudaRunner {
     }
 
     // Linear projection: Y[T, rows] = X[T, cols] @ W[rows, cols]^T
-    void linear_proj(const Bf16Mat &W, const float *X, float *Y, unsigned T, float clamp = -1.0f) {
+    void linear_proj(const Bf16Mat &W, const float *X, float *Y, unsigned T, float clamp = -1.0f,
+                     bool x_already_bf16 = false) {
         if (T == 1U) {
             const unsigned blocks = (W.rows + 3U) / 4U;
             if (W.is_iu4) {
@@ -2777,8 +3280,10 @@ class FlashFastCudaRunner {
             return;
         }
         const std::size_t x_n = std::size_t(T) * W.cols;
-        d_x_bf16_.ensure(x_n);
-        f32_to_bf16_kernel<<<(x_n + 255U) / 256U, 256, 0, stream_>>>(X, d_x_bf16_.ptr, x_n);
+        if (!x_already_bf16) {
+            d_x_bf16_.ensure(x_n);
+            f32_to_bf16_kernel<<<(x_n + 255U) / 256U, 256, 0, stream_>>>(X, d_x_bf16_.ptr, x_n);
+        }
         const __nv_bfloat16 *w_bf16_ptr = reinterpret_cast<const __nv_bfloat16 *>(W.w.ptr);
         if (W.is_iu4) {
             const std::size_t w_n = std::size_t(W.rows) * W.cols;
@@ -2887,15 +3392,24 @@ class FlashFastCudaRunner {
 
     void run_gdp(CudaGDP &g, unsigned T, bool save_snaps) {
         linear_proj(g.wq, d_x_.ptr, d_q_.ptr, T);
-        linear_proj(g.wk, d_x_.ptr, d_k_.ptr, T);
-        linear_proj(g.wv, d_x_.ptr, d_v_.ptr, T);
+        linear_proj(g.wk, d_x_.ptr, d_k_.ptr, T, -1.0f, true);
+        linear_proj(g.wv, d_x_.ptr, d_v_.ptr, T, -1.0f, true);
         const std::size_t n_qkv = std::size_t(T) * kGdpHeads * kGdpW;
         gdp_pack_qkv_batch_kernel<<<(n_qkv + 255U) / 256U, 256, 0, stream_>>>(
             d_q_.ptr, d_k_.ptr, d_v_.ptr, d_qkv_.ptr, T);
-        linear_proj(g.w_beta, d_x_.ptr, d_beta_.ptr, T);
-        linear_proj(g.w_decay, d_x_.ptr, d_decay_.ptr, T);
-        linear_proj(g.wo_gate, d_x_.ptr, d_ogate_.ptr, T);
-        if (T > 1U && !save_snaps) {
+        linear_proj(g.w_beta, d_x_.ptr, d_beta_.ptr, T, -1.0f, true);
+        linear_proj(g.w_decay, d_x_.ptr, d_decay_.ptr, T, -1.0f, true);
+        linear_proj(g.wo_gate, d_x_.ptr, d_ogate_.ptr, T, -1.0f, true);
+        if (T == 1U) {
+            d_g_x_.ensure(std::size_t(kGdpHeads) * kGdpW);
+            gdp_conv_norm_update_kernel<<<kGdpHeads, 128, 0, stream_>>>(
+                d_qkv_.ptr, g.history.ptr, g.taps.ptr, d_g_x_.ptr, nullptr, 1U, false);
+            gdp_state_batch_kernel<<<dim3(kGdpHeads, kGdpV / 4), 128, 0, stream_>>>(
+                g.memory.ptr, d_g_x_.ptr, d_beta_.ptr, d_decay_.ptr, g.a_log.ptr, g.dt_bias.ptr,
+                d_ogate_.ptr, d_gout_.ptr, 1U, nullptr, false);
+            gdp_rms_norm_batch_kernel<<<dim3(kGdpHeads, 1U), 128, 0, stream_>>>(
+                d_gout_.ptr, g.o_norm.ptr, 1U);
+        } else if (!save_snaps) {
             constexpr unsigned kTile = 256U;
             const unsigned tile_n = std::min(T, kTile);
             d_g_x_.ensure(std::size_t(tile_n) * kGdpHeads * kGdpW);
@@ -2912,16 +3426,19 @@ class FlashFastCudaRunner {
                     qkv_p, g.history.ptr, cur);
                 gdp_state_batch_kernel<<<dim3(kGdpHeads, kGdpV / 4), 128, 0, stream_>>>(
                     g.memory.ptr, d_g_x_.ptr, beta_p, decay_p, g.a_log.ptr, g.dt_bias.ptr,
-                    gate_p, out_p, cur);
+                    gate_p, out_p, cur, nullptr, false);
             }
             gdp_rms_norm_batch_kernel<<<dim3(kGdpHeads, (T + 3U) / 4U), 128, 0, stream_>>>(
                 d_gout_.ptr, g.o_norm.ptr, T);
         } else {
-            gdp_recurrence_batch_kernel<<<kGdpHeads, 256, 0, stream_>>>(
-                g.memory.ptr, g.history.ptr, d_qkv_.ptr, g.taps.ptr,
-                d_beta_.ptr, d_decay_.ptr, g.a_log.ptr, g.dt_bias.ptr,
-                d_ogate_.ptr, g.o_norm.ptr, d_gout_.ptr, T,
-                g.snap_mem.ptr, g.snap_hist.ptr, save_snaps);
+            d_g_x_.ensure(std::size_t(T) * kGdpHeads * kGdpW);
+            gdp_conv_norm_update_kernel<<<kGdpHeads, 128, 0, stream_>>>(
+                d_qkv_.ptr, g.history.ptr, g.taps.ptr, d_g_x_.ptr, g.snap_hist.ptr, T, true);
+            gdp_state_batch_kernel<<<dim3(kGdpHeads, kGdpV / 4), 128, 0, stream_>>>(
+                g.memory.ptr, d_g_x_.ptr, d_beta_.ptr, d_decay_.ptr, g.a_log.ptr, g.dt_bias.ptr,
+                d_ogate_.ptr, d_gout_.ptr, T, g.snap_mem.ptr, true);
+            gdp_rms_norm_batch_kernel<<<dim3(kGdpHeads, (T + 3U) / 4U), 128, 0, stream_>>>(
+                d_gout_.ptr, g.o_norm.ptr, T);
         }
         linear_proj(g.wo, d_gout_.ptr, d_y_.ptr, T);
     }
@@ -2930,10 +3447,10 @@ class FlashFastCudaRunner {
         if (d.used + T > cap_)
             throw std::runtime_error("DSA KV cache capacity exceeded");
         linear_proj(d.wq, d_x_.ptr, d_q_.ptr, T);
-        linear_proj(d.wk, d_x_.ptr, d_k_.ptr, T);
-        linear_proj(d.wv, d_x_.ptr, d_v_.ptr, T);
+        linear_proj(d.wk, d_x_.ptr, d_k_.ptr, T, -1.0f, true);
+        linear_proj(d.wv, d_x_.ptr, d_v_.ptr, T, -1.0f, true);
         if (d.plain.count == 0) {
-            linear_proj(d.idx_wk, d_x_.ptr, d_ik_.ptr, T);
+            linear_proj(d.idx_wk, d_x_.ptr, d_ik_.ptr, T, -1.0f, true);
             do_norm(d_ik_.ptr, d_ik_.ptr, d.idx_k_norm_w, &d.idx_k_norm_b, kDsaIdxDim, T, 1e-6f);
             dsa_append_kv_e4m3_kernel<<<T, 32, 0, stream_>>>(
                 d_k_.ptr, d_v_.ptr, d_ik_.ptr,
@@ -3031,26 +3548,44 @@ class FlashFastCudaRunner {
         }();
         return mode;
     }
-    static bool pf_mxf8_enabled() {
-        static const bool enabled = [] {
-            const char *v = strix::envcfg::lookup_unrecorded("STRIX_F422_PF_MXF8");
-            bool res = false;
-            if (v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0) {
-                int dev = 0, major = 0;
-                if (cudaGetDevice(&dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess)
-                    res = (major >= 12);
-            }
-            strix::envcfg::record("STRIX_F422_PF_MXF8", v, res ? "1" : "0");
-            return res;
-        }();
-        return enabled;
-    }
+    bool pf_mxf8_enabled_ = false;
     void launch_ts_expert(int g, unsigned eid, std::size_t w1_bytes, std::size_t w2_bytes, unsigned T = 1U) {
         const unsigned n_rows = exp_cnt_[eid];
+        if (!n_rows || n_rows > T)
+            throw std::runtime_error("flash_fast_cuda: invalid routed expert row count");
         const unsigned off = exp_off_[eid];
         const unsigned *toks_p = d_row_idx_.ptr + off;
         const unsigned *slots_p = d_slot_idx_.ptr + off;
+
+        const auto &layout = ts_layout_for(g);
+        if (layout.rot_lut_bits != 0U) {
+            d_act_slots_.ensure(std::size_t(n_rows) * kHidden);
+            d_rlut_h_codes_.ensure(std::size_t(n_rows) * kHidden);
+            d_rlut_h_steps_.ensure(std::size_t(n_rows) * rot_lut_ts::kW2Groups);
+            switch (layout.rot_lut_bits) {
+            case 225U:
+                rot_lut_ts::launch_expert_pair<rot_lut_ts::Warp225>(
+                    ts_view_, g, layout.w2_offset, eid, n_rows, toks_p, slots_p,
+                    d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                    d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+                break;
+            case 275U:
+                rot_lut_ts::launch_expert_pair<rot_lut_ts::Warp275>(
+                    ts_view_, g, layout.w2_offset, eid, n_rows, toks_p, slots_p,
+                    d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                    d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+                break;
+            case 325U:
+                rot_lut_ts::launch_expert_pair<rot_lut_ts::Warp325>(
+                    ts_view_, g, layout.w2_offset, eid, n_rows, toks_p, slots_p,
+                    d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                    d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+                break;
+            default:
+                throw std::runtime_error("flash_fast_cuda: unsupported rot-lut bit width");
+            }
+            return;
+        }
 
         if (n_rows == 1U) {
             d_act_slots_.ensure(kHidden);
@@ -3071,10 +3606,11 @@ class FlashFastCudaRunner {
                 case 7U: launch_mxfp4_multi_ts_pair<7U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
                 default: launch_mxfp4_multi_ts_pair<8U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
             }
-        } else if (n_rows > 8U && pf_mxf8_enabled()) {
+        } else if (mxf8::eligible(pf_mxf8_enabled_, n_rows)) {
             // Native sm_120a mxf8f6f4 (FP4xFP8) prefill path: zero BF16 weight expansion!
-            constexpr unsigned kMxf8Tiles = 4U;
-            constexpr unsigned kMxf8RowsPerBlk = 8U * kMxf8Tiles;
+            static_assert(kHidden >= kLatent && kHidden % 128U == 0 && kLatent % 128U == 0);
+            constexpr unsigned kMxf8Tiles = mxf8::tiles;
+            constexpr unsigned kMxf8RowsPerBlk = mxf8::rows_per_block;
             d_exp_x_q_.ensure(std::size_t(n_rows) * kHidden);
             d_exp_x_s_.ensure(std::size_t(n_rows) * (kHidden >> 5));
             d_exp_y_f32_.ensure(std::size_t(n_rows) * kHidden);
@@ -3152,7 +3688,20 @@ class FlashFastCudaRunner {
 
     // Prepare routing, counting-sort buckets, residency hit/miss split, and landing prefetch
     // for batched TierStream MoE (T > 1). Assumes route_batch_kernel has already been enqueued.
-    void prepare_ts_route_and_prefetch(unsigned ts_slot, int g, unsigned T) {
+    void record_ts_routes(unsigned ts_slot, unsigned T, const unsigned *ids, bool downloaded) {
+        if (!hint_prior_recorder_ || !ids || ts_slot >= hint_prior_recorder_->prior_layers()) return;
+        // Batched miss planning already downloaded the routes alongside the residency mask.
+        if (!downloaded) {
+            gpu::check(cudaMemcpyAsync(h_route_ids_.data(), d_route_ids_.ptr,
+                                       std::size_t(T) * kTopK * sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
+            gpu::check(cudaStreamSynchronize(stream_));
+        }
+        for (unsigned t = 0; t < T; ++t)
+            hint_prior_recorder_->record(static_cast<std::int32_t>(ids[t]), ts_slot,
+                std::span<const std::uint32_t>(h_route_ids_.data() + std::size_t(t) * kTopK, kTopK));
+    }
+
+    void prepare_ts_route_and_prefetch(unsigned ts_slot, int g, unsigned T, const unsigned *ids) {
         const auto th0 = std::chrono::steady_clock::now();
         const std::size_t total_routes = std::size_t(T) * kTopK;
         const unsigned first_u = ts_bank_->first_unit();
@@ -3167,6 +3716,8 @@ class FlashFastCudaRunner {
         gpu::check(cudaStreamSynchronize(stream_));
         const auto th_sync = std::chrono::steady_clock::now();
         prof_mh_sync_s_ += std::chrono::duration<double>(th_sync - th0).count();
+
+        record_ts_routes(ts_slot, T, ids, true);
 
         // Build unique sorted expert list & flat contiguous assignment arrays
         // via zero-alloc counting sort (1 H2D upload each instead of 512 tiny uploads!)
@@ -3260,8 +3811,34 @@ class FlashFastCudaRunner {
     // landing reads, then hold & run only Host/File misses.
     void run_ts_hits_then_misses(unsigned ts_slot, int g, unsigned T) {
         d_exp_w_bf16_.ensure(std::size_t(kHidden) * kLatent);
-        const std::size_t w1_bytes = std::size_t(kHidden) * (kLatent >> 1);
-        const std::size_t w2_bytes = std::size_t(kLatent) * (kHidden >> 1);
+        const auto &layout = ts_layout_for(g);
+        const std::size_t w1_bytes = (layout.rot_lut_bits != 0U)
+            ? layout.w1_bytes
+            : (std::size_t(kHidden) * (kLatent >> 1));
+        const std::size_t w2_bytes = (layout.rot_lut_bits != 0U)
+            ? (layout.expert_bytes - layout.w2_offset)
+            : (std::size_t(kLatent) * (kHidden >> 1));
+        if (layout.rot_lut_bits != 0U) {
+            d_rlut_z_codes_.ensure(std::size_t(T) * kLatent);
+            d_rlut_z_steps_.ensure(std::size_t(T) * rot_lut_ts::kW1Groups);
+            const dim3 gs((rot_lut_ts::kW1Groups + 3U) / 4U, T);
+            switch (layout.rot_lut_bits) {
+            case 225U:
+                rot_lut_ts::stage_a8_kernel<rot_lut_ts::Warp225><<<gs, 128, 0, stream_>>>(
+                    d_z_.ptr, d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, rot_lut_ts::kW1Groups);
+                break;
+            case 275U:
+                rot_lut_ts::stage_a8_kernel<rot_lut_ts::Warp275><<<gs, 128, 0, stream_>>>(
+                    d_z_.ptr, d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, rot_lut_ts::kW1Groups);
+                break;
+            case 325U:
+                rot_lut_ts::stage_a8_kernel<rot_lut_ts::Warp325><<<gs, 128, 0, stream_>>>(
+                    d_z_.ptr, d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, rot_lut_ts::kW1Groups);
+                break;
+            default:
+                throw std::runtime_error("flash_fast_cuda: unsupported rot-lut bit width");
+            }
+        }
 
         // Phase 1: already-resident VRAM hits (writes into deterministic d_slot_idx_ positions).
         bool hits_held = false;
@@ -3353,15 +3930,121 @@ class FlashFastCudaRunner {
             d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale, T);
     }
 
+    template <bool Batched>
+    void launch_rot_lut_ts_routed(int g, unsigned T) {
+        const auto &layout = ts_layout_for(g);
+        switch (layout.rot_lut_bits) {
+        case 225U:
+            rot_lut_ts::launch_routed_pair<rot_lut_ts::Warp225, Batched>(
+                ts_view_, g, layout.w2_offset, T, d_route_ids_.ptr, d_z_.ptr,
+                d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+            return;
+        case 275U:
+            rot_lut_ts::launch_routed_pair<rot_lut_ts::Warp275, Batched>(
+                ts_view_, g, layout.w2_offset, T, d_route_ids_.ptr, d_z_.ptr,
+                d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+            return;
+        case 325U:
+            rot_lut_ts::launch_routed_pair<rot_lut_ts::Warp325, Batched>(
+                ts_view_, g, layout.w2_offset, T, d_route_ids_.ptr, d_z_.ptr,
+                d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+            return;
+        default:
+            throw std::runtime_error("flash_fast_cuda: unsupported rot-lut bit width");
+        }
+    }
+
     void launch_routed_ts_t1(int g) {
-        const dim3 g1((kHidden + 3U) / 4U, kTopK);
-        mxfp4_w1_routed_ts_kernel<<<g1, 128, 0, stream_>>>(
+        if (rot_lut_ts_bits_ != 0U) {
+            launch_rot_lut_ts_routed<false>(g, 1U);
+            reduce_routed_slots_kernel<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
+                d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale);
+            return;
+        }
+        const dim3 g1((kHidden + 7U) / 8U, kTopK);
+        mxfp4_w1_routed_ts_kernel<false><<<g1, 256, 0, stream_>>>(
             ts_view_, g, d_route_ids_.ptr, d_z_.ptr, d_act_slots_.ptr, kClamp);
         const dim3 g2((kLatent + 7U) / 8U, kTopK);
         mxfp4_w2_routed_ts_kernel<<<g2, 256, 0, stream_>>>(
             ts_view_, g, d_route_ids_.ptr, d_act_slots_.ptr, d_y_slots_.ptr);
         reduce_routed_slots_kernel<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
             d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale);
+    }
+
+    void launch_rot_lut_ts_routed_dedup(int g, unsigned T) {
+        const auto &layout = ts_layout_for(g);
+        switch (layout.rot_lut_bits) {
+        case 225U:
+            rot_lut_ts::launch_routed_pair_dedup<rot_lut_ts::Warp225>(
+                ts_view_, g, layout.w2_offset, T, d_verify_groups_.ptr, d_z_.ptr,
+                d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+            return;
+        case 275U:
+            rot_lut_ts::launch_routed_pair_dedup<rot_lut_ts::Warp275>(
+                ts_view_, g, layout.w2_offset, T, d_verify_groups_.ptr, d_z_.ptr,
+                d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+            return;
+        case 325U:
+            rot_lut_ts::launch_routed_pair_dedup<rot_lut_ts::Warp325>(
+                ts_view_, g, layout.w2_offset, T, d_verify_groups_.ptr, d_z_.ptr,
+                d_rlut_z_codes_.ptr, d_rlut_z_steps_.ptr, d_act_slots_.ptr,
+                d_rlut_h_codes_.ptr, d_rlut_h_steps_.ptr, d_y_slots_.ptr, kClamp, stream_);
+            return;
+        default:
+            throw std::runtime_error("flash_fast_cuda: unsupported rot-lut bit width");
+        }
+    }
+
+    void launch_routed_ts_batch(int g, unsigned T) {
+        const unsigned n_slots = T * kTopK;
+        d_act_slots_.ensure(std::size_t(n_slots) * kHidden);
+        static_assert(kMaxVerifyGraphBm * kTopK <= 64U, "build_verify_expert_groups_kernel expects n_slots <= 64");
+        static const bool verify_dedup = strix::envcfg::flag("STRIX_FLASH_VERIFY_DEDUP", false);
+        if (verify_dedup && T >= 2U && T <= kMaxVerifyGraphBm) {
+            // Device-side expert deduplication across verify rows (zero host sync, CUDA Graph safe).
+            d_verify_groups_.ensure(n_slots);
+            ::strix::cuda_core::moe_verify_dedup::build_verify_expert_groups_kernel<kTopK>
+                <<<1, 64, 0, stream_>>>(d_route_ids_.ptr, n_slots, d_verify_groups_.ptr);
+            if (rot_lut_ts_bits_ != 0U) {
+                launch_rot_lut_ts_routed_dedup(g, T);
+            } else {
+                const dim3 g1((kHidden + 7U) / 8U, n_slots);
+                ::strix::cuda_core::moe_verify_dedup::mxfp4_w1_routed_ts_dedup_kernel<
+                    FlashVerifyDedupTraits, ts_dg_device_view, kLatent, kHidden, kTopK>
+                    <<<g1, 256, 0, stream_>>>(
+                        ts_view_, g, d_verify_groups_.ptr, d_z_.ptr, d_act_slots_.ptr, kClamp);
+                const dim3 g2((kLatent + 7U) / 8U, n_slots);
+                ::strix::cuda_core::moe_verify_dedup::mxfp4_w2_routed_ts_dedup_kernel<
+                    FlashVerifyDedupTraits, ts_dg_device_view, kLatent, kHidden>
+                    <<<g2, 256, 0, stream_>>>(
+                        ts_view_, g, d_verify_groups_.ptr, d_act_slots_.ptr, d_y_slots_.ptr);
+            }
+            const std::size_t n_mix = std::size_t(T) * kLatent;
+            reduce_routed_slots_batch_kernel<<<(n_mix + 255U) / 256U, 256, 0, stream_>>>(
+                d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale, T);
+            return;
+        }
+        if (rot_lut_ts_bits_ != 0U) {
+            launch_rot_lut_ts_routed<true>(g, T);
+            const std::size_t n_mix = std::size_t(T) * kLatent;
+            reduce_routed_slots_batch_kernel<<<(n_mix + 255U) / 256U, 256, 0, stream_>>>(
+                d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale, T);
+            return;
+        }
+        const dim3 g1((kHidden + 7U) / 8U, n_slots);
+        mxfp4_w1_routed_ts_kernel<true><<<g1, 256, 0, stream_>>>(
+            ts_view_, g, d_route_ids_.ptr, d_z_.ptr, d_act_slots_.ptr, kClamp);
+        const dim3 g2((kLatent + 7U) / 8U, n_slots);
+        mxfp4_w2_routed_ts_kernel<<<g2, 256, 0, stream_>>>(
+            ts_view_, g, d_route_ids_.ptr, d_act_slots_.ptr, d_y_slots_.ptr);
+        const std::size_t n_mix = std::size_t(T) * kLatent;
+        reduce_routed_slots_batch_kernel<<<(n_mix + 255U) / 256U, 256, 0, stream_>>>(
+            d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale, T);
     }
 #endif
 
@@ -3398,20 +4081,8 @@ class FlashFastCudaRunner {
         else if (ts_bank_ && m.slot >= ts_slot_offset_) {
             const unsigned ts_slot = m.slot - ts_slot_offset_;
             const int g = ts_bank_->gated_layer(ts_slot);
-            if (hint_prior_recorder_ && token_ids && ts_slot < hint_prior_recorder_->prior_layers()) {
-                const std::size_t n_routes = std::size_t(T) * kTopK;
-                h_capture_routes_.resize(n_routes);
-                gpu::check(cudaMemcpyAsync(h_capture_routes_.data(), d_route_ids_.ptr,
-                                           n_routes * sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
-                gpu::check(cudaStreamSynchronize(stream_));
-                for (unsigned t = 0; t < T; ++t) {
-                    hint_prior_recorder_->record(
-                        static_cast<std::int32_t>(token_ids[t]), ts_slot,
-                        std::span<const std::uint32_t>(h_capture_routes_.data() + std::size_t(t) * kTopK,
-                                                       kTopK));
-                }
-            }
             if (T == 1U) {
+                record_ts_routes(ts_slot, T, token_ids, false);
                 if (ts_1pass_open_) {
                     ts_bank_->export_wait_layer(
                         ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(kTopK), stream_);
@@ -3439,7 +4110,7 @@ class FlashFastCudaRunner {
             } else {
                 // Batched prefill / MTP verify: route + residency hit/miss split + landing prefetch,
                 // then hit-first execution before holding only Host/File misses.
-                prepare_ts_route_and_prefetch(ts_slot, g, T);
+                prepare_ts_route_and_prefetch(ts_slot, g, T, token_ids);
                 run_ts_hits_then_misses(ts_slot, g, T);
             }
         }
@@ -3459,44 +4130,44 @@ class FlashFastCudaRunner {
         prof_moe_proj_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp1).count();
     }
 
-    void run_dsa_graph_t1(CudaDSA &d, unsigned mode, unsigned dsa_cap) {
-        linear_proj(d.wq, d_x_.ptr, d_q_.ptr, 1U);
-        linear_proj(d.wk, d_x_.ptr, d_k_.ptr, 1U);
-        linear_proj(d.wv, d_x_.ptr, d_v_.ptr, 1U);
-        linear_proj(d.idx_wk, d_x_.ptr, d_ik_.ptr, 1U);
-        do_norm(d_ik_.ptr, d_ik_.ptr, d.idx_k_norm_w, &d.idx_k_norm_b, kDsaIdxDim, 1U, 1e-6f);
-        dsa_append_kv_e4m3_kernel<<<1U, 32, 0, stream_>>>(
+    void run_dsa_graph_batch(CudaDSA &d, unsigned bm, unsigned mode, unsigned dsa_cap) {
+        linear_proj(d.wq, d_x_.ptr, d_q_.ptr, bm);
+        linear_proj(d.wk, d_x_.ptr, d_k_.ptr, bm);
+        linear_proj(d.wv, d_x_.ptr, d_v_.ptr, bm);
+        linear_proj(d.idx_wk, d_x_.ptr, d_ik_.ptr, bm);
+        do_norm(d_ik_.ptr, d_ik_.ptr, d.idx_k_norm_w, &d.idx_k_norm_b, kDsaIdxDim, bm, 1e-6f);
+        dsa_append_kv_e4m3_kernel<<<bm, 32, 0, stream_>>>(
             d_k_.ptr, d_v_.ptr, d_ik_.ptr,
             d.kv.ptr, d.kv_scales.ptr, d.idx_keys.ptr, d.idx_scales.ptr,
-            0U, 1U, d_dsa_pos_.ptr);
+            0U, bm, d_dsa_pos_.ptr);
         if (mode == 0U) {
-            const dim3 grid(kDsaHeads / 4U, 1U);
+            const dim3 grid(kDsaHeads / 4U, bm);
             const std::size_t smem = 4U * std::size_t(kDsaTop) * sizeof(float);
             dsa_attend_causal_batch_h4_kernel<<<grid, 256, smem, stream_>>>(
                 d.kv.ptr, d.kv_scales.ptr, nullptr, d_q_.ptr, d_att_out_.ptr,
-                0U, 1U, kDsaTop, d_dsa_pos_.ptr);
+                0U, bm, kDsaTop, d_dsa_pos_.ptr);
         } else {
-            do_norm(d_x_.ptr, d_y_.ptr, d.idx_q_norm_w, &d.idx_q_norm_b, kD, 1U, 1e-6f);
-            linear_proj(d.idx_wq_b, d_y_.ptr, d_iq_raw_.ptr, 1U);
-            dsa_round_iq_e4m3_kernel<<<(kDsaIdxHeads + 63U) / 64U, 64, 0, stream_>>>(
-                d_iq_raw_.ptr, d_iq_.ptr, 1U);
-            linear_proj(d.idx_weights, d_x_.ptr, d_iw_.ptr, 1U);
-            const dim3 s_grid((dsa_cap + 15U) / 16U, 1U);
+            do_norm(d_x_.ptr, d_y_.ptr, d.idx_q_norm_w, &d.idx_q_norm_b, kD, bm, 1e-6f);
+            linear_proj(d.idx_wq_b, d_y_.ptr, d_iq_raw_.ptr, bm);
+            dsa_round_iq_e4m3_kernel<<<(bm * kDsaIdxHeads + 63U) / 64U, 64, 0, stream_>>>(
+                d_iq_raw_.ptr, d_iq_.ptr, bm);
+            linear_proj(d.idx_weights, d_x_.ptr, d_iw_.ptr, bm);
+            const dim3 s_grid((dsa_cap + 15U) / 16U, (bm + 7U) / 8U);
             dsa_index_scores_batch_kernel<<<s_grid, 128, 0, stream_>>>(
                 d.idx_keys.ptr, d.idx_scales.ptr,
                 d_iq_.ptr, d_iw_.ptr,
-                d_idx_scores_.ptr, 0U, 1U, dsa_cap, dsa_cap, d_dsa_pos_.ptr);
-            dsa_topk_batch_kernel<kDsaTop><<<1U, 256, 0, stream_>>>(
+                d_idx_scores_.ptr, 0U, bm, dsa_cap, dsa_cap, d_dsa_pos_.ptr);
+            dsa_topk_batch_kernel<kDsaTop><<<bm, 256, 0, stream_>>>(
                 d_idx_scores_.ptr, d_idx_ids_.ptr, 0U, dsa_cap, d_dsa_pos_.ptr);
-            const dim3 a_grid(kDsaHeads / 4U, 1U);
+            const dim3 a_grid(kDsaHeads / 4U, bm);
             dsa_attend_selected_batch_h4_kernel<<<a_grid, 256, 4U * std::size_t(kDsaTop) * sizeof(float), stream_>>>(
                 d.kv.ptr, d.kv_scales.ptr, d_idx_ids_.ptr,
                 d_q_.ptr, d_att_out_.ptr, kDsaTop);
         }
-        linear_proj(d.wo, d_att_out_.ptr, d_y_.ptr, 1U);
+        linear_proj(d.wo, d_att_out_.ptr, d_y_.ptr, bm);
     }
 
-    void destroy_decode_graph() {
+    void destroy_ar_graph() {
         if (decode_graph_exec_) {
             (void)cudaGraphExecDestroy(decode_graph_exec_);
             decode_graph_exec_ = nullptr;
@@ -3505,26 +4176,76 @@ class FlashFastCudaRunner {
         graph_dsa_cap_ = 0U;
     }
 
+    void destroy_verify_graphs() {
+        for (auto &slot : verify_graphs_) {
+            if (slot.exec) {
+                (void)cudaGraphExecDestroy(slot.exec);
+                slot.exec = nullptr;
+            }
+            slot.mode = -1;
+            slot.dsa_cap = 0U;
+        }
+    }
+
+    void destroy_decode_graph() {
+        destroy_ar_graph();
+        destroy_verify_graphs();
+    }
+
+    unsigned lm_head_ctas() const {
+        return std::min((kVocab + 7U) / 8U, kLmHeadMaxCtas);
+    }
+
+    void launch_lm_head_argmax_t1(const float *hidden) {
+        const unsigned n_blocks = lm_head_ctas();
+        if (lm_head_.is_iu4) {
+            lm_head_argmax_iu4_g64_s1<8><<<n_blocks, 256, 0, stream_>>>(
+                lm_head_.iu4_q.ptr, lm_head_.iu4_dm.ptr, hidden,
+                d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
+        } else {
+            lm_head_argmax_bf16_s1<8><<<n_blocks, 256, 0, stream_>>>(
+                lm_head_.w.ptr, hidden, d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
+        }
+        lm_head_argmax_s2<<<1, 256, 0, stream_>>>(
+            d_arg_val_.ptr, d_arg_idx_.ptr, d_arg_out_.ptr, n_blocks);
+    }
+
+    void launch_lm_head_argmax_batch(const float *hidden, unsigned bm) {
+        const unsigned n_blocks = lm_head_ctas();
+        if (lm_head_.is_iu4) {
+            lm_head_argmax_iu4_g64_batch_s1<8, 4><<<n_blocks, 256, 0, stream_>>>(
+                lm_head_.iu4_q.ptr, lm_head_.iu4_dm.ptr, hidden,
+                d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab, bm, n_blocks);
+        } else {
+            lm_head_argmax_bf16_batch_s1<8, 4><<<n_blocks, 256, 0, stream_>>>(
+                lm_head_.w.ptr, hidden, d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab, bm, n_blocks);
+        }
+        lm_head_argmax_batch_s2<<<dim3(1, bm), 256, 0, stream_>>>(
+            d_arg_val_.ptr, d_arg_idx_.ptr, d_arg_out_.ptr, n_blocks);
+    }
+
     void load_emb_t1_to_host(unsigned id) {
         if (id >= kVocab)
             throw std::out_of_range("tok_embeddings.weight");
-        h_emb_bf16_.resize(kD);
+        h_emb_bf16_pin_.ensure(kD);
         const std::size_t row_bytes = std::size_t(kD) * sizeof(std::uint16_t);
         if (emb_mapped_) {
             const auto *base = reinterpret_cast<const std::uint8_t *>(emb_map_.bytes.data());
-            std::memcpy(h_emb_bf16_.data(), base + std::size_t(id) * row_bytes, row_bytes);
+            std::memcpy(h_emb_bf16_pin_.ptr, base + std::size_t(id) * row_bytes, row_bytes);
         } else {
             weight::Slice sl;
             weight::check_read(weight::subslice(
                 emb_tensor_->payload, {std::uint64_t(id) * row_bytes, row_bytes}, sl));
             weight::check_read(weight::read_slice(
-                sl, std::as_writable_bytes(std::span<std::uint16_t>(h_emb_bf16_.data(), kD))));
+                sl, std::as_writable_bytes(std::span<std::uint16_t>(h_emb_bf16_pin_.ptr, kD))));
         }
     }
 
-    void emit_decode_step_t1_graph_body(unsigned mode, unsigned dsa_cap, [[maybe_unused]] bool use_ts_1pass) {
-        init_lanes_bf16_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
-            d_emb_bf16_.ptr, d_lanes_.ptr, kD, 1U);
+    void emit_decode_step_graph_body(unsigned bm, unsigned mode, unsigned dsa_cap, [[maybe_unused]] bool use_ts_1pass) {
+        const bool save_snaps = (bm > 1U);
+        const std::size_t n_td = std::size_t(bm) * kD;
+        init_lanes_bf16_batch_kernel<<<(n_td + 255U) / 256U, 256, 0, stream_>>>(
+            d_emb_bf16_.ptr, d_lanes_.ptr, kD, bm);
 #ifdef STRIX_ROW_TIERSTREAM
         if (use_ts_1pass)
             ts_bank_->enqueue_begin_pass(stream_);
@@ -3534,109 +4255,100 @@ class FlashFastCudaRunner {
             if (L.kind == 'E') continue;
             if (L.has_moe) {
                 auto &m = *L.moe;
-                wide_read_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_x_.ptr, m.shortcut_read, kD, 1U);
-                do_norm(d_x_.ptr, d_shortcut_.ptr, m.shortcut_norm, nullptr, kD, 1U, 1e-5f);
+                wide_read_batch_kernel<<<(n_td + 255U) / 256U, 256, 0, stream_>>>(
+                    d_lanes_.ptr, d_x_.ptr, m.shortcut_read, kD, bm);
+                do_norm(d_x_.ptr, d_shortcut_.ptr, m.shortcut_norm, nullptr, kD, bm, 1e-5f);
 #ifdef STRIX_ROW_TIERSTREAM
                 const bool use_ts_layer = (use_ts_1pass && m.slot >= ts_slot_offset_);
                 const bool overlap_ts = (use_ts_layer && ts_t1_overlap_enabled_);
                 if (overlap_ts) {
-                    // Overlap window: route from d_shortcut_ and issue export_layer BEFORE attention + shared_experts
-                    // so TierStream resolves/fetches routed experts while GDP/DSA + shared_w1/w2 execute on GPU.
-                    // Aliasing safety: attention & shared_w1/w2 never write d_shortcut_/d_z_/d_logits_/
-                    // d_route_ids_/d_wts_, and routed MoE + up_proj never write d_sh_out_.
                     const unsigned ts_slot = m.slot - ts_slot_offset_;
-                    linear_proj(m.down_proj, d_shortcut_.ptr, d_z_.ptr, 1U);
-                    linear_proj(m.gate, d_shortcut_.ptr, d_logits_.ptr, 1U);
-                    route_batch_kernel<<<1U, 32, 0, stream_>>>(
-                        d_logits_.ptr, m.router_biases.ptr, d_route_ids_.ptr, d_wts_.ptr, 1U);
+                    linear_proj(m.down_proj, d_shortcut_.ptr, d_z_.ptr, bm);
+                    linear_proj(m.gate, d_shortcut_.ptr, d_logits_.ptr, bm);
+                    route_batch_kernel<<<bm, 32, 0, stream_>>>(
+                        d_logits_.ptr, m.router_biases.ptr, d_route_ids_.ptr, d_wts_.ptr, bm);
                     ts_bank_->export_layer(
-                        ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(kTopK), stream_);
+                        ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(bm * kTopK), stream_);
                 }
 #endif
-                wide_read_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_x_.ptr, L.attn_read, kD, 1U);
-                do_norm(d_x_.ptr, d_x_.ptr, L.attn_norm, nullptr, kD, 1U, 1e-5f);
+                wide_read_batch_kernel<<<(n_td + 255U) / 256U, 256, 0, stream_>>>(
+                    d_lanes_.ptr, d_x_.ptr, L.attn_read, kD, bm);
+                do_norm(d_x_.ptr, d_x_.ptr, L.attn_norm, nullptr, kD, bm, 1e-5f);
                 if (L.kind == 'M')
-                    run_gdp(*L.gdp, 1U, false);
+                    run_gdp(*L.gdp, bm, save_snaps);
                 else
-                    run_dsa_graph_t1(*L.dsa, mode, dsa_cap);
-                wide_write_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_y_.ptr, L.attn_write, kD, 1U);
+                    run_dsa_graph_batch(*L.dsa, bm, mode, dsa_cap);
+                wide_write_batch_kernel<<<(n_td + 255U) / 256U, 256, 0, stream_>>>(
+                    d_lanes_.ptr, d_y_.ptr, L.attn_write, kD, bm);
 
-                wide_read_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_x_.ptr, L.ffn_read, kD, 1U);
-                do_norm(d_x_.ptr, d_x_.ptr, L.ffn_norm, nullptr, kD, 1U, 1e-5f);
+                wide_read_batch_kernel<<<(n_td + 255U) / 256U, 256, 0, stream_>>>(
+                    d_lanes_.ptr, d_x_.ptr, L.ffn_read, kD, bm);
+                do_norm(d_x_.ptr, d_x_.ptr, L.ffn_norm, nullptr, kD, bm, 1e-5f);
 #ifdef STRIX_ROW_TIERSTREAM
                 if (overlap_ts) {
-                    linear_proj(m.shared_w1, d_x_.ptr, d_sh_h_.ptr, 1U, kClamp);
-                    linear_proj(m.shared_w2, d_sh_h_.ptr, d_sh_out_.ptr, 1U);
+                    linear_proj(m.shared_w1, d_x_.ptr, d_sh_h_.ptr, bm, kClamp);
+                    linear_proj(m.shared_w2, d_sh_h_.ptr, d_sh_out_.ptr, bm);
 
                     const unsigned ts_slot = m.slot - ts_slot_offset_;
                     const int g = ts_bank_->gated_layer(ts_slot);
                     ts_bank_->wait_layer(ts_slot, stream_);
-                    launch_routed_ts_t1(g);
-                    do_norm(d_mixed_.ptr, d_up_norm_.ptr, m.routed_norm, nullptr, kLatent, 1U, 1e-5f);
-                    linear_proj(m.up_proj, d_up_norm_.ptr, d_y_.ptr, 1U);
+                    if (bm == 1U) launch_routed_ts_t1(g);
+                    else launch_routed_ts_batch(g, bm);
+                    do_norm(d_mixed_.ptr, d_up_norm_.ptr, m.routed_norm, nullptr, kLatent, bm, 1e-5f);
+                    linear_proj(m.up_proj, d_up_norm_.ptr, d_y_.ptr, bm);
                 } else
 #endif
                 {
-                    linear_proj(m.down_proj, d_shortcut_.ptr, d_z_.ptr, 1U);
-                    linear_proj(m.gate, d_shortcut_.ptr, d_logits_.ptr, 1U);
-                    route_batch_kernel<<<1U, 32, 0, stream_>>>(
-                        d_logits_.ptr, m.router_biases.ptr, d_route_ids_.ptr, d_wts_.ptr, 1U);
+                    linear_proj(m.down_proj, d_shortcut_.ptr, d_z_.ptr, bm);
+                    linear_proj(m.gate, d_shortcut_.ptr, d_logits_.ptr, bm);
+                    route_batch_kernel<<<bm, 32, 0, stream_>>>(
+                        d_logits_.ptr, m.router_biases.ptr, d_route_ids_.ptr, d_wts_.ptr, bm);
 #ifdef STRIX_ROW_TIERSTREAM
                     if (use_ts_layer) {
                         const unsigned ts_slot = m.slot - ts_slot_offset_;
                         const int g = ts_bank_->gated_layer(ts_slot);
                         ts_bank_->export_wait_layer(
-                            ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(kTopK), stream_);
-                        launch_routed_ts_t1(g);
+                            ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(bm * kTopK), stream_);
+                        if (bm == 1U) launch_routed_ts_t1(g);
+                        else launch_routed_ts_batch(g, bm);
                     }
 #endif
-                    do_norm(d_mixed_.ptr, d_up_norm_.ptr, m.routed_norm, nullptr, kLatent, 1U, 1e-5f);
-                    linear_proj(m.up_proj, d_up_norm_.ptr, d_y_.ptr, 1U);
-                    linear_proj(m.shared_w1, d_x_.ptr, d_sh_h_.ptr, 1U, kClamp);
-                    linear_proj(m.shared_w2, d_sh_h_.ptr, d_sh_out_.ptr, 1U);
+                    do_norm(d_mixed_.ptr, d_up_norm_.ptr, m.routed_norm, nullptr, kLatent, bm, 1e-5f);
+                    linear_proj(m.up_proj, d_up_norm_.ptr, d_y_.ptr, bm);
+                    linear_proj(m.shared_w1, d_x_.ptr, d_sh_h_.ptr, bm, kClamp);
+                    linear_proj(m.shared_w2, d_sh_h_.ptr, d_sh_out_.ptr, bm);
                 }
-                add_inplace_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_y_.ptr, d_sh_out_.ptr, kD);
-                wide_write_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_y_.ptr, L.ffn_write, kD, 1U);
+                add_inplace_kernel<<<(n_td + 255U) / 256U, 256, 0, stream_>>>(d_y_.ptr, d_sh_out_.ptr, n_td);
+                wide_write_batch_kernel<<<(n_td + 255U) / 256U, 256, 0, stream_>>>(
+                    d_lanes_.ptr, d_y_.ptr, L.ffn_write, kD, bm);
             } else if (L.kind == 'M') {
-                wide_read_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_x_.ptr, L.attn_read, kD, 1U);
-                do_norm(d_x_.ptr, d_x_.ptr, L.attn_norm, nullptr, kD, 1U, 1e-5f);
-                run_gdp(*L.gdp, 1U, false);
-                wide_write_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_y_.ptr, L.attn_write, kD, 1U);
+                wide_read_batch_kernel<<<(n_td + 255U) / 256U, 256, 0, stream_>>>(
+                    d_lanes_.ptr, d_x_.ptr, L.attn_read, kD, bm);
+                do_norm(d_x_.ptr, d_x_.ptr, L.attn_norm, nullptr, kD, bm, 1e-5f);
+                run_gdp(*L.gdp, bm, save_snaps);
+                wide_write_batch_kernel<<<(n_td + 255U) / 256U, 256, 0, stream_>>>(
+                    d_lanes_.ptr, d_y_.ptr, L.attn_write, kD, bm);
             } else {
-                wide_read_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_x_.ptr, L.ffn_read, kD, 1U);
-                do_norm(d_x_.ptr, d_x_.ptr, L.ffn_norm, nullptr, kD, 1U, 1e-5f);
-                linear_proj(L.dense_ffn->w1, d_x_.ptr, d_ffn_h_.ptr, 1U, kClamp);
-                linear_proj(L.dense_ffn->w2, d_ffn_h_.ptr, d_y_.ptr, 1U);
-                wide_write_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_y_.ptr, L.ffn_write, kD, 1U);
+                wide_read_batch_kernel<<<(n_td + 255U) / 256U, 256, 0, stream_>>>(
+                    d_lanes_.ptr, d_x_.ptr, L.ffn_read, kD, bm);
+                do_norm(d_x_.ptr, d_x_.ptr, L.ffn_norm, nullptr, kD, bm, 1e-5f);
+                linear_proj(L.dense_ffn->w1, d_x_.ptr, d_ffn_h_.ptr, bm, kClamp);
+                linear_proj(L.dense_ffn->w2, d_ffn_h_.ptr, d_y_.ptr, bm);
+                wide_write_batch_kernel<<<(n_td + 255U) / 256U, 256, 0, stream_>>>(
+                    d_lanes_.ptr, d_y_.ptr, L.ffn_write, kD, bm);
             }
         }
-        wide_read_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
-            d_lanes_.ptr, d_x_.ptr, final_read_, kD, 1U);
-        do_norm(d_x_.ptr, d_h_final_.ptr, final_norm_, nullptr, kD, 1U, 1e-5f);
+        wide_read_batch_kernel<<<(n_td + 255U) / 256U, 256, 0, stream_>>>(
+            d_lanes_.ptr, d_x_.ptr, final_read_, kD, bm);
+        do_norm(d_x_.ptr, d_h_final_.ptr, final_norm_, nullptr, kD, bm, 1e-5f);
 #ifdef STRIX_ROW_TIERSTREAM
         if (use_ts_1pass)
             ts_bank_->enqueue_end_pass(stream_);
 #endif
-        const unsigned n_blocks = (kVocab + 3U) / 4U;
-        if (lm_head_.is_iu4) {
-            lm_head_argmax_iu4_g64_s1<4><<<n_blocks, 128, 0, stream_>>>(
-                lm_head_.iu4_q.ptr, lm_head_.iu4_dm.ptr, d_h_final_.ptr,
-                d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
-        } else {
-            lm_head_argmax_bf16_s1<4><<<n_blocks, 128, 0, stream_>>>(
-                lm_head_.w.ptr, d_h_final_.ptr, d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
-        }
-        lm_head_argmax_s2<<<1, 256, 0, stream_>>>(
-            d_arg_val_.ptr, d_arg_idx_.ptr, d_arg_out_.ptr, n_blocks);
+        if (bm == 1U)
+            launch_lm_head_argmax_t1(d_h_final_.ptr);
+        else
+            launch_lm_head_argmax_batch(d_h_final_.ptr, bm);
     }
 
     void forward_rows(std::span<const unsigned> ids, bool save_snaps) {
@@ -3649,6 +4361,11 @@ class FlashFastCudaRunner {
         if (emb_mapped_) {
             const auto *base = reinterpret_cast<const std::uint8_t *>(emb_map_.bytes.data());
             for (unsigned t = 0; t < T; ++t) {
+                if (const std::uint16_t *ov =
+                        embed_overrides_.empty() ? nullptr : find_embed_override(embed_cursor_ + t)) {
+                    std::memcpy(h_emb_bf16_.data() + std::size_t(t) * kD, ov, row_bytes);
+                    continue;
+                }
                 const unsigned id = ids[t];
                 if (id >= kVocab)
                     throw std::out_of_range("tok_embeddings.weight");
@@ -3657,6 +4374,11 @@ class FlashFastCudaRunner {
             }
         } else {
             for (unsigned t = 0; t < T; ++t) {
+                if (const std::uint16_t *ov =
+                        embed_overrides_.empty() ? nullptr : find_embed_override(embed_cursor_ + t)) {
+                    std::memcpy(h_emb_bf16_.data() + std::size_t(t) * kD, ov, row_bytes);
+                    continue;
+                }
                 const unsigned id = ids[t];
                 if (id >= kVocab)
                     throw std::out_of_range("tok_embeddings.weight");
@@ -3668,6 +4390,7 @@ class FlashFastCudaRunner {
                             h_emb_bf16_.data() + std::size_t(t) * kD, kD))));
             }
         }
+        embed_cursor_ += T;
         d_emb_bf16_.upload(h_emb_bf16_.data(), std::size_t(T) * kD, stream_);
         init_lanes_bf16_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
             d_emb_bf16_.ptr, d_lanes_.ptr, kD, T);
@@ -3689,18 +4412,18 @@ class FlashFastCudaRunner {
                 }
             }
         } ts_pass_guard{};
-        if (ts_bank_ && ts_1pass_enabled_ && T == 1U) {
+        if (ts_bank_ && ts_1pass_enabled_ && T <= 4U) {
             unsigned ts_trunk_moe = 0U;
             for (const auto &L : layers_)
                 if (L.has_moe && L.moe->slot >= ts_slot_offset_ &&
                     !(ragged_ && ragged_->is_compacted(L.moe->slot)))
                     ++ts_trunk_moe;
             if (ts_trunk_moe > 0U) {
-                if (ts_bank_->winpf_enabled()) {
+                if (T == 1U && ts_bank_->winpf_enabled()) {
                     const int32_t sym = static_cast<int32_t>(ids[0]);
                     (void)ts_bank_->hint_window(&sym, nullptr, 1U);
                 }
-                ts_bank_->begin_pass(stream_, ts_trunk_moe);
+                ts_bank_->begin_pass(stream_, ts_trunk_moe, T);
                 ts_1pass_open_ = true;
                 ts_pass_guard.bank = ts_bank_;
                 ts_pass_guard.stream = stream_;
@@ -3737,24 +4460,12 @@ class FlashFastCudaRunner {
                     route_batch_kernel<<<T, 32, 0, stream_>>>(
                         d_logits_.ptr, L.moe->router_biases.ptr, d_route_ids_.ptr, d_wts_.ptr, T);
                     prof_moe_proj_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
-                    if (hint_prior_recorder_ && ts_slot < hint_prior_recorder_->prior_layers()) {
-                        const std::size_t n_routes = std::size_t(T) * kTopK;
-                        h_capture_routes_.resize(n_routes);
-                        gpu::check(cudaMemcpyAsync(h_capture_routes_.data(), d_route_ids_.ptr,
-                                                   n_routes * sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
-                        gpu::check(cudaStreamSynchronize(stream_));
-                        for (unsigned t = 0; t < T; ++t) {
-                            hint_prior_recorder_->record(
-                                static_cast<std::int32_t>(ids[t]), ts_slot,
-                                std::span<const std::uint32_t>(h_capture_routes_.data() + std::size_t(t) * kTopK,
-                                                               kTopK));
-                        }
-                    }
-                    if (T == 1U) {
+                    if (ts_1pass_open_) {
+                        record_ts_routes(ts_slot, T, ids.data(), false);
                         ts_bank_->export_layer(
-                            ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(kTopK), stream_);
+                            ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(T * kTopK), stream_);
                     } else {
-                        prepare_ts_route_and_prefetch(ts_slot, g, T);
+                        prepare_ts_route_and_prefetch(ts_slot, g, T, ids.data());
                     }
 
                     // Attention + FFN norm + shared_expert (queued on stream_, overlapping with TierStream fetch).
@@ -3780,9 +4491,10 @@ class FlashFastCudaRunner {
                     linear_proj(L.moe->shared_w2, d_sh_h_.ptr, d_sh_out_.ptr, T);
                     prof_moe_proj_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsh0).count();
 
-                    if (T == 1U) {
+                    if (ts_1pass_open_) {
                         ts_bank_->wait_layer(ts_slot, stream_);
-                        launch_routed_ts_t1(g);
+                        if (T == 1U) launch_routed_ts_t1(g);
+                        else launch_routed_ts_batch(g, T);
                     } else {
                         // hit-first MoE: run VRAM-resident hits before hold()/wait for Host/File misses,
                         // then reduce in fixed top-k order (100% bit-exact).
@@ -3881,7 +4593,7 @@ class FlashFastCudaRunner {
         ts_1pass_enabled_ = strix::envcfg::strict_flag("STRIX_F422_TS_1PASS", true);
         ts_t1_overlap_enabled_ = strix::envcfg::strict_flag("STRIX_F422_TS_T1_OVERLAP", true);
 #endif
-        cuda_graphs_enabled_ = strix::envcfg::strict_flag("STRIX_F422_CUDA_GRAPHS", false);
+        cuda_graphs_enabled_ = strix::envcfg::strict_flag("STRIX_F422_CUDA_GRAPHS", true);
         emb_tensor_ = &w_.require("tok_embeddings.weight", {kVocab, kD}, "BF16");
         if (emb_tensor_->payload.source) {
             const auto ms = emb_tensor_->payload.source->map(emb_tensor_->payload.range, emb_map_);
@@ -3931,10 +4643,13 @@ class FlashFastCudaRunner {
         read_f32_vec("norm.weight", kD, final_norm_);
         lm_head_ = load_bf16("output.weight", kVocab, kD, true);
 
-        const unsigned n_arg_blocks = (kVocab + 3U) / 4U;
+        const unsigned n_arg_blocks = lm_head_ctas();
         d_arg_val_.alloc(std::size_t(max_bm_) * n_arg_blocks);
         d_arg_idx_.alloc(std::size_t(max_bm_) * n_arg_blocks);
         d_arg_out_.alloc(max_bm_);
+        h_emb_bf16_pin_.alloc(std::size_t(max_bm_) * kD);
+        h_dsa_pos_pin_.alloc(1U);
+        h_pick_pin_.alloc(max_bm_);
 
         if (mtp_k_ > 0) {
             mtp_ = std::make_unique<CudaMTP>();
@@ -3972,13 +4687,103 @@ class FlashFastCudaRunner {
 
 #ifdef STRIX_ROW_TIERSTREAM
     bool ts_1pass_enabled() const noexcept { return ts_1pass_enabled_; }
+    unsigned rot_lut_ts_bits() const noexcept { return rot_lut_ts_bits_; }
+    void set_rot_lut_ts_widths(const std::vector<unsigned> &widths) {
+        if (!ts_bank_ || widths.empty() || widths.size() != ts_bank_->gated_layer_count())
+            throw std::invalid_argument("flash_fast_cuda: expected one width per TierStream layer");
+        const unsigned widest = *std::max_element(widths.begin(), widths.end());
+        if (std::all_of(widths.begin(), widths.end(), [widest](unsigned b) { return b == widest; })) {
+            set_rot_lut_ts_bits(widest);
+            return;
+        }
+        // The bank has a fixed slot capacity. Narrower payloads start at each part's base.
+        std::vector<TsExpertLayout> layouts(widths.size());
+        for (unsigned slot = 0; slot < widths.size(); ++slot) {
+            const auto layout = rot_lut_layout(widths[slot]);
+            if (ts_view_.n_parts == 2U &&
+                (layout.w1_bytes > ts_view_.parts[0].bytes ||
+                 layout.expert_bytes - layout.w2_offset > ts_view_.parts[1].bytes))
+                throw std::invalid_argument("flash_fast_cuda: rot-lut payload exceeds TierStream part");
+            layouts.at(std::size_t(ts_bank_->gated_layer(slot))) = layout;
+        }
+        set_rot_lut_ts_bits(widest);
+        ts_layouts_ = std::move(layouts);
+    }
+    void set_rot_lut_ts_bits(unsigned bits) {
+        destroy_decode_graph();
+        if (bits == 0U) {
+            ts_layouts_.clear();
+            rot_lut_ts_bits_ = 0U;
+            ts_layout_ = TsExpertLayout{};
+            return;
+        }
+        const auto layout = rot_lut_layout(bits);
+        if (ts_bank_) {
+            const std::uint64_t unit_b = (ts_view_.n_parts >= 2U)
+                ? (std::uint64_t(ts_view_.parts[0].bytes) + std::uint64_t(ts_view_.parts[1].bytes))
+                : std::uint64_t(ts_view_.parts[0].stride);
+            if (unit_b != 0 && unit_b != layout.expert_bytes)
+                throw std::invalid_argument("flash_fast_cuda: TierStream expert unit size does not match rot-lut byte_summary");
+        }
+        ts_layouts_.clear();
+        rot_lut_ts_bits_ = bits;
+        ts_layout_ = layout;
+        constexpr unsigned kMaxRotLutT = 4U;
+        constexpr unsigned kMaxRotLutSlots = kMaxRotLutT * kTopK;
+        d_rlut_z_codes_.ensure(std::size_t(kMaxRotLutT) * kLatent);
+        d_rlut_z_steps_.ensure(std::size_t(kMaxRotLutT) * rot_lut_ts::kW1Groups);
+        d_rlut_h_codes_.ensure(std::size_t(kMaxRotLutSlots) * kHidden);
+        d_rlut_h_steps_.ensure(std::size_t(kMaxRotLutSlots) * rot_lut_ts::kW2Groups);
+        d_act_slots_.ensure(std::size_t(kMaxRotLutSlots) * kHidden);
+        std::cerr << "flash_fast_cuda: enabled TierStream " << rot_lut::bits_name(static_cast<rot_lut::Bits>(bits))
+                  << " (expert=" << ts_layout_.expert_bytes << " B, w1=" << ts_layout_.w1_bytes
+                  << " B, w2_off=" << ts_layout_.w2_offset << " B)\n";
+    }
     void set_tierstream_bank(gpu::GatedBank *bank) {
         destroy_decode_graph();
+        if (!ts_layouts_.empty()) set_rot_lut_ts_bits(0U);
         ts_bank_ = bank;
         if (bank) {
             (void)bank->set_single_pass_tokens(ts_1pass_enabled_);
             gpu::checked(ts_dg_get_device_view(bank->context(), &ts_view_));
+            if (rot_lut_ts_bits_ == 0U) {
+                const std::uint64_t unit_b = (ts_view_.n_parts >= 2U)
+                    ? (std::uint64_t(ts_view_.parts[0].bytes) + std::uint64_t(ts_view_.parts[1].bytes))
+                    : std::uint64_t(ts_view_.parts[0].stride);
+                for (const rot_lut::Bits b : {rot_lut::Bits::b225, rot_lut::Bits::b275, rot_lut::Bits::b325}) {
+                    if (unit_b == rot_lut::byte_summary(b, 1U, kHidden, kLatent, 1U).layer_bytes) {
+                        set_rot_lut_ts_bits(static_cast<unsigned>(b));
+                        break;
+                    }
+                }
+            }
         }
+    }
+    void configure_pf_mxf8() {
+        pf_mxf8_enabled_ = false;
+        if (!strix::envcfg::strict_flag("STRIX_F422_PF_MXF8", false)) return;
+        const bool planar = ts_bank_ && !rot_lut_ts_bits_;
+        int device = 0, major = 0, minor = 0, native = 0;
+        if (planar) {
+            // The incumbent planar kernels also address both matrices through part zero.
+            if (ts_view_.n_parts != 1U || !ts_view_.parts[0].base ||
+                reinterpret_cast<std::uintptr_t>(ts_view_.parts[0].base) % 16U ||
+                ts_view_.parts[0].stride < kExpertBytes || ts_view_.parts[0].stride % 16U)
+                throw std::runtime_error("STRIX_F422_PF_MXF8: invalid planar expert slot");
+            gpu::check(cudaGetDevice(&device));
+            gpu::check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+            gpu::check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+            if (major == 12 && minor == 0)
+                gpu::check(cudaMemcpyFromSymbol(&native, mxf8_native_image, sizeof(native)));
+        }
+        if (const char *why = mxf8::fallback(planar, major, minor, native != 0)) {
+            std::cerr << "flash_fast_cuda: STRIX_F422_PF_MXF8=1 effective=0 fallback=incumbent reason="
+                      << why << "\n";
+            return;
+        }
+        pf_mxf8_enabled_ = true;
+        std::cerr << "flash_fast_cuda: STRIX_F422_PF_MXF8=1 effective=1 experimental sm_120a"
+                     " expert_rows=9.." << mxf8::max_rows << " otherwise=incumbent\n";
     }
     void set_hint_prior_recorder(tier::HintPriorRecorder *recorder) noexcept {
         hint_prior_recorder_ = recorder;
@@ -4022,15 +4827,39 @@ class FlashFastCudaRunner {
     bool has_mtp() const { return mtp_ != nullptr; }
     unsigned mtp_used() const { return mtp_ ? mtp_->dsa->used : 0U; }
     void set_mtp_used(unsigned u) { if (mtp_) mtp_->dsa->used = u; }
-    void warm_mtp_kv_from_ver_hidden(unsigned ver_row, unsigned token_id, unsigned pos) {
+    void set_adaptive_mtp(bool enable, strix::spec::AdaptiveMtpConfig cfg = {}) {
+        adaptive_mtp_enabled_ = enable;
+        adaptive_mtp_planner_ = strix::spec::AdaptiveMtpPlanner(cfg);
+    }
+    bool adaptive_mtp_enabled() const { return adaptive_mtp_enabled_; }
+    strix::spec::AdaptiveMtpPlanner &adaptive_mtp_planner() { return adaptive_mtp_planner_; }
+    const strix::spec::AdaptiveMtpPlanner &adaptive_mtp_planner() const { return adaptive_mtp_planner_; }
+    unsigned suggest_mtp_k(unsigned remaining_tokens,
+                           unsigned hard_cap = strix::spec::kMaxAdaptiveMtpK) {
+        if (!adaptive_mtp_enabled_ || !mtp_) {
+            return remaining_tokens > 1U ? std::min({mtp_k_, hard_cap, remaining_tokens - 1U}) : 0U;
+        }
+        return adaptive_mtp_planner_.choose_k(remaining_tokens, std::min(mtp_k_, hard_cap));
+    }
+    void observe_mtp_round(unsigned drafted_k,
+                           unsigned accepted,
+                           double total_draft_ms = -1.0,
+                           double verify_ms = -1.0,
+                           double rollback_ms = -1.0) {
+        if (!adaptive_mtp_enabled_) return;
+        adaptive_mtp_planner_.observe_round(drafted_k, accepted, total_draft_ms, verify_ms, rollback_ms);
+    }
+    void warm_mtp_kv_from_ver_hidden(unsigned ver_row, unsigned pos) {
         if (!mtp_ || !mtp_->dsa) return;
         auto &d = *mtp_->dsa;
         if (pos >= cap_)
             throw std::runtime_error("MTP KV cache capacity exceeded");
-        ensure_scratch(1U);
-        auto emb = w_.embedding("tok_embeddings.weight", kVocab, kD, token_id);
-        d_emb_.upload(emb.data(), kD, stream_);
-        do_norm(d_emb_.ptr, d_eh_e_.ptr, mtp_->norm_e, nullptr, kD, 1U, 1e-5f);
+        // Immediately after full acceptance, eager and graph verify both retain
+        // the next token's BF16 row. The next draft overwrites it on stream_.
+        const auto *accepted_emb = d_emb_bf16_.ptr + std::size_t(ver_row + 1U) * kD;
+        init_lanes_bf16_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
+            accepted_emb, d_lanes_.ptr, kD, 1U);
+        do_norm(d_lanes_.ptr, d_eh_e_.ptr, mtp_->norm_e, nullptr, kD, 1U, 1e-5f);
         do_norm(hidden_ptr(ver_row), d_eh_h_.ptr, mtp_->norm_h, nullptr, kD, 1U, 1e-5f);
         concat_eh_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
             d_eh_e_.ptr, d_eh_h_.ptr, d_eh_cat_.ptr, kD, 1U);
@@ -4054,6 +4883,24 @@ class FlashFastCudaRunner {
     const float *hidden_ptr(unsigned row) const { return d_h_final_.ptr + std::size_t(row) * kD; }
     const float *hidden_ptr() const { return d_h_final_.ptr + std::size_t(last_row_) * kD; }
     float *mtp_h_ptr(unsigned i) { return d_mtp_h_[i].ptr; }
+
+    // Optional embedding-row splice for multimodal prefill (empty on text-only runs).
+    struct EmbedOverride {
+        std::size_t prompt_pos = 0;  // 0-based prompt token index for row 0
+        std::uint32_t rows = 0;
+        const std::uint16_t *bf16 = nullptr;  // [rows][kD], must stay valid until prefill completes
+    };
+    void set_embed_override(std::vector<EmbedOverride> overrides) {
+        embed_overrides_.clear();
+        embed_overrides_.reserve(overrides.size());
+        for (const auto &ov : overrides)
+            embed_overrides_.push_back({ov.prompt_pos, ov.rows, ov.bf16});
+    }
+    void reset_embed_cursor() noexcept { embed_cursor_ = 0; }
+    void clear_embed_overrides() noexcept {
+        embed_overrides_.clear();
+        embed_cursor_ = 0;
+    }
 
     void forward_prefill_chunk(std::span<const unsigned> ids) {
         forward_rows(ids, false);
@@ -4151,15 +4998,17 @@ class FlashFastCudaRunner {
                                   (mode != graph_mode_) ||
                                   (dsa_cap != graph_dsa_cap_);
         if (need_capture) {
-            destroy_decode_graph();
-            if (mode == 1)
+            destroy_ar_graph();
+            if (mode == 1 && dsa_cap > d_idx_scores_.count) {
+                destroy_verify_graphs();
                 d_idx_scores_.ensure(dsa_cap);
+            }
             gpu::check(cudaStreamSynchronize(stream_));
             bool capturing = false;
             const char *cause = nullptr;
             std::string detail;
             auto capture_body = [&]() {
-                emit_decode_step_t1_graph_body(unsigned(mode), dsa_cap, use_ts_1pass);
+                emit_decode_step_graph_body(1U, unsigned(mode), dsa_cap, use_ts_1pass);
             };
             cudaGraph_t graph = device::native::record_step_graph(
                 stream_, capturing, capture_body, &cause, &detail);
@@ -4187,10 +5036,11 @@ class FlashFastCudaRunner {
             ++graphs_captured_;
         }
 
-        // Upload per-step inputs outside the graph: token embedding (10 KiB) and DSA position (4 B).
+        // Upload per-step inputs outside the graph using pinned host buffers (zero pageable staging).
         load_emb_t1_to_host(id);
-        d_emb_bf16_.upload(h_emb_bf16_.data(), kD, stream_);
-        d_dsa_pos_.upload(&dsa_pos, 1U, stream_);
+        *h_dsa_pos_pin_.ptr = dsa_pos;
+        d_emb_bf16_.upload(h_emb_bf16_pin_.ptr, kD, stream_);
+        d_dsa_pos_.upload(h_dsa_pos_pin_.ptr, 1U, stream_);
 
 #ifdef STRIX_ROW_TIERSTREAM
         struct TsHostPassGuard {
@@ -4210,9 +5060,9 @@ class FlashFastCudaRunner {
 #endif
         gpu::check(cudaGraphLaunch(decode_graph_exec_, stream_));
         ++graphs_replayed_;
-        unsigned pick = 0U;
-        gpu::check(cudaMemcpyAsync(&pick, d_arg_out_.ptr, sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
+        gpu::check(cudaMemcpyAsync(h_pick_pin_.ptr, d_arg_out_.ptr, sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
         gpu::check(cudaStreamSynchronize(stream_));
+        const unsigned pick = *h_pick_pin_.ptr;
 #ifdef STRIX_ROW_TIERSTREAM
         if (use_ts_1pass && ts_trunk_moe > 0U) {
             ts_host_guard.committed = true;
@@ -4231,28 +5081,19 @@ class FlashFastCudaRunner {
 
     unsigned select_next() { return select_next(last_row_); }
     unsigned select_next(unsigned row) {
-        const unsigned n_blocks = (kVocab + 3U) / 4U;
-        if (lm_head_.is_iu4) {
-            lm_head_argmax_iu4_g64_s1<4><<<n_blocks, 128, 0, stream_>>>(
-                lm_head_.iu4_q.ptr, lm_head_.iu4_dm.ptr, hidden_ptr(row),
-                d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
-        } else {
-            lm_head_argmax_bf16_s1<4><<<n_blocks, 128, 0, stream_>>>(
-                lm_head_.w.ptr, hidden_ptr(row), d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
-        }
-        lm_head_argmax_s2<<<1, 256, 0, stream_>>>(
-            d_arg_val_.ptr, d_arg_idx_.ptr, d_arg_out_.ptr, n_blocks);
-        unsigned pick = 0;
-        gpu::check(cudaMemcpyAsync(&pick, d_arg_out_.ptr, sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
+        launch_lm_head_argmax_t1(hidden_ptr(row));
+        gpu::check(cudaMemcpyAsync(h_pick_pin_.ptr, d_arg_out_.ptr, sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
         gpu::check(cudaStreamSynchronize(stream_));
-        return pick;
+        return *h_pick_pin_.ptr;
     }
 
     unsigned draft_next(const float *h_prev, unsigned tok_in, float *h_out) {
         ensure_scratch(1U);
-        auto emb = w_.embedding("tok_embeddings.weight", kVocab, kD, tok_in);
-        d_emb_.upload(emb.data(), kD, stream_);
-        do_norm(d_emb_.ptr, d_eh_e_.ptr, mtp_->norm_e, nullptr, kD, 1U, 1e-5f);
+        load_emb_t1_to_host(tok_in);
+        d_emb_bf16_.upload(h_emb_bf16_pin_.ptr, kD, stream_);
+        init_lanes_bf16_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
+            d_emb_bf16_.ptr, d_lanes_.ptr, kD, 1U);
+        do_norm(d_lanes_.ptr, d_eh_e_.ptr, mtp_->norm_e, nullptr, kD, 1U, 1e-5f);
         do_norm(h_prev, d_eh_h_.ptr, mtp_->norm_h, nullptr, kD, 1U, 1e-5f);
         concat_eh_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
             d_eh_e_.ptr, d_eh_h_.ptr, d_eh_cat_.ptr, kD, 1U);
@@ -4261,59 +5102,218 @@ class FlashFastCudaRunner {
         do_norm(d_lanes_.ptr, d_x_.ptr, mtp_->attn_norm, nullptr, kD, 1U, 1e-5f);
         run_dsa(*mtp_->dsa, 1U);
         add_inplace_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_lanes_.ptr, d_y_.ptr, kD);
-        // MoE
+        // MoE (use 1-pass single-layer TierStream pass to eliminate 2 legacy stream syncs)
         do_norm(d_lanes_.ptr, d_x_.ptr, mtp_->ffn_norm, nullptr, kD, 1U, 1e-5f);
+#ifdef STRIX_ROW_TIERSTREAM
+        struct DraftTsGuard {
+            gpu::GatedBank *bank = nullptr;
+            cudaStream_t stream = nullptr;
+            bool *flag = nullptr;
+            bool committed = false;
+            ~DraftTsGuard() {
+                if (!committed && bank && flag && *flag) {
+                    *flag = false;
+                    bank->abort_pass(stream);
+                }
+            }
+        } draft_ts_guard{};
+        if (ts_bank_ && ts_1pass_enabled_ && mtp_->moe->slot >= ts_slot_offset_ &&
+            !(ragged_ && ragged_->is_compacted(mtp_->moe->slot))) {
+            ts_bank_->begin_layer_pass(stream_, mtp_->moe->slot - ts_slot_offset_, 1U);
+            ts_1pass_open_ = true;
+            draft_ts_guard.bank = ts_bank_;
+            draft_ts_guard.stream = stream_;
+            draft_ts_guard.flag = &ts_1pass_open_;
+        }
+#endif
         run_moe(*mtp_->moe, d_x_.ptr, 1U);
+#ifdef STRIX_ROW_TIERSTREAM
+        if (ts_1pass_open_) {
+            draft_ts_guard.committed = true;
+            ts_1pass_open_ = false;
+            ts_bank_->end_pass(stream_);
+        }
+#endif
         add_inplace_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_lanes_.ptr, d_y_.ptr, kD);
         do_norm(d_lanes_.ptr, h_out, mtp_->norm_out, nullptr, kD, 1U, 1e-5f);
-        const unsigned n_blocks = (kVocab + 3U) / 4U;
-        if (lm_head_.is_iu4) {
-            lm_head_argmax_iu4_g64_s1<4><<<n_blocks, 128, 0, stream_>>>(
-                lm_head_.iu4_q.ptr, lm_head_.iu4_dm.ptr, h_out,
-                d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
-        } else {
-            lm_head_argmax_bf16_s1<4><<<n_blocks, 128, 0, stream_>>>(
-                lm_head_.w.ptr, h_out, d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
-        }
-        lm_head_argmax_s2<<<1, 256, 0, stream_>>>(
-            d_arg_val_.ptr, d_arg_idx_.ptr, d_arg_out_.ptr, n_blocks);
-        unsigned pick = 0;
-        gpu::check(cudaMemcpyAsync(&pick, d_arg_out_.ptr, sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
+        launch_lm_head_argmax_t1(h_out);
+        gpu::check(cudaMemcpyAsync(h_pick_pin_.ptr, d_arg_out_.ptr, sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
         gpu::check(cudaStreamSynchronize(stream_));
-        return pick;
+        return *h_pick_pin_.ptr;
     }
 
     std::vector<unsigned> verify_batch(std::span<const unsigned> ids) {
         const unsigned BM = unsigned(ids.size());
-        forward_rows(ids, BM > 1U);
         std::vector<unsigned> picks(BM);
         if (BM == 0U) return picks;
         if (BM == 1U) {
-            picks[0] = select_next(0U);
+            picks[0] = cuda_graphs_enabled_ ? forward_token_and_select(ids[0]) : (forward_token(ids[0]), select_next(0U));
             return picks;
         }
-        const unsigned n_blocks = (kVocab + 3U) / 4U;
+
+        // Opt-in CUDA Graph path for MTP verify (BM in 2..4, TierStream host pass outside graph).
+#ifdef STRIX_ROW_TIERSTREAM
+        const bool has_ts_bank = (ts_bank_ != nullptr);
+        const bool use_ts_1pass = (has_ts_bank && ts_1pass_enabled_);
+#else
+        constexpr bool has_ts_bank = false;
+        constexpr bool use_ts_1pass = false;
+#endif
+        bool can_graph = cuda_graphs_enabled_ && BM <= 4U && (!has_ts_bank || use_ts_1pass);
+#ifdef STRIX_ROW_TIERSTREAM
+        if (can_graph && hint_prior_recorder_ != nullptr) can_graph = false;
+#endif
+        unsigned dsa_pos = 0U;
+        bool has_dsa = false;
+#ifdef STRIX_ROW_TIERSTREAM
+        unsigned ts_trunk_moe = 0U;
+#endif
+        if (can_graph) {
+            for (const auto &L : layers_) {
+                if (L.kind == 'E') continue;
+                if (L.has_moe) {
+                    if (ragged_ && ragged_->is_compacted(L.moe->slot)) { can_graph = false; break; }
+#ifdef STRIX_ROW_TIERSTREAM
+                    if (ts_bank_ && L.moe->slot >= ts_slot_offset_) ++ts_trunk_moe;
+                    else { can_graph = false; break; }
+#else
+                    can_graph = false; break;
+#endif
+                }
+                if (L.dsa) {
+                    if (L.dsa->plain.count != 0) { can_graph = false; break; }
+                    if (!has_dsa) { dsa_pos = L.dsa->used; has_dsa = true; }
+                    else if (L.dsa->used != dsa_pos) { can_graph = false; break; }
+                }
+            }
+            if (can_graph && has_dsa) {
+                if (dsa_pos + BM > cap_)
+                    throw std::runtime_error("DSA KV cache capacity exceeded");
+                // Stay eager on the single window straddling the 2048-token causal->selected boundary.
+                if (dsa_pos < kDsaTop && dsa_pos + BM > kDsaTop)
+                    can_graph = false;
+            }
+        }
+        if (can_graph) {
+            const unsigned n_end = dsa_pos + BM;
+            const int mode = (n_end <= kDsaTop) ? 0 : 1;
+            const unsigned dsa_cap = (mode == 0) ? kDsaTop : std::min(cap_, (n_end + 1023U) & ~1023U);
+            ensure_scratch(BM);
+            last_row_ = BM - 1U;
+            auto &vslot = verify_graphs_[BM];
+            const bool need_capture = (vslot.exec == nullptr) ||
+                                      (mode != vslot.mode) ||
+                                      (dsa_cap != vslot.dsa_cap);
+            if (need_capture) {
+                if (vslot.exec) {
+                    (void)cudaGraphExecDestroy(vslot.exec);
+                    vslot.exec = nullptr;
+                }
+                vslot.mode = -1;
+                vslot.dsa_cap = 0U;
+                if (mode == 1) {
+                    const std::size_t need_scores = std::size_t(BM) * dsa_cap;
+                    if (need_scores > d_idx_scores_.count) {
+                        destroy_ar_graph();
+                        destroy_verify_graphs();
+                        d_idx_scores_.ensure(need_scores);
+                    }
+                }
+                gpu::check(cudaStreamSynchronize(stream_));
+                bool capturing = false;
+                const char *cause = nullptr;
+                std::string detail;
+                auto capture_body = [&]() {
+                    emit_decode_step_graph_body(BM, unsigned(mode), dsa_cap, use_ts_1pass);
+                };
+                cudaGraph_t graph = device::native::record_step_graph(
+                    stream_, capturing, capture_body, &cause, &detail);
+                if (!graph) {
+                    can_graph = false;
+                } else {
+                    const cudaError_t inst = device::native::instantiate_step_graph(&vslot.exec, graph);
+                    (void)cudaGraphDestroy(graph);
+                    if (inst != cudaSuccess || !vslot.exec) {
+                        vslot.exec = nullptr;
+                        can_graph = false;
+                    } else {
+                        vslot.mode = mode;
+                        vslot.dsa_cap = dsa_cap;
+                        ++graphs_captured_;
+                    }
+                }
+            }
+            if (can_graph) {
+                h_emb_bf16_pin_.ensure(std::size_t(BM) * kD);
+                const std::size_t row_bytes = std::size_t(kD) * sizeof(std::uint16_t);
+                if (emb_mapped_) {
+                    const auto *base = reinterpret_cast<const std::uint8_t *>(emb_map_.bytes.data());
+                    for (unsigned t = 0; t < BM; ++t) {
+                        if (ids[t] >= kVocab) throw std::out_of_range("tok_embeddings.weight");
+                        std::memcpy(h_emb_bf16_pin_.ptr + std::size_t(t) * kD,
+                                    base + std::size_t(ids[t]) * row_bytes, row_bytes);
+                    }
+                } else {
+                    for (unsigned t = 0; t < BM; ++t) {
+                        if (ids[t] >= kVocab) throw std::out_of_range("tok_embeddings.weight");
+                        weight::Slice sl;
+                        weight::check_read(weight::subslice(
+                            emb_tensor_->payload, {std::uint64_t(ids[t]) * row_bytes, row_bytes}, sl));
+                        weight::check_read(weight::read_slice(
+                            sl, std::as_writable_bytes(std::span<std::uint16_t>(
+                                    h_emb_bf16_pin_.ptr + std::size_t(t) * kD, kD))));
+                    }
+                }
+                *h_dsa_pos_pin_.ptr = dsa_pos;
+                d_emb_bf16_.upload(h_emb_bf16_pin_.ptr, std::size_t(BM) * kD, stream_);
+                d_dsa_pos_.upload(h_dsa_pos_pin_.ptr, 1U, stream_);
+#ifdef STRIX_ROW_TIERSTREAM
+                struct TsHostPassGuard {
+                    gpu::GatedBank *bank = nullptr;
+                    bool committed = false;
+                    ~TsHostPassGuard() { if (!committed && bank) bank->abort_pass_host(); }
+                } ts_host_guard{};
+                if (use_ts_1pass && ts_trunk_moe > 0U) {
+                    ts_bank_->begin_pass_host(ts_trunk_moe, BM);
+                    ts_host_guard.bank = ts_bank_;
+                }
+#endif
+                gpu::check(cudaGraphLaunch(vslot.exec, stream_));
+                ++graphs_replayed_;
+                h_pick_pin_.ensure(BM);
+                gpu::check(cudaMemcpyAsync(h_pick_pin_.ptr, d_arg_out_.ptr,
+                                           std::size_t(BM) * sizeof(unsigned),
+                                           cudaMemcpyDeviceToHost, stream_));
+                gpu::check(cudaStreamSynchronize(stream_));
+#ifdef STRIX_ROW_TIERSTREAM
+                if (use_ts_1pass && ts_trunk_moe > 0U) {
+                    ts_host_guard.committed = true;
+                    ts_bank_->end_pass_host();
+                }
+#endif
+                for (auto &L : layers_)
+                    if (L.dsa)
+                        L.dsa->used += BM;
+                std::memcpy(picks.data(), h_pick_pin_.ptr, std::size_t(BM) * sizeof(unsigned));
+                return picks;
+            }
+        }
+
+        forward_rows(ids, BM > 1U);
+        const unsigned n_blocks = lm_head_ctas();
         constexpr unsigned kMaxHeadBatch = 4U;
         for (unsigned base = 0; base < BM; base += kMaxHeadBatch) {
             const unsigned chunk = std::min(kMaxHeadBatch, BM - base);
             d_arg_val_.ensure(std::size_t(chunk) * n_blocks);
             d_arg_idx_.ensure(std::size_t(chunk) * n_blocks);
             d_arg_out_.ensure(chunk);
-            if (lm_head_.is_iu4) {
-                lm_head_argmax_iu4_g64_batch_s1<4, 4><<<n_blocks, 128, 0, stream_>>>(
-                    lm_head_.iu4_q.ptr, lm_head_.iu4_dm.ptr, hidden_ptr(base),
-                    d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab, chunk, n_blocks);
-            } else {
-                lm_head_argmax_bf16_batch_s1<4, 4><<<n_blocks, 128, 0, stream_>>>(
-                    lm_head_.w.ptr, hidden_ptr(base), d_arg_val_.ptr, d_arg_idx_.ptr,
-                    kD, kVocab, chunk, n_blocks);
-            }
-            lm_head_argmax_batch_s2<<<dim3(1, chunk), 256, 0, stream_>>>(
-                d_arg_val_.ptr, d_arg_idx_.ptr, d_arg_out_.ptr, n_blocks);
-            gpu::check(cudaMemcpyAsync(picks.data() + base, d_arg_out_.ptr,
+            launch_lm_head_argmax_batch(hidden_ptr(base), chunk);
+            h_pick_pin_.ensure(chunk);
+            gpu::check(cudaMemcpyAsync(h_pick_pin_.ptr, d_arg_out_.ptr,
                                        std::size_t(chunk) * sizeof(unsigned),
                                        cudaMemcpyDeviceToHost, stream_));
             gpu::check(cudaStreamSynchronize(stream_));
+            std::memcpy(picks.data() + base, h_pick_pin_.ptr, std::size_t(chunk) * sizeof(unsigned));
         }
         return picks;
     }
@@ -4334,7 +5334,7 @@ class FlashFastCudaRunner {
             if (L.dsa)
                 L.dsa->used -= (total - kept);
         }
-        gpu::check(cudaStreamSynchronize(stream_));
+        // Subsequent state reads are ordered on stream_ (including digest copies).
         last_row_ = kept - 1U;
     }
 

@@ -52,6 +52,10 @@
 #include "strix/qwen/prefill_allocation.hpp"
 #include "../../core/layer_set.hpp"
 #include "../../core/hip_screened_head.hpp"
+#include "strix/core/screen_head_rot_device.cuh"
+#include "strix/qwen35/screen_head_rot_bind.hpp"
+#include "../../hip/core/hw_queue_probe.hpp"
+#include "../../spec/adaptive_mtp_planner.hpp"
 
 #define HK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) throw std::runtime_error(std::string(#x) + ": " + hipGetErrorString(e_)); } while (0)
 
@@ -128,6 +132,7 @@ using namespace hip_engine_detail;
 
 struct HipEngine::Impl {
     HipEngineOptions opt;
+    std::string graph_arch;
     WideScratch wide;
     Iu4Scratch iu4;  // IU4 dense weights: FP16 activations + F32 gate/up windows of kMaxRows rows
     Config cfg;
@@ -178,6 +183,25 @@ struct HipEngine::Impl {
         ~PickStatus() { if (host) (void)hipHostFree(host); }
     } pick;
     std::optional<core::hip_screened_head::ResidentScreen> screen;
+    struct RotScreen {
+        using Config = qwen35::Qwen35RotHead::Config;
+        core::screen_head_rot::IndexFor<Config>* index = nullptr;
+        core::screen_head_rot::WorkspaceFor<Config>* workspace = nullptr;
+        float* part_val = nullptr;
+        unsigned* part_id = nullptr;
+        unsigned* bad = nullptr;
+        float sigma = 9.42F;
+        // Fp16Act = true matches dense_linear_iu4::to_f16_value activation rounding.
+        core::screen_head_rot::TiledIu4Head<Config::columns, Config::size, true> head{};
+        RotScreen() = default;
+        RotScreen(const RotScreen&) = delete;
+        RotScreen& operator=(const RotScreen&) = delete;
+        ~RotScreen() {
+            auto fr = [](auto* p) { if (p) (void)hipFree(p); };
+            fr(index); fr(workspace); fr(part_val); fr(part_id); fr(bad);
+        }
+    };
+    std::unique_ptr<RotScreen> rot_screen;
     struct ScreenReply {
         HipGreedyRowsReply *host = nullptr, *dev = nullptr;
         unsigned capacity = 0;
@@ -444,6 +468,7 @@ struct HipEngine::Impl {
     ~Impl() {
         if (stream) (void)hipStreamSynchronize(stream);
         ffn_graphs.reset();
+        rot_screen.reset();
         auto fr = [](auto* p) { if (p) (void)hipFree(p); };
         if (mtp_home_k) {  // a slot's MTP cache may be selected: MtpData frees the lone one
             mtp.blk.k_cache = mtp_home_k;
@@ -731,6 +756,30 @@ struct HipEngine::Impl {
 
     // ---- MTP on packed slots (load_mtp before configure_slots): each slot owns its MTP K/V; the shared MtpChain of a lane
     // runs on the selected slot, and the round (spec::MtpRoundEngine) runs rows of several slots in ONE MTP pass.
+    // Opt-in adaptive MTP depth planner (STRIX_QWEN_ADAPTIVE_MTP=1); disabled by default so existing depth policy is unchanged.
+    mutable strix::spec::AdaptiveMtpPlanner mtp_adaptive_planner{};
+    bool use_adaptive_mtp_planner = []() {
+        const char* v = ::strix::envcfg::lookup_unrecorded("STRIX_QWEN_ADAPTIVE_MTP");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    unsigned adaptive_mtp_choose_k(unsigned remaining_tokens,
+                                   unsigned hard_cap = strix::spec::kMaxAdaptiveMtpK) const {
+        return use_adaptive_mtp_planner
+            ? mtp_adaptive_planner.choose_k(remaining_tokens, hard_cap)
+            : hard_cap;
+    }
+    static void probe_hw_queues_if_enabled(hipStream_t primary) noexcept {
+        const char* v = ::strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROBE_HW_QUEUES");
+        if (v == nullptr || v[0] != '1' || v[1] != '\0') return;
+        strix::hip::core::NonBlockingStreamSet<2> probe_pair;
+        if (probe_pair.init(/*before_sync_memcpy=*/true) != hipSuccess) {
+            std::fprintf(stderr, "hw_queue_probe: failed to create probe stream pair (err=%d)\n",
+                         static_cast<int>(probe_pair.last_error()));
+            return;
+        }
+        const auto report = strix::hip::core::probe_streams_concurrent(probe_pair);
+        std::fprintf(stderr, "%s (primary_stream=%p)\n", report.summary().c_str(), static_cast<void*>(primary));
+    }
     Slot& mtp_slot(unsigned index, const char* what) {
         if (index >= slots.size() || !slots[index].mtp_kv)
             throw std::logic_error(std::string(what) + ": no slot MTP cache (load_mtp, configure_slots, reset_slot)");

@@ -97,6 +97,48 @@ struct Runtime {
     }
 };
 
+void graph_policy() {
+    using Mode = ex::GraphMode;
+    using Draft = ex::GraphDraftMode;
+    ex::GraphPolicy policy{"hip", "gfx1151", 1U, Draft::target_only, true};
+    auto decision = ex::resolve_graph_mode(policy);
+    check(decision.requested == Mode::automatic && decision.effective == Mode::eager &&
+          decision.reason == "hip-gfx1151-c1-target-eager", "serial target policy");
+    policy.draft_mode = Draft::speculative;
+    decision = ex::resolve_graph_mode(policy);
+    check(!decision.enabled() && decision.reason == "hip-gfx1151-c1-speculative-eager", "serial draft policy");
+    policy.requested = Mode::graph;
+    check(ex::resolve_graph_mode(policy).enabled(), "explicit graph lost to auto");
+    for (auto other : {ex::GraphPolicy{"hip", "gfx1151", 2U, Draft::target_only, true},
+                       ex::GraphPolicy{"hip", "gfx950", 1U, Draft::speculative, true},
+                       ex::GraphPolicy{"cuda", "sm_120a", 1U, Draft::target_only, true}}) {
+        for (bool enabled : {false, true}) {
+            other.incumbent_enabled = enabled;
+            decision = ex::resolve_graph_mode(other);
+            check(decision.enabled() == enabled && decision.reason == "incumbent-default", "changed incumbent");
+        }
+    }
+
+    for (auto flag : {"--no-graph", "--no-graphs"}) {
+        auto preset = policy;
+        check(preset.consume_veto(flag) && !preset.consume_veto("--no-graphs-extra"), "veto parsing");
+        preset.requested = Mode::graph;
+        decision = ex::resolve_graph_mode(preset);
+        check(decision.requested == Mode::graph && !decision.enabled() && decision.reason == "explicit-graph-veto",
+              "preset overrode veto");
+        Runtime rt;
+        Runtime::Tape tape{};
+        auto work = [&] { return &tape; };
+        ex::StepGraphRunner<> runner;
+        const auto block = strix::session::linear_verify_step(
+            {2U, 8U, 0U, 0U, strix::session::LinearVerifyRows::inclusive_valid}, std::array{17U, 23U});
+        const auto run = [&](bool enabled) { return runner.run(rt, 0, enabled, true, block, {}, work); };
+        check(!run(decision.enabled()) && !rt.records && !rt.launches, "veto allowed capture");
+        check(run(true) && !run(decision.enabled()) && rt.records == 1U && rt.launches == 1U,
+              "veto allowed cached replay");
+    }
+}
+
 void replay_windows() {
     ex::StepGraphRunner<Runtime::Tape*> runner{ex::GraphRows::inclusive_window};
     Runtime rt;
@@ -488,6 +530,7 @@ void wide_descriptor() {
 }
 
 int main() try {
+    graph_policy();
     native_inventory();
     count_submissions();
     replay_windows();

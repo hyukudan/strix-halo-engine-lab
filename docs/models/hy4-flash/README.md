@@ -127,9 +127,15 @@ full head) splits the LM head across ranks with an exact 8 B/row finite argmax j
 A8 producer and the Q8 and prefill store epilogues are on where admitted. The sparse
 flash kernel (`src/attn_core/sparse_flash_wmma.hpp`) rolls `V^T` gather passes when
 `kGPass > 2`, eliminating DSA half-head register spills (`0.5760 → 0.3923 ms`). The
-EXACT Cauchy-Schwarz screened greedy LM head remains opt-in (`STRIX_HY4_SCREENED_LM_HEAD=0`
-by default). The proposed IU4 attention pack remains pending. Two whole-model workers can use the
+EXACT Cauchy-Schwarz screened greedy LM head is enabled by default on single-node CUDA
+and HIP greedy decode when VRAM headroom allows (`STRIX_HY4_SCREENED_LM_HEAD=0` or
+`STRIX_SCREENED_HEAD=0` disables; reset under TP2). The proposed IU4 attention pack remains pending. Two whole-model workers can use the
 [replica router](../../engine/serving/serving.md#replica-routing).
+
+For CUDA whole-graph trunk decode and verification, `STRIX_HY4_CUDA_SHORT_MLA_BUCKETS=1`
+rounds dense prefixes up to 128, 256, 384 or 512 keys. Each bound uses a separate
+graph and retains the 64-key split order and sliding-window limit. The default
+(`0`) keeps one 512-key bucket pending bitwise and performance checks on RTX PRO 6000.
 
 ### Pair launch
 
@@ -164,6 +170,12 @@ replaces the measured trip).
 
 For a windowed TP prompt, `--prefill-route auto` selects the shared layer-stage ring
 when its cost rule admits it. `--prefill-route one` prefills independently on each rank.
+The pair ring uses `--prompt-rows` by default. Set `STRIX_HY4_RING_AUTO_WIDTH=1` on
+both ranks to try equal windows of 256 to `--prompt-rows` rows, aligned to 8 rows.
+The ring tries the minimum window count per rank and then one more per rank.
+If neither divides the prefix evenly at an admissible width, it keeps the configured
+width. The step tail is unchanged. Two-rank HIP parity and speedup at 2K, 4K, 6K
+and 12K remain unverified.
 Both routes enter the same TP decode with each rank's cache and the drafter input in
 place. Expanded sliding attention reads the retained BF16 rows on the current owner and packs the
 latent once for both K and V. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).
@@ -247,6 +259,17 @@ one-node cells, as `--tp-rank` does: each rank runs the whole prompt in windows 
 tensor-parallel step. Startup prints `hy4 serve tp2 ... speculation=... [priced step_ms=... trip_ms=... gathers=...
 link=...] prompt=... head=...`. Tensor-parallel ranks
 refuse `STRIX_HY4_PROMPT_Q8_F16` and a rot-lut pack that covers the head.
+
+`STRIX_HY4_SELECT_RADIX3=1` enables experimental three-pass selection on ordered prefill group keys.
+Ties favor lower indices. The default segmented selector remains in use when disabled.
+`STRIX_HY4_SKEYS_TILE=256` independently limits prefill score and histogram scratch to 256 rows
+(default 0, full window). Both options await device parity and timing checks.
+
+`STRIX_HY4_PF_INDEX_WMMA=1` opts into experimental BF16 WMMA group scoring for indexed prefill
+on gfx1151 wave32. Windows need at least eight sparse rows and more visible groups than the
+selection budget. The scorer recomputes candidates around the cutoff in scalar order and uses
+the existing lower-index tie break. The default remains off pending selection and timing checks.
+
 Under `--profile fast|turbo`, `STRIX_HY4_PF_ROUTER_WMMA=1` (lever `pf_router_wmma`, identity `router-f16-wmma-v1`)
 computes the prompt windows' MoE router logits on the shared dense FP16 WMMA core
 ([`src/moe_core/router_f16_wmma.hpp`](../../../src/moe_core/router_f16_wmma.hpp)): an FP16 copy of each FP32
@@ -260,11 +283,11 @@ Sampled-request parity on the device pair and broader serving qualification rema
 ### Rot-lut pack (explicit draft)
 
 `STRIX_ROT_LUT_PACK=PACK` (unset by default; FAST or TURBO by the pack's first gate) binds a checked rot-lut pack
-through the shared [family binding](../../engine/rot-lut-pack-binding.md). The Hy4 forward consumes the head class:
-a rank that holds the head evaluates its decode head (the step, the verify rows and the prompt's last row) from the
-pack's `output.weight` matrix through the shared launcher, in place of the BF16 head and of the Q8 head copy. The
-drafter heads keep the checkpoint rows. Dense and routed-expert classes of a pack are recorded as declines and keep
-their own images. The served execution identity carries the pack identity. This form is a draft: it has host checks
+through the shared [family binding](../../engine/rot-lut-pack-binding.md). On one node or with `--pair-cut`, the
+`hy4.1` HIP forward binds dense projections and the output head (rot-lut4/6) and routed experts (rot-lut275/325).
+The server rejects `--tp2` when a pack route is bound. The rank holding the head uses the pack's `output.weight`
+for decode, verification and the last prompt row. Drafter heads keep the checkpoint rows.
+The served execution identity carries the pack identity. This draft has host checks
 and a `gfx1151` compile only, with no device execution, quality gate or timing yet, so it stays an explicit opt-in.
 
 ## Measured

@@ -129,8 +129,13 @@ inline const std::vector<EnvItem>& env_items() {
          "Measurement: exact MoE auto (v14 through the X3 core with row-bucketed tiles and folded remainders for calls >= 128 rows, v3 with row buckets below), outputs bitwise; 8K TTFT -19.5 % and 1K -15 % vs the X2 core; MoE call -3..-6 % vs v11", true, true},
         {"pf-exact-moe-plan", "STRIX_GLM_PF_EXACTMOE_PLAN", "device", "host",
          "Measurement: exact MoE device plan (pairs/tiles/groups built on the GPU, byte-equal to the host plan; no route download or host sync per MoE call)", false, true},
-        {"pf-exact-x", "STRIX_GLM_PF_EXACT_X", "auto", "0",
-         "Measurement: exact X3 prefill linear core (scalar activations, eight rows per wave) for calls >= 64 rows (TM16 below; the former floor was 2048: X3 is 0.44-0.62 of TM16 at 256-1024 rows), bitwise; 8K TTFT -14.3 % vs X2", true, true},
+        {.name = "pf-exact-x",
+         .env = "STRIX_GLM_PF_EXACT_X",
+         .on = "auto",
+         .off = "0",
+         .receipt = "Measurement: exact X3 prefill linear core (scalar activations, eight rows per wave) for calls >= 64 rows (TM16 below; the former floor was 2048: X3 is 0.44-0.62 of TM16 at 256-1024 rows), bitwise; 8K TTFT -14.3 % vs X2",
+         .app_sets = true,
+         .in_baseline = true},
         {"pf-obar-v10", "STRIX_GLM_PF_OBAR", "10", "2",
          "Measurement: MLA o-bar v10 (v7 staging 2 k per batch, 18 KB LDS: 4 CTAs per WGP) bitwise == v7 / v5, 7.1 / 8.5 / 8.5 / 9.5 vs v7 7.9 / 9.3 / 9.3 / 10.3 us/row per DSA layer at t0 0 / 4096 / 12288 / 28672 (=7 restores v7, =5 v5)", false, true},
         {"pf-scores-v7", "STRIX_GLM_PF_SCORES", "7", "2",
@@ -268,7 +273,7 @@ inline bool baseline_requested(const Request& r, const EnvGet& env) {
 // scan() and the shared resolver keep their own default column, so a request built in code resolves as written.
 // Kept as written: an explicit tier word (a bare --profile is the kernel-timing switch, not a tier), --baseline /
 // STRIX_GLM_BASELINE=1 (the old path of every item) and the gate / measurement modes, which own their reference path.
-inline constexpr std::string_view kImplicitProfile = "fast";
+inline constexpr std::string_view kImplicitProfile = "turbo";
 inline std::vector<std::string> with_model_preset(std::vector<std::string> args, const EnvGet& env) {
     if (env_is(env, "STRIX_GLM_BASELINE", "1")) return args;
     for (std::size_t i = 0; i < args.size(); ++i) {

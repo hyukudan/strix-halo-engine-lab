@@ -279,6 +279,10 @@ SITE_TIERS = {
     # Single-ioctl SGU_IOC_STEP batching and 1D ring collective routing: bit-exact transport scheduling.
     "STRIX_DIST_GPU_BATCH_STEP": "exact",
     "STRIX_DIST_COLLECTIVE_TOPOLOGY": "exact",
+    "STRIX_NANO_B17_FULLHIT16": "exact",
+    "STRIX_NANO_MOE_MASK6_TILE16": "exact",
+    "STRIX_NANO_ROUTE_COMBINE_FAST": "turbo",
+    "STRIX_NANO_B17_WAVE32": "exact",
     # CUDA screened head stage PDL and single-group streaming weight loads: bit-exact schedule/cache-policy flags.
     "STRIX_CUDA_SCREENED_HEAD_PDL": "exact",
     "STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS": "exact",
@@ -353,6 +357,13 @@ SITE_TIERS = {
     "STRIX_HYBRID_ROT_LUT_WIDE": "fast",
     # The explicit candidate arm under the EXACT / quality profile: the run then has the pack's identity, not EXACT.
     "STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN": "fast",
+    # docs/models/deepseek-v4.1/production-defaults.md: expert-TP down at width 1152 with held groups; same bits,
+    # default 1 (=0 off).
+    "STRIX_DS41_TP_DOWN": "exact",
+    # src/xport/staging.hpp: staging ring depth [2, 256] (default 2), bit-exact transport scheduling.
+    "STRIX_XPORT_STAGING_SLOTS": "operational",
+    # include/strix/dist/host_wait.hpp, docs/models/minimax-m3.1/README.md: stderr host-wait timing instrumentation.
+    "STRIX_XPORT_TIMED_WAIT": "diagnostic",
     # The tier word a family resolver exports for the engine's load; it selects nothing by itself.
     "STRIX_HYBRID_ROT_LUT_TIER": "exact",
 }

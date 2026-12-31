@@ -10,7 +10,7 @@
 //
 // Pieces (all of them policies of the shared family's kernels, no kernel of their own):
 //   Bf16Segments  load-time weight source of the family's requantise kernel: image column c = row c - first_col[s] of
-//                 segment s's BF16 matrix (pitched rows), requantised by iu4a4_rot::requantise_values.
+//                 segment s's BF16 matrix (pitched rows), requantised by iu4a4_rot::requantise_bf16.
 //   FractionalG256Segments  load-time weight source for segmented fractional-Q4 G256 matrices (in % (256 * parts) == 0,
 //                 parts in {1, 2}), decoded via weight::fractional_q4 before the W4 rotation.
 //   SplitCols     Cols policy of the family's GEMM: column tile i -> the owning segment's output.
@@ -44,12 +44,11 @@ struct Bf16Segments {
     const std::uint16_t* weights[kMaxSegments]{};  // segment s: row r of its matrix at weights[s] + r * pitch[s]
     std::size_t pitch[kMaxSegments]{};            // u16 elements between rows (>= layout.in)
     Layout layout{};
-    rot::WeightRule rule = rot::WeightRule::amax;  // weight image rule (contract v1 / v2)
-    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+    rot::WeightRule rule = rot::WeightRule::amax;  // weight image rule (contract v1 / v2 / v3)
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
         const unsigned s = layout.segment(col);
         const std::uint16_t* row = weights[s] + std::size_t(col - layout.first_col[s]) * pitch[s] + std::size_t(b) * rot::kBlock;
-        const auto value = [row](unsigned i) { return __builtin_bit_cast(float, std::uint32_t{row[i]} << 16U); };
-        return rot::requantise_values(value, b, col, n, dst, rule);
+        return rot::requantise_bf16(row, b, col, n, dst, rule);
     }
 };
 
@@ -61,7 +60,7 @@ struct FractionalG256Segments {
     rot::WeightRule rule = rot::WeightRule::amax;
     unsigned parts = 1U;  // 1 = contiguous rows; 2 = two back-to-back K-halves ([parts][outputs][in/parts])
 
-    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, auto dst) const {
         const unsigned s = layout.segment(col);
         const unsigned seg_col = col - layout.first_col[s];
         const unsigned seg_n = layout.outputs(s);

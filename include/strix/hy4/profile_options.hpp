@@ -21,9 +21,9 @@ struct ProfileOverrides {
 // The tier of a launch that names none: the model preset (models/hy4-flash.toml presets.default), as `strix run`
 // resolves it. The native rank and the serve family append it at their argument boundary, so the profile resolver,
 // the KV tier word and the effective configuration read one spelling; the shared resolver's own default is unchanged.
-inline constexpr std::string_view kImplicitProfile = "fast";
+inline constexpr std::string_view kImplicitProfile = "turbo";
 
-// Appends '--profile fast' to a command line with no tier word. An explicit '--profile NAME' / '--profile=NAME' is
+// Appends '--profile turbo' to a command line with no tier word. An explicit '--profile NAME' / '--profile=NAME' is
 // kept as written. --baseline selects exact unless a tier is explicit; reference captures keep their BASE tier.
 inline void apply_model_preset(std::vector<std::string>& args) {
     bool baseline = false, reference = false, explicit_profile = false;

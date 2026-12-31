@@ -1,5 +1,6 @@
 #include "flash_fast.cuh"
 #include "flash_fast_cuda.cuh"
+#include "flash_limits.hpp"
 #include "gguf_nano_adapter.cuh"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
@@ -13,6 +14,16 @@
 #include "strix/serve/json.hpp"
 #include "strix/spec/draft_budget.hpp"
 #include "strix/tokenizer/tekken.hpp"
+#ifdef STRIX_NEMOCHONK_VISION
+#include "core/sha256.hpp"
+#include "nemochonk/vision_adapter.hpp"
+#include "strix/vision/encoder.hpp"
+#ifdef STRIX_NEMOCHONK_VISION_CUDA
+#include "strix/vision/encoder_cuda.hpp"
+#endif
+#include "strix/vision/image.hpp"
+#include "strix/vision/lookup_weights.hpp"
+#endif
 #ifdef STRIX_ROW_TIERSTREAM
 #include "nemochonk/tiers.hpp"
 #endif
@@ -820,23 +831,28 @@ int main(int argc, char **argv) try {
     std::string pair_peer;
     [[maybe_unused]] unsigned pair_wait = 180;
     std::string root, experts, prompt, probe, reasoning_effort = "high";
+    std::vector<std::string> image_paths;
+    std::string stream_out_path;
+    bool stream_tokens = false;
     bool mtp_probe = false, chat = false, probability = false;
     bool use_ragged = false, no_ragged = false;
     unsigned ragged_layers = 16;
     bool use_fast = false, force_reference = false;
     std::string dense_fmt_str = "q8_0";
     std::string head_fmt_str = "auto";
+    std::string rot_lut_dir;
     unsigned prefill_chunk = 512;
     bool prefill_chunk_set = false;
     unsigned prompt_tokens_repeat = 0;
     unsigned concurrency = 1;
     bool fast_hip_graphs = true;
+    [[maybe_unused]] bool fast_hip_graphs_set = false;
     bool distinct_prompts = false;
     unsigned count = 1, depth = 3;
     bool depth_set = false;
     // Every schedule below keeps the tokens of the serial full-head path, so
     // each tier admits all of them. The tier only chooses the defaults.
-    auto tier = profile::Name::standard;
+    auto tier = profile::Name::turbo;
     bool serial = false, digest = false, stats = false, target_only = false;
     int screened = -1, dynamic = -1, ahead = -1;
     auto number = [](const std::string &value, unsigned long long low, unsigned long long high) {
@@ -868,8 +884,19 @@ int main(int argc, char **argv) try {
         if (arg == "--reasoning-effort") {
             if (i + 1 >= argc) throw std::invalid_argument("missing value for --reasoning-effort");
             reasoning_effort = argv[++i];
-            if (reasoning_effort != "low" && reasoning_effort != "high" && reasoning_effort != "max")
-                throw std::invalid_argument("--reasoning-effort must be low, high, or max");
+            if (reasoning_effort != "low" && reasoning_effort != "medium" &&
+                reasoning_effort != "high" && reasoning_effort != "max")
+                throw std::invalid_argument("--reasoning-effort must be low, medium, high, or max");
+            continue;
+        }
+        if (arg == "--stream") {
+            stream_tokens = true;
+            continue;
+        }
+        if (arg == "--stream-out") {
+            if (i + 1 >= argc) throw std::invalid_argument("missing value for --stream-out");
+            stream_out_path = argv[++i];
+            stream_tokens = true;
             continue;
         }
         if (arg == "--target-only") {
@@ -896,10 +923,12 @@ int main(int argc, char **argv) try {
         }
         if (arg == "--hip-graphs") {
             fast_hip_graphs = true;
+            fast_hip_graphs_set = true;
             continue;
         }
         if (arg == "--no-hip-graphs") {
             fast_hip_graphs = false;
+            fast_hip_graphs_set = true;
             continue;
         }
         if (arg == "--distinct-prompts") {
@@ -954,16 +983,19 @@ int main(int argc, char **argv) try {
         } else if (arg == "--head-fmt") {
             head_fmt_str = value;
             use_fast = true;
+        } else if (arg == "--rot-lut-dir") {
+            rot_lut_dir = value;
+            use_fast = true;
         } else if (arg == "--prefill-chunk") {
-            prefill_chunk = number(value, 1, 4096);
+            prefill_chunk = number(value, 1, flash_fast::max_prefill_chunk);
             prefill_chunk_set = true;
         } else if (arg == "--prompt-tokens") {
             prompt_tokens_repeat = number(value, 1, 65536);
         } else if (arg == "--concurrency") {
-            concurrency = number(value, 1, 32);
+            concurrency = number(value, 1, 64);
             if (concurrency != 1U && concurrency != 2U && concurrency != 4U &&
-                concurrency != 8U && concurrency != 16U && concurrency != 32U)
-                throw std::invalid_argument("--concurrency must be 1, 2, 4, 8, 16, or 32");
+                concurrency != 8U && concurrency != 16U && concurrency != 32U && concurrency != 64U)
+                throw std::invalid_argument("--concurrency must be 1, 2, 4, 8, 16, 32, or 64");
         }
 #ifdef STRIX_ROW_TIERSTREAM
         else if (arg == "--weight-dirs")
@@ -1006,6 +1038,8 @@ int main(int argc, char **argv) try {
             trace_path = value;
         else if (arg == "--prompt")
             prompt = value;
+        else if (arg == "--image")
+            image_paths.push_back(value);
         else if (arg == "--probe" || arg == "--mtp-probe") {
             mtp_probe = arg == "--mtp-probe";
             probe = value;
@@ -1037,6 +1071,7 @@ int main(int argc, char **argv) try {
     serial = serial || !trace_path.empty() || !probe.empty() || paired || hit_graphs;
     const bool quick = tier != profile::Name::standard;
 #ifdef __HIPCC__
+    const bool allow_iu4_screen = quick && screened != 0 && trace_path.empty() && probe.empty();
     if (screened > 0)
         throw std::invalid_argument("--screened-lm-head is bound on CUDA only");
     screened = 0;
@@ -1044,6 +1079,8 @@ int main(int argc, char **argv) try {
     if (screened < 0)
         screened = quick;
 #endif
+    // Flash CUDA requires explicit --mtp-dynamic even under a quick profile.
+    [[maybe_unused]] const bool flash_adaptive = dynamic > 0 && !serial;
     if (dynamic < 0)
         dynamic = quick;
     if (ahead < 0)
@@ -1079,6 +1116,16 @@ int main(int argc, char **argv) try {
         }
     }
     size_t max_prompt_len = ids.size();
+#ifdef STRIX_NEMOCHONK_VISION
+    if (!image_paths.empty()) {
+        std::ifstream pf(root + "/params.json");
+        if (!pf) throw std::runtime_error("vision: cannot open params.json");
+        const VisionConfig vcfg = parse_vision_config(std::string(std::istreambuf_iterator<char>(pf), {}));
+        const size_t max_side_cells = std::size_t{vcfg.max_image_size / vcfg.cell()};
+        // Reserve room for every merged image token plus one break/end token per row.
+        max_prompt_len += image_paths.size() * (vcfg.max_grid_tokens() + max_side_cells);
+    }
+#endif
     if (distinct_prompts && concurrency > 1U) {
         for (unsigned c = 1U; c < concurrency; ++c) {
             const std::string &dp = kDistinctPool[c % kDistinctPool.size()];
@@ -1087,13 +1134,24 @@ int main(int argc, char **argv) try {
             if (dids.size() > max_prompt_len) max_prompt_len = dids.size();
         }
     }
-    const size_t mtp_kv_spare = (!target_only && depth_set) ? std::min<size_t>(depth, 3U) : 0U;
+    const unsigned requested_mtp_k = (!target_only && depth_set) ? depth : 0U;
+    unsigned mtp_kv_spare = std::min(requested_mtp_k, 3U);
+    bool budget_mtp = depth != 0U;
+#ifdef __HIPCC__
+    const bool use_multislot = concurrency > 1U;
+    const unsigned max_k = concurrency == 1U ? 3U : concurrency == 2U ? 2U : concurrency == 4U ? 1U : 0U;
+    const unsigned eff_mtp_k = std::min(requested_mtp_k, max_k);
+    if (use_fast && !force_reference) {
+        mtp_kv_spare = eff_mtp_k;
+        budget_mtp = eff_mtp_k != 0U;
+    }
+#endif
     size_t cap = max_prompt_len + size_t(count) + mtp_kv_spare;
     if (!probe.empty())
         cap = mtp_probe ? 3 : 2;
     constexpr size_t gib = 1ULL << 30;
     // Leave space for streamed matrices, recurrent state, workspaces and metadata.
-    size_t state = gib + cap * (12 * 660 + (depth ? 2180 : 0));
+    size_t state = gib + cap * (12 * 660 + (budget_mtp ? 2180 : 0));
 #ifndef __HIPCC__
     if (screened && probe.empty())
         state += gpu::ScreenedHead::device_bytes(262144, D, core::screened_head_plan::plane_bits());
@@ -1147,8 +1205,11 @@ int main(int argc, char **argv) try {
         const auto dfmt = flash_fast::parse_dense_format(dense_fmt_str);
         const auto hfmt = flash_fast::parse_head_format(head_fmt_str, dfmt);
 
-        const unsigned requested_mtp_k = (!target_only && depth_set) ? depth : 0U;
-        const unsigned mtp_k = std::min<unsigned>(requested_mtp_k, 3U);
+        if (eff_mtp_k != requested_mtp_k) {
+            std::cerr << "flash_fast: clamping MTP K from requested " << requested_mtp_k
+                      << " to effective " << eff_mtp_k
+                      << " for concurrency=" << concurrency << "\n";
+        }
         if (concurrency > flash_fast::FlashFastRunner::max_supported_bm()) {
             throw std::invalid_argument(
                 "--concurrency " + std::to_string(concurrency) +
@@ -1156,10 +1217,26 @@ int main(int argc, char **argv) try {
                 std::to_string(flash_fast::FlashFastRunner::max_supported_bm()) +
                 "); merge the WMMA/BM>8 kernel branch to raise it");
         }
+        const bool replace_rot_lut = strix::envcfg::flag("STRIX_F422_ROTLUT_REPLACE", false, strix::EnvFlagMatch::exact);
+        if (replace_rot_lut && rot_lut_dir.empty())
+            throw std::invalid_argument("STRIX_F422_ROTLUT_REPLACE=1 requires --rot-lut-dir");
+        if (replace_rot_lut && (use_multislot || eff_mtp_k))
+            throw std::invalid_argument("STRIX_F422_ROTLUT_REPLACE=1 requires --target-only --concurrency 1 "
+                                        "for single-token execution. Disable replacement for batched verify/decode.");
         using FastClock = std::chrono::steady_clock;
         const auto load_t0 = FastClock::now();
         flash_fast::FlashFastRunner fast_model(root, layer_paths, rl, dfmt, hfmt, fast_hip_graphs,
-                                               unsigned(cap), rank, world, pat, mtp_k);
+                                               unsigned(cap), rank, world, pat, eff_mtp_k, allow_iu4_screen);
+        if (!rot_lut_dir.empty()) {
+            std::vector<std::string> rot_lut_paths;
+            rot_lut_paths.reserve(36U);
+            for (unsigned s = 0U; s < 36U; ++s) {
+                char name[32];
+                std::snprintf(name, sizeof(name), "moe-%02u.rotlut", s);
+                rot_lut_paths.push_back((std::filesystem::path(rot_lut_dir) / name).string());
+            }
+            fast_model.load_rot_lut_experts(rot_lut_paths, flash_fast::kTopK, replace_rot_lut);
+        }
 
 #ifdef STRIX_ROW_EP2
         dist::OpenedTransport opened;
@@ -1174,11 +1251,15 @@ int main(int argc, char **argv) try {
 
             // Symmetric startup capability & decode-wire negotiation (min(mine, peer) so ranks never mismatch).
             const auto req_decode_wire = fast_model.decode_wire_format();
+            // Bits 0-1 encode the decode wire. Q8 batching changes winner frame row counts.
+            constexpr std::uint32_t q8_head_batch_bit = 1U << 2;
             std::array<std::uint32_t, 4> my_caps{
-                0x32323446U, // "F422"
+                // Replacement uses token exchanges even for long prompts. Reject mixed peers.
+                replace_rot_lut ? 0x52323446U : 0x32323446U, // "F42R" or "F422"
                 rank,
-                pair::int8_g256_wire::encode_decode_compact_wire(req_decode_wire),
-                0U,
+                pair::int8_g256_wire::encode_decode_compact_wire(req_decode_wire) |
+                    (fast_model.q8_head_batch_enabled() ? q8_head_batch_bit : 0U),
+                fast_model.has_shard_screen() ? 1U : 0U,
             };
             std::array<std::uint32_t, 4> peer_caps{};
             opened.host->exchange(std::as_bytes(std::span(my_caps)),
@@ -1186,8 +1267,25 @@ int main(int argc, char **argv) try {
             if (peer_caps[0] != my_caps[0] || peer_caps[1] > 1U || peer_caps[1] == rank) {
                 opened.host->abort_pair({rank, pair::FailureReason::protocol},
                                         "flash_fast pair capability handshake mismatch");
-                throw pair::ProtocolError("flash_fast pair capability handshake mismatch");
+                throw pair::ProtocolError("flash_fast pair capability mismatch. Check ranks and match STRIX_F422_ROTLUT_REPLACE on both peers.");
             }
+            if ((my_caps[2] ^ peer_caps[2]) & q8_head_batch_bit) {
+                const std::string msg =
+                    "flash_fast: Q8 head batching mismatch; check that STRIX_F422_Q8_HEAD_BATCH, --head-fmt and build version match on both ranks";
+                opened.host->abort_pair({rank, pair::FailureReason::protocol}, msg);
+                throw pair::ProtocolError(msg);
+            }
+            std::uint64_t prompt_hash = 14695981039346656037ULL;
+            for (const auto id : ids) prompt_hash = (prompt_hash ^ id) * 1099511628211ULL;
+            const std::array<std::uint64_t, 8> config{
+                eff_mtp_k, fast_model.has_mtp(), concurrency, prompt_hash, ids.size(), count,
+                prefill_chunk, use_multislot && distinct_prompts};
+            std::array<std::uint64_t, 8> peer_config{};
+            opened.host->exchange(std::as_bytes(std::span(config)),
+                                  std::as_writable_bytes(std::span(peer_config)));
+            if (config != peer_config)
+                throw pair::ProtocolError("flash_fast pair mismatch in MTP, concurrency, prompt, max tokens or prefill chunk");
+
             const auto peer_decode_wire = pair::int8_g256_wire::decode_decode_compact_wire(peer_caps[2] & 3U);
             const auto agreed_decode_wire =
                 pair::int8_g256_wire::negotiate_decode_compact_wire(req_decode_wire, peer_decode_wire);
@@ -1196,6 +1294,11 @@ int main(int argc, char **argv) try {
             plink = std::make_unique<flash_fast::PartialLink>(*opened.host, rank, flash_fast::kLatent);
             plink->set_batch_wire(agreed_decode_wire);
             fast_model.set_direct_exchange(opened.direct.get());
+            // Both peers must agree on binary64 winner frames before either screens.
+            if (my_caps[3] == 1U && peer_caps[3] == 1U)
+                fast_model.set_screen_reduce([&](core::screen_head_iu4::ShardWinner *winners, unsigned n) {
+                    plink->exchange_screen_batch(winners, n);
+                });
             fast_model.set_argmax_reduce([&](unsigned *ids, float *vals, unsigned n) {
                 if (plink) plink->exchange_argmax_batch(ids, vals, n);
             });
@@ -1261,12 +1364,115 @@ int main(int argc, char **argv) try {
         const double load_sec = std::chrono::duration<double>(FastClock::now() - load_t0).count();
         const unsigned stop = tok.special("</s>");
 
+        // Optional multimodal image input: rank 0 runs the shared vision encoder + projector and
+        // broadcasts the projected BF16 rows + merged grid to rank 1 so both ranks splice identical
+        // tokens and rows without rank mismatch.
+        std::vector<std::uint16_t> vision_rows_bf16;
+        if (!image_paths.empty()) {
+            if (image_paths.size() > 1U)
+                throw std::invalid_argument("HIP path currently supports 1 --image (multi-image is wired on CUDA)");
+            const std::string &image_path = image_paths.front();
+#ifdef STRIX_NEMOCHONK_VISION
+            std::array<std::uint32_t, 4> vis_hdr{};  // {rows, width, grid_h, grid_w}
+            VisionConfig vcfg;
+            {
+                std::ifstream pf(root + "/params.json");
+                if (!pf) throw std::runtime_error("vision: cannot open params.json");
+                vcfg = parse_vision_config(std::string(std::istreambuf_iterator<char>(pf), {}));
+            }
+            if (rank == 0U) {
+                std::ifstream imf(image_path, std::ios::binary);
+                if (!imf) throw std::runtime_error("vision: cannot open --image " + image_path);
+                std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(imf)), {});
+                const auto img = vision::decode(bytes);
+
+                weight::TensorLookup lookup;
+                const auto st = open_vision_lookup(root, vcfg, lookup);
+                if (!st) throw std::runtime_error("vision: " + st.detail);
+                vision::LookupWeights wsrc(lookup);
+
+                const std::string digest = core::sha256_hex(bytes.data(), bytes.size());
+                VisionAdapter adapter(vcfg, digest);
+                vision::EncoderWeights ew;
+                adapter.bind(wsrc, ew);
+                const vision::PatchGrid grid = adapter.patches(img);
+                const vision::EncoderConfig ecfg = adapter.config();
+                const vision::PositionInputs pos = adapter.positions(ecfg, ew, grid);
+#ifdef STRIX_NEMOCHONK_VISION_HIP
+                std::string why;
+                if (!vision::hip_supported(ecfg, &why))
+                    throw std::runtime_error("vision: HIP encoder does not support tower config: " + why);
+                const auto vis_t0 = FastClock::now();
+                vision::Encoder enc(ecfg);
+                enc.load(ew);
+                const auto vis_t1 = FastClock::now();
+                vision::EncoderOutput hidden = enc.encode(grid, pos);
+                const auto vis_t2 = FastClock::now();
+                vision::ProjectedRows proj;
+                adapter.project(hidden, grid, enc, proj);
+                const auto vis_t3 = FastClock::now();
+                const double vis_load_ms = std::chrono::duration<double, std::milli>(vis_t1 - vis_t0).count();
+                const double vis_enc_ms = std::chrono::duration<double, std::milli>(vis_t2 - vis_t1).count();
+                const double vis_proj_ms = std::chrono::duration<double, std::milli>(vis_t3 - vis_t2).count();
+                std::cerr << "vision: HIP load " << vis_load_ms << " ms, encode " << vis_enc_ms
+                          << " ms, project " << vis_proj_ms << " ms (total "
+                          << (vis_load_ms + vis_enc_ms + vis_proj_ms) << " ms)\n";
+#else
+                throw std::runtime_error("vision: HIP vision encoder required (build with -DSTRIX_NEMOCHONK_HIP=ON -DSTRIX_NEMOCHONK_VISION=ON)");
+#endif
+                const vision::SpanLayout lay = adapter.layout(grid);
+                vision_rows_bf16 = std::move(proj.bf16);
+                vis_hdr = {proj.rows, proj.width, lay.grid_h, lay.grid_w};
+                std::cerr << "vision: encoded " << image_path << " -> grid " << lay.grid_h << "x" << lay.grid_w
+                          << " (" << proj.rows << " rows x " << proj.width << " BF16, identity="
+                          << adapter.identity() << ")\n";
+            }
+#ifdef STRIX_ROW_EP2
+            if (paired) {
+                if (rank == 0U) {
+                    opened.host->send(std::as_bytes(std::span(vis_hdr)));
+                    opened.host->send(std::as_bytes(std::span(vision_rows_bf16)));
+                } else {
+                    opened.host->receive(std::as_writable_bytes(std::span(vis_hdr)));
+                    vision_rows_bf16.resize(std::size_t{vis_hdr[0]} * vis_hdr[1]);
+                    opened.host->receive(std::as_writable_bytes(std::span(vision_rows_bf16)));
+                }
+            }
+#endif
+            if (vis_hdr[1] != flash_fast::kD)
+                throw std::runtime_error("vision: projected row width mismatch");
+            const auto img_tokens = build_image_prompt_tokens(vis_hdr[2], vis_hdr[3], vcfg);
+            std::size_t insert_at = (!ids.empty() && ids[0] == tok.special("<s>")) ? 1U : 0U;
+            if (chat) {
+                const unsigned inst_tok = tok.special("[INST]");
+                const auto it = std::find(ids.begin(), ids.end(), inst_tok);
+                if (it != ids.end())
+                    insert_at = static_cast<std::size_t>(it - ids.begin()) + 1U;
+            }
+            ids.insert(ids.begin() + static_cast<std::ptrdiff_t>(insert_at), img_tokens.begin(), img_tokens.end());
+
+            // Build contiguous override spans for each grid row of image_token_id entries.
+            std::vector<flash_fast::FlashFastRunner::EmbedOverride> ovs;
+            std::size_t row_cursor = 0;
+            for (unsigned y = 0; y < vis_hdr[2]; ++y) {
+                const std::size_t pos = insert_at + std::size_t{y} * (std::size_t{vis_hdr[3]} + 1U);
+                ovs.push_back({pos, vis_hdr[3], vision_rows_bf16.data() + row_cursor * flash_fast::kD});
+                row_cursor += vis_hdr[3];
+            }
+            fast_model.set_embed_override(std::move(ovs));
+            fast_model.reset_embed_cursor();
+#else
+            throw std::invalid_argument("--image requires building with -DSTRIX_NEMOCHONK_VISION=ON");
+#endif
+        }
+
         // Keep batched scratch setup and teardown outside the prefill timing.
-        if (ids.size() > 8)
+        const bool chunked_prefill = !replace_rot_lut && ids.size() > 8;
+        if (chunked_prefill)
             fast_model.ensure_prefill_scratch(static_cast<unsigned>(std::min<std::size_t>(prefill_chunk, ids.size())));
         const auto pf_t0 = FastClock::now();
         double pf_free_sec = 0.0;
-        if (ids.size() > 8) {
+        if (chunked_prefill) {
             for (std::size_t off = 0; off < ids.size(); off += prefill_chunk) {
                 const std::size_t cnt = std::min<std::size_t>(prefill_chunk, ids.size() - off);
                 fast_model.forward_prefill_chunk(std::span<const unsigned>(ids.data() + off, cnt), exchange_batch_fn);
@@ -1277,7 +1483,7 @@ int main(int argc, char **argv) try {
         } else {
             for (std::size_t ti = 0; ti < ids.size(); ++ti) {
                 fast_model.forward_token(ids[ti], exchange_fn);
-                if (mtp_k > 0 && fast_model.has_mtp() && ti + 1U < ids.size()) {
+                if (eff_mtp_k > 0 && fast_model.has_mtp() && ti + 1U < ids.size()) {
                     fast_model.warm_mtp_kv_single(fast_model.hidden_ptr(), ids[ti + 1U]);
                 }
             }
@@ -1297,24 +1503,14 @@ int main(int argc, char **argv) try {
 #endif
         const std::uint64_t hdig = digest ? fast_model.hidden_digest() : 0ULL;
 
-        // Decode (pure AR when mtp_k == 0, speculative MTP K=1..3 verify when mtp_k > 0)
-        // Multi-slot batched decode when concurrency > 1 (C=2 K=0..2, C=4 K=0..1, C=8 K=0)
+        // Decode (pure AR when eff_mtp_k == 0, speculative MTP K=1..3 verify when eff_mtp_k > 0)
+        // Multi-slot batched decode when concurrency > 1 (C=2 K=0..2, C=4 K=0..1, C=8/16 K=0)
         fast_model.reset_prof();
         gpu::Ids output;
         output.reserve(count);
         unsigned mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
         bool slot_parity_ok = true;
         std::size_t multislot_total_gen = 0;
-        const bool use_multislot = (concurrency > 1U);
-        const unsigned eff_mtp_k = use_multislot
-            ? ((concurrency == 2U) ? std::min<unsigned>(mtp_k, 2U)
-                                   : (concurrency == 4U ? std::min<unsigned>(mtp_k, 1U) : 0U))
-            : mtp_k;
-        if (eff_mtp_k != requested_mtp_k) {
-            std::cerr << "flash_fast: clamping MTP K from requested " << requested_mtp_k
-                      << " to effective " << eff_mtp_k
-                      << " for concurrency=" << concurrency << "\n";
-        }
         if (use_multislot) {
             fast_model.init_multislot(concurrency, 1U + eff_mtp_k, eff_mtp_k > 0 && fast_model.has_mtp());
         }
@@ -1356,6 +1552,43 @@ int main(int argc, char **argv) try {
         unsigned dec_steady_gen = 0;
         unsigned next = (use_multislot && distinct_prompts) ? slot_tok[0] : fast_model.select_next();
         output.push_back(next);
+        std::ofstream stream_file;
+        if (!stream_out_path.empty()) {
+            stream_file.open(stream_out_path, std::ios::binary | std::ios::trunc);
+            if (!stream_file) throw std::runtime_error("cannot open --stream-out " + stream_out_path);
+        }
+        auto emit_tok = [&](unsigned tid) {
+            if (!stream_tokens) return;
+            const std::string piece = tok.decode(std::span<const unsigned>(&tid, 1));
+            if (!stream_out_path.empty()) {
+                stream_file.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+                stream_file.flush();
+            }
+            std::cout.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+            std::cout.flush();
+        };
+        if (stream_tokens) {
+            std::cout << "--- STREAM BEGIN ---\n" << std::flush;
+            emit_tok(next);
+        }
+        auto last_progress_tp = FastClock::now();
+        std::size_t last_progress_gen = 1U;
+        auto maybe_progress = [&]() {
+            if (!stream_tokens) return;
+            const auto now = FastClock::now();
+            if (output.size() - last_progress_gen >= 128U ||
+                std::chrono::duration<double>(now - last_progress_tp).count() >= 5.0) {
+                const double el = std::chrono::duration<double>(now - dec_t0).count();
+                const double rate = double(output.size() > 1 ? output.size() - 1 : 0) / std::max(el, 1e-9);
+                std::cerr << "[progress] tok=" << output.size() << "/" << count
+                          << " rate=" << rate << " tok/s";
+                if (mtp_drafted > 0)
+                    std::cerr << " mtp_acc=" << (100.0 * double(mtp_accepted) / double(mtp_drafted)) << "%";
+                std::cerr << "\n" << std::flush;
+                last_progress_tp = now;
+                last_progress_gen = output.size();
+            }
+        };
         if (use_multislot) {
             if (!distinct_prompts) {
                 fast_model.copy_single_state_to_slots(concurrency);
@@ -1373,6 +1606,8 @@ int main(int argc, char **argv) try {
                         slot_gen[c].push_back(truth[c]);
                     }
                     output.push_back(truth[0]);
+                    emit_tok(truth[0]);
+                    maybe_progress();
                     if (!distinct_prompts && truth[0] == stop) break;
                 }
             } else {
@@ -1459,25 +1694,33 @@ int main(int argc, char **argv) try {
                     if (!dec_steady_started) { dec_steady_t0 = FastClock::now(); dec_steady_started = true; }
                     else { for (unsigned c = 0; c < concurrency; ++c) dec_steady_gen += kept[c]; }
                     mtp_rounds++;
+                    const std::size_t prev_slot0_size = output.size();
                     output = slot_gen[0];
+                    for (std::size_t si = prev_slot0_size; si < output.size(); ++si)
+                        emit_tok(output[si]);
+                    if (output.size() > prev_slot0_size)
+                        maybe_progress();
                 }
+                output = slot_gen[0];
             }
             for (unsigned c = 0; c < concurrency; ++c) {
                 if (slot_gen[c].size() > 1U) multislot_total_gen += slot_gen[c].size() - 1U;
                 if (!distinct_prompts && slot_gen[c] != slot_gen[0]) slot_parity_ok = false;
             }
-        } else if (mtp_k == 0 || !fast_model.has_mtp()) {
+        } else if (eff_mtp_k == 0 || !fast_model.has_mtp()) {
             for (unsigned step = 1; step < count; ++step) {
                 if (next == stop) break;
                 fast_model.forward_token(next, exchange_fn);
                 next = fast_model.select_next();
                 output.push_back(next);
+                emit_tok(next);
+                maybe_progress();
                 if (!dec_steady_started) { dec_steady_t0 = FastClock::now(); dec_steady_started = true; }
                 else { ++dec_steady_gen; }
             }
         } else {
             while (output.size() < count && next != stop) {
-                const unsigned k_draft = std::min<unsigned>(mtp_k, unsigned(count - output.size()));
+                const unsigned k_draft = std::min<unsigned>(eff_mtp_k, unsigned(count - output.size()));
                 const unsigned mtp_start = fast_model.mtp_used();
                 std::array<unsigned, 4> guesses{};
                 unsigned n_guess = 0;
@@ -1514,12 +1757,15 @@ int main(int argc, char **argv) try {
                 unsigned emitted = 0;
                 for (unsigned i = 0; i < accepted && output.size() < count; ++i) {
                     output.push_back(guesses[i]);
+                    emit_tok(guesses[i]);
                     ++emitted;
                 }
                 if (output.size() < count) {
                     output.push_back(bonus);
+                    emit_tok(bonus);
                     ++emitted;
                 }
+                maybe_progress();
                 if (!dec_steady_started) { dec_steady_t0 = FastClock::now(); dec_steady_started = true; }
                 else { dec_steady_gen += emitted; }
                 next = bonus;
@@ -1583,7 +1829,10 @@ int main(int argc, char **argv) try {
         for (auto id : output)
             std::cerr << id << " ";
         std::cerr << "\n";
-        std::cout << tok.decode(output) << "\n";
+        if (stream_tokens)
+            std::cout << "\n--- STREAM END ---\n" << std::flush;
+        else
+            std::cout << tok.decode(output) << "\n";
         return 0;
     }
 #elif defined(STRIX_ROW_TIERSTREAM) && defined(STRIX_NANO_USE_CUBLAS)
@@ -1595,6 +1844,17 @@ int main(int argc, char **argv) try {
             throw std::invalid_argument("--fast does not support --probe or --trace (use --reference)");
         if (paired)
             throw std::invalid_argument("--fast CUDA path does not support --ep2-rank yet");
+        if (concurrency > 1U) {
+            std::cerr << "flash_fast_cuda: warning: --concurrency " << concurrency
+                      << " is ignored on the CUDA --fast path (single-slot decode only)\n";
+        }
+        if (distinct_prompts) {
+            std::cerr << "flash_fast_cuda: warning: --distinct-prompts is ignored on the CUDA --fast path\n";
+        }
+        if (fast_hip_graphs_set) {
+            std::cerr << "flash_fast_cuda: warning: " << (fast_hip_graphs ? "--hip-graphs" : "--no-hip-graphs")
+                      << " is ignored on the CUDA --fast path (use STRIX_F422_CUDA_GRAPHS=0|1)\n";
+        }
         const auto desc_path = descriptor(experts);
         auto desc_doc = load(desc_path);
         const auto &orig_sources = field(desc_doc, "sources").as_array();
@@ -1629,6 +1889,8 @@ int main(int argc, char **argv) try {
         flash_fast_cuda::FlashFastCudaRunner fast_model(root, pat, unsigned(cap), mtp_k,
                                                         fast_ragged.get(), ts_slot_offset,
                                                         dense_fmt_str, head_fmt_str);
+
+        fast_model.set_adaptive_mtp(flash_adaptive && mtp_k > 0 && fast_model.has_mtp());
 
         // Open TierStream for remaining uncompacted layers [ts_slot_offset, total_layers)
         std::unique_ptr<gpu::GatedBank> ts_bank;
@@ -1670,13 +1932,37 @@ int main(int argc, char **argv) try {
                 : 0ULL;
             const size_t fixed_vram = already_loaded_vram + state;
             const size_t ts_vram = total_vram_budget > fixed_vram ? (total_vram_budget - fixed_vram) : 0;
-            const size_t ts_ram = total_ram_budget > 2 * gib ? (total_ram_budget - 2 * gib) : 0;
+            const size_t ts_ram = ram
+                ? (total_ram_budget > 2 * gib ? (total_ram_budget - 2 * gib) : 0)
+                : total_ram_budget;
             const auto tier_policy = strix::nemochonk::tier_policy(policy_overrides);
             options.policy = tier_policy;
+            if (options.layer_weights.empty())
+                options.layer_weights = strix::nemochonk::tier_profile().layer_weights;
+            if (mtp_k == 0U && options.layer_weights.size() == 37U)
+                options.layer_weights[36] = 1U; // min non-zero weight; frees ~3.1 GiB VRAM + ~160 RAM slots
             options.rows = serial ? 1 : 1 + depth;
             options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);
             options.explicit_ram = (ram != 0);
             options.single_pass_tokens = fast_model.ts_1pass_enabled();
+            std::vector<unsigned> rot_lut_widths;
+            if (!rot_lut_dir.empty()) {
+                rot_lut_widths.reserve(remaining_ts_layers);
+                for (size_t i = ts_slot_offset; i < orig_layer_count; ++i) {
+                    char name[32];
+                    std::snprintf(name, sizeof(name), "moe-%02zu.rotlut", i);
+                    const auto hdr_path = std::filesystem::path(rot_lut_dir) / name;
+                    std::ifstream hf(hdr_path, std::ios::binary);
+                    if (!hf) throw std::runtime_error("nemochonk rot-lut: cannot open " + hdr_path.string());
+                    const auto hdr = strix::nemochonk::rot_lut::read_layer_header(hf);
+                    if (hdr.hidden != flash_fast_cuda::kHidden || hdr.latent != flash_fast_cuda::kLatent ||
+                        hdr.first_expert != 0U || hdr.expert_count != flash_fast_cuda::kExperts)
+                        throw std::runtime_error("nemochonk rot-lut: incompatible shape in " + hdr_path.string());
+                    rot_lut_widths.push_back(hdr.bits);
+                    const auto unit = (hdr.w1_bytes + hdr.w2_bytes) / hdr.expert_count;
+                    options.unit_bytes = std::max(options.unit_bytes, unit);
+                }
+            }
             if (options.auto_seed_path.empty())
                 options.auto_seed_path = strix::nemochonk::auto_seed_file(desc_path, ts_slot_offset);
             if (stats) {
@@ -1695,7 +1981,10 @@ int main(int argc, char **argv) try {
                 std::filesystem::remove(temp_desc_path, ec);
             }
             fast_model.set_tierstream_bank(ts_bank.get());
+            if (!rot_lut_widths.empty())
+                fast_model.set_rot_lut_ts_widths(rot_lut_widths);
         }
+        fast_model.configure_pf_mxf8();
 
         std::unique_ptr<strix::tier::HintPriorRecorder> hint_recorder;
         if (!capture_hint_prior_path.empty() && !ts_bank) {
@@ -1720,6 +2009,113 @@ int main(int argc, char **argv) try {
         const double load_sec = std::chrono::duration<double>(FastClock::now() - load_t0).count();
         const unsigned stop = tok.special("</s>");
 
+        // Optional multimodal image input: encode and project with the shared CUDA vision encoder
+        // and splice BF16 projected rows into the prompt at the image token positions (supports
+        // full HD max_image_size=1540 -> up to 55x55=3025 tokens across prefill_chunk boundaries).
+        std::vector<std::uint16_t> vision_rows_bf16;
+        if (!image_paths.empty()) {
+#ifdef STRIX_NEMOCHONK_VISION
+#ifdef STRIX_NEMOCHONK_VISION_CUDA
+            VisionConfig vcfg;
+            {
+                std::ifstream pf(root + "/params.json");
+                if (!pf) throw std::runtime_error("vision: cannot open params.json");
+                vcfg = parse_vision_config(std::string(std::istreambuf_iterator<char>(pf), {}));
+            }
+            weight::TensorLookup lookup;
+            const auto st = open_vision_lookup(root, vcfg, lookup);
+            if (!st) throw std::runtime_error("vision: " + st.detail);
+            vision::LookupWeights wsrc(lookup);
+
+            std::unique_ptr<vision::CudaEncoder> enc;
+            double vis_load_ms = 0.0, vis_enc_ms = 0.0, vis_proj_ms = 0.0;
+            std::size_t insert_at = (!ids.empty() && ids[0] == tok.special("<s>")) ? 1U : 0U;
+            if (chat) {
+                const unsigned inst_tok = tok.special("[INST]");
+                const auto it = std::find(ids.begin(), ids.end(), inst_tok);
+                if (it != ids.end())
+                    insert_at = static_cast<std::size_t>(it - ids.begin()) + 1U;
+            }
+            std::vector<flash_fast_cuda::FlashFastCudaRunner::EmbedOverride> ovs;
+            std::size_t total_img_rows = 0;
+
+            for (std::size_t idx = 0; idx < image_paths.size(); ++idx) {
+                const std::string &image_path = image_paths[idx];
+                std::ifstream imf(image_path, std::ios::binary);
+                if (!imf) throw std::runtime_error("vision: cannot open --image " + image_path);
+                std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(imf)), {});
+                const auto img = vision::decode(bytes);
+
+                const std::string digest = core::sha256_hex(bytes.data(), bytes.size());
+                VisionAdapter adapter(vcfg, digest);
+                vision::EncoderWeights ew;
+                adapter.bind(wsrc, ew);
+                const vision::PatchGrid grid = adapter.patches(img);
+                const vision::EncoderConfig ecfg = adapter.config();
+                const vision::PositionInputs pos = adapter.positions(ecfg, ew, grid);
+
+                if (!enc) {
+                    std::string why;
+                    if (!vision::cuda_supported(ecfg, &why))
+                        throw std::runtime_error("vision: CUDA encoder does not support tower config: " + why);
+                    const auto vis_t0 = FastClock::now();
+                    vision::CudaEncoderOptions cuda_opt;
+                    cuda_opt.tensor_cores = true;
+                    enc = std::make_unique<vision::CudaEncoder>(ecfg, cuda_opt);
+                    enc->load(ew);
+                    vis_load_ms = std::chrono::duration<double, std::milli>(FastClock::now() - vis_t0).count();
+                }
+                const auto vis_t1 = FastClock::now();
+                vision::EncoderOutput hidden = enc->encode(grid, pos);
+                const auto vis_t2 = FastClock::now();
+                vision::ProjectedRows proj;
+                adapter.project(hidden, grid, *enc, proj);
+                const auto vis_t3 = FastClock::now();
+                vis_enc_ms += std::chrono::duration<double, std::milli>(vis_t2 - vis_t1).count();
+                vis_proj_ms += std::chrono::duration<double, std::milli>(vis_t3 - vis_t2).count();
+
+                const vision::SpanLayout lay = adapter.layout(grid);
+                if (proj.width != flash_fast_cuda::kD)
+                    throw std::runtime_error("vision: projected row width mismatch");
+                const std::size_t base_row = vision_rows_bf16.size() / flash_fast_cuda::kD;
+                vision_rows_bf16.insert(vision_rows_bf16.end(), proj.bf16.begin(), proj.bf16.end());
+
+                const auto img_tokens = build_image_prompt_tokens(lay.grid_h, lay.grid_w, vcfg);
+                ids.insert(ids.begin() + static_cast<std::ptrdiff_t>(insert_at), img_tokens.begin(), img_tokens.end());
+
+                std::size_t row_cursor = 0;
+                for (unsigned y = 0; y < lay.grid_h; ++y) {
+                    const std::size_t pos_tok = insert_at + std::size_t{y} * (std::size_t{lay.grid_w} + 1U);
+                    ovs.push_back({pos_tok, lay.grid_w, reinterpret_cast<const std::uint16_t *>(base_row + row_cursor)});
+                    row_cursor += lay.grid_w;
+                }
+                insert_at += img_tokens.size();
+                total_img_rows += proj.rows;
+                std::cerr << "vision [" << idx << "]: encoded " << image_path << " (" << img.width << "x" << img.height
+                          << ") -> grid " << lay.grid_h << "x" << lay.grid_w
+                          << " (" << proj.rows << " rows, " << img_tokens.size() << " tokens)\n";
+            }
+            // Release CUDA vision tower VRAM before prefill!
+            enc.reset();
+            // Fix up pointers after vector reallocations.
+            for (auto &ov : ovs) {
+                const std::size_t row_off = reinterpret_cast<std::size_t>(ov.bf16);
+                ov.bf16 = vision_rows_bf16.data() + row_off * flash_fast_cuda::kD;
+            }
+            std::cerr << "vision: CUDA total " << image_paths.size() << " image(s), " << total_img_rows
+                      << " rows, max_image_size=" << vcfg.max_image_size
+                      << ", load " << vis_load_ms << " ms, encode " << vis_enc_ms
+                      << " ms, project " << vis_proj_ms << " ms\n";
+            fast_model.set_embed_override(std::move(ovs));
+            fast_model.reset_embed_cursor();
+#else
+            throw std::runtime_error("vision: CUDA vision encoder required (build with -DSTRIX_NEMOCHONK_VISION=ON)");
+#endif
+#else
+            throw std::invalid_argument("--image requires building with -DSTRIX_NEMOCHONK_VISION=ON");
+#endif
+        }
+
         // Prefill: batched cublasGemmEx BF16 TC when T > 1
         const auto pf_t0 = FastClock::now();
         fast_model.reset_prof();
@@ -1739,6 +2135,43 @@ int main(int argc, char **argv) try {
         const auto dec_t0 = FastClock::now();
         unsigned next = fast_model.select_next();
         output.push_back(next);
+        std::ofstream stream_file;
+        if (!stream_out_path.empty()) {
+            stream_file.open(stream_out_path, std::ios::binary | std::ios::trunc);
+            if (!stream_file) throw std::runtime_error("cannot open --stream-out " + stream_out_path);
+        }
+        auto emit_tok = [&](unsigned tid) {
+            if (!stream_tokens) return;
+            const std::string piece = tok.decode(std::span<const unsigned>(&tid, 1));
+            if (!stream_out_path.empty()) {
+                stream_file.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+                stream_file.flush();
+            }
+            std::cout.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+            std::cout.flush();
+        };
+        if (stream_tokens) {
+            std::cout << "--- STREAM BEGIN ---\n" << std::flush;
+            emit_tok(next);
+        }
+        auto last_progress_tp = FastClock::now();
+        std::size_t last_progress_gen = 1U;
+        auto maybe_progress = [&]() {
+            if (!stream_tokens) return;
+            const auto now = FastClock::now();
+            if (output.size() - last_progress_gen >= 128U ||
+                std::chrono::duration<double>(now - last_progress_tp).count() >= 5.0) {
+                const double el = std::chrono::duration<double>(now - dec_t0).count();
+                const double rate = double(output.size() > 1 ? output.size() - 1 : 0) / std::max(el, 1e-9);
+                std::cerr << "[progress] tok=" << output.size() << "/" << count
+                          << " rate=" << rate << " tok/s";
+                if (mtp_drafted > 0)
+                    std::cerr << " mtp_acc=" << (100.0 * double(mtp_accepted) / double(mtp_drafted)) << "%";
+                std::cerr << "\n" << std::flush;
+                last_progress_tp = now;
+                last_progress_gen = output.size();
+            }
+        };
         if (mtp_k == 0 || !fast_model.has_mtp()) {
             for (unsigned step = 1; step < count; ++step) {
                 if (next == stop) break;
@@ -1749,10 +2182,16 @@ int main(int argc, char **argv) try {
                     next = fast_model.select_next();
                 }
                 output.push_back(next);
+                emit_tok(next);
+                maybe_progress();
             }
         } else {
             while (output.size() < count && next != stop) {
-                const unsigned k_draft = std::min<unsigned>(mtp_k, unsigned(count - output.size()));
+                // Reserve the bonus in both modes. K=0 uses verify_batch's
+                // single-token AR path and leaves the draft cursor unchanged.
+                const unsigned k_draft = fast_model.suggest_mtp_k(unsigned(count - output.size()), 3U);
+                const bool adaptive = fast_model.adaptive_mtp_enabled();
+                const auto draft_start = adaptive ? FastClock::now() : FastClock::time_point{};
                 const unsigned mtp_start = fast_model.mtp_used();
                 std::array<unsigned, 4> guesses{};
                 unsigned n_guess = 0;
@@ -1769,14 +2208,21 @@ int main(int argc, char **argv) try {
                 v_ids[0] = next;
                 for (unsigned i = 0; i < n_guess; ++i) v_ids[i + 1U] = guesses[i];
                 const unsigned BM = 1U + n_guess;
+                const auto verify_start = adaptive ? FastClock::now() : FastClock::time_point{};
                 const auto truth = fast_model.verify_batch(std::span<const unsigned>(v_ids.data(), BM));
+                const auto verify_end = adaptive ? FastClock::now() : FastClock::time_point{};
                 unsigned accepted = 0;
                 while (accepted < n_guess && truth[accepted] == guesses[accepted] && truth[accepted] != stop)
                     ++accepted;
                 const unsigned bonus = truth[accepted];
+                if (adaptive) {
+                    using Millis = std::chrono::duration<double, std::milli>;
+                    fast_model.observe_mtp_round(n_guess, accepted, Millis(verify_start - draft_start).count(),
+                                                 Millis(verify_end - verify_start).count());
+                }
                 fast_model.rollback_verify(accepted + 1U, BM);
                 if (n_guess > 0U && accepted == n_guess && bonus != stop && output.size() + accepted + 1U < count) {
-                    fast_model.warm_mtp_kv_from_ver_hidden(n_guess - 1U, v_ids[n_guess], mtp_start + n_guess);
+                    fast_model.warm_mtp_kv_from_ver_hidden(n_guess - 1U, mtp_start + n_guess);
                     fast_model.set_mtp_used(mtp_start + n_guess + 1U);
                 } else {
                     fast_model.set_mtp_used(mtp_start + std::min<unsigned>(n_guess, accepted + 1U));
@@ -1785,10 +2231,15 @@ int main(int argc, char **argv) try {
                 mtp_rounds++;
                 mtp_drafted += n_guess;
                 mtp_accepted += accepted;
-                for (unsigned i = 0; i < accepted && output.size() < count; ++i)
+                for (unsigned i = 0; i < accepted && output.size() < count; ++i) {
                     output.push_back(guesses[i]);
-                if (output.size() < count)
+                    emit_tok(guesses[i]);
+                }
+                if (output.size() < count) {
                     output.push_back(bonus);
+                    emit_tok(bonus);
+                }
+                maybe_progress();
                 next = bonus;
             }
         }
@@ -1840,7 +2291,10 @@ int main(int argc, char **argv) try {
         for (auto id : output)
             std::cerr << id << " ";
         std::cerr << "\n";
-        std::cout << tok.decode(output) << "\n";
+        if (stream_tokens)
+            std::cout << "\n--- STREAM END ---\n" << std::flush;
+        else
+            std::cout << tok.decode(output) << "\n";
         return 0;
     }
 #endif

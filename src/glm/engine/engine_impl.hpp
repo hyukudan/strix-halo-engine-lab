@@ -48,6 +48,7 @@
 #include "glm/engine/glm_fast_i4_pack.hpp"
 #include "glm/engine/glm_sp4_attn.hpp"
 #include "glm/engine/glm_mtp_trim.hpp"
+#include "hip/core/hw_queue_probe.hpp"
 #include "glm/load/glm_hybrid_rot_lut.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/weight/hybrid_rot_lut_agreement.hpp"

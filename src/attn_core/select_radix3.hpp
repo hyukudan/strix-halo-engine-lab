@@ -17,6 +17,7 @@
 //            NoControl is the eager form (graph() == false).
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <type_traits>
 
 namespace strix::attn_core::select::radix3 {
 
@@ -28,6 +29,12 @@ __device__ __forceinline__ std::uint32_t order_key(float value) {
     if ((bits & 0x7fffffffU) == 0) bits = 0;
     return bits & 0x80000000U ? ~bits : bits | 0x80000000U;
 }
+
+// Group scans already supply ordered keys. Every bit pattern participates, including
+// keys for nonfinite scores. Only the float schedule filters and zero-fills.
+__device__ __forceinline__ std::uint32_t order_key(std::uint32_t key) { return key; }
+__device__ __forceinline__ bool eligible(float v) { return v > -INFINITY; }
+__device__ __forceinline__ bool eligible(std::uint32_t) { return true; }
 
 struct NoControl {
     __device__ bool graph() const { return false; }
@@ -81,9 +88,9 @@ __device__ __forceinline__ bool radix_prefix(const Lds<Threads>& s, Value value,
         __syncthreads();
         for (std::uint32_t base = 0; base < n; base += Threads) {
             const auto i = base + tid;
-            const float v = i < n ? value(i) : -INFINITY;
+            const auto v = i < n ? value(i) : std::decay_t<decltype(value(i))>{};
             const auto key = order_key(v);
-            const bool counted_here = v > -INFINITY && (key & mask) == prefix;
+            const bool counted_here = i < n && eligible(v) && (key & mask) == prefix;
             const auto digit = (key >> shift) & (digits - 1U);
             // One atomic for the lanes sharing the first counted lane's digit.
             const auto votes = __ballot(counted_here);
@@ -117,8 +124,8 @@ __device__ __forceinline__ bool radix_prefix(const Lds<Threads>& s, Value value,
 // Workgroup-parallel selection of the select_blocks first blocks of block_scores[0 .. num_blocks) (every thread calls it).
 // selected receives the token ids: k blocks in ascending block order, each expanded to `compress_ratio` tokens, then the
 // partial-block tail up to visible_tokens. Selected scores (and block 0 on zero fill) become -inf unless preserve_scores.
-template <unsigned Threads, class Control = NoControl>
-__device__ void select_blocks(float* block_scores, std::uint32_t num_blocks, std::uint32_t select_blocks_k,
+template <unsigned Threads, class Control = NoControl, class Score = float>
+__device__ void select_blocks(Score* block_scores, std::uint32_t num_blocks, std::uint32_t select_blocks_k,
                               std::uint32_t compress_ratio, std::uint32_t visible_tokens, std::uint32_t* selected,
                               Control control, bool preserve_scores = false) {
     const auto tid = static_cast<std::uint32_t>(threadIdx.x);
@@ -153,9 +160,9 @@ __device__ void select_blocks(float* block_scores, std::uint32_t num_blocks, std
         unsigned kind[4], greater = 0, equal = 0;
         for (unsigned j = 0; j < 4U; ++j) {
             const auto block = first + j;
-            const float value = block < num_blocks ? block_scores[block] : -INFINITY;
+            const auto value = block < num_blocks ? block_scores[block] : Score{};
             const auto masked = order_key(value) & mask;
-            kind[j] = !(value > -INFINITY) ? 0U : masked > prefix ? 1U : masked == prefix ? 2U : 0U;
+            kind[j] = block >= num_blocks || !eligible(value) ? 0U : masked > prefix ? 1U : masked == prefix ? 2U : 0U;
             greater += kind[j] == 1U; equal += kind[j] == 2U;
         }
         std::uint32_t tile = 0;
@@ -166,13 +173,17 @@ __device__ void select_blocks(float* block_scores, std::uint32_t num_blocks, std
                 const auto block = first + j, slot = zeros + g + min(e, need);
                 for (std::uint32_t offset = 0; offset < compress_ratio; ++offset)
                     selected[slot * compress_ratio + offset] = block * compress_ratio + offset;
-                if (!preserve_scores) block_scores[block] = -INFINITY;
+                if constexpr (std::is_same_v<Score, float>) {
+                    if (!preserve_scores) block_scores[block] = -INFINITY;
+                }
             }
             g += kind[j] == 1U; e += kind[j] == 2U;
         }
         greater_before += tile >> 16U; equal_before += tile & 0xffffU;
     }
-    if (zeros && tid == 0 && !preserve_scores) block_scores[0] = -INFINITY;
+    if constexpr (std::is_same_v<Score, float>) {
+        if (zeros && tid == 0 && !preserve_scores) block_scores[0] = -INFINITY;
+    }
     const auto complete_tokens = num_blocks * compress_ratio, selected_complete = select_blocks_k * compress_ratio;
     for (auto token = complete_tokens + tid; token < visible_tokens; token += Threads)
         selected[selected_complete + token - complete_tokens] = token;

@@ -3,6 +3,7 @@
 // integrity, route selection and GPU-direct lifetimes.
 #include "strix/env_flags.hpp"
 
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -14,7 +15,55 @@ namespace strix::h3::dist {
 
 enum class KvFmt : std::uint32_t { bf16 = 0, i8 = 1, i4 = 2 };
 
+// Full sparse visits exchange stats (including a trailer) through the same
+// send slab after K/V production. Keep both BF16 and packed producers in
+// private storage until that exchange finishes. Pruned frames stage separately.
+inline constexpr bool stage_full_kv(bool coherent, bool sparse_visit) {
+    return coherent && !sparse_visit;
+}
+
+struct SplitTail {
+    std::uint32_t effective = 0;
+    std::uint32_t head_rows = 0;
+    const char* reason = "disabled";
+};
+
+struct SplitConditions {
+    bool blocks, pair, dense_bf16, sparse, fbc, turbo, hashes, injection;
+    KvFmt fmt;
+    bool allow_i4;
+
+    SplitTail resolve(std::uint32_t pct, std::uint32_t mx, std::uint32_t smallest) const {
+        if (!pct) return {};
+        if (pct >= 100U) return {0, 0, "range"};
+        if (!blocks) return {0, 0, "no_blocks"};
+        if (!pair) return {0, 0, "world"};
+        if (fmt == KvFmt::i8) return {0, 0, "i8"};
+        if (fmt != KvFmt::bf16 && !(fmt == KvFmt::i4 && allow_i4)) return {0, 0, "i4"};
+        if (sparse) return {0, 0, "sparse"};
+        if (fbc) return {0, 0, "fbc"};
+        if (turbo) return {0, 0, "turbo"};
+        if (dense_bf16) return {0, 0, "dense_bf16_weights"};
+        if (hashes) return {0, 0, "hashes"};
+        if (injection) return {0, 0, "injection"};
+        const auto head = (mx * (100U - pct) / 100U) / 64U * 64U;
+        if (head < 64U || head + 64U > smallest) return {0, 0, "rows"};
+        return {pct, head, "enabled"};
+    }
+};
+
 struct PairOptions {
+    std::uint32_t split_tail = 0;
+
+    void split(std::string_view value) {
+        std::uint32_t pct = 0;
+        const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), pct);
+        if (ec != std::errc{} || end != value.data() + value.size() || pct >= 100U)
+            throw std::invalid_argument("--pair-split-tail must be 0..99");
+        split_tail = pct;
+    }
+    std::string split_hello() const { return " split_tail=" + std::to_string(split_tail); }
+
     bool coherent = true;
     bool defer_crc = true;
     KvFmt kv_fmt = KvFmt::bf16;
@@ -39,7 +88,10 @@ struct PairOptions {
 inline void resolve_clip_pair_options(PairOptions& pair, int world, bool staging_explicit, bool prune_sparse_kv,
                                       bool fast_vae, bool& fast_shard, bool fast_shard_explicit) {
     static_cast<void>(fast_shard_explicit);
-    if (!staging_explicit && world != 2) pair.coherent = false;
+    if (pair.split_tail && world != 2) throw std::invalid_argument("--pair-split-tail requires --world 2");
+    if (pair.split_tail && staging_explicit && pair.coherent)
+        throw std::invalid_argument("--pair-split-tail requires copy staging");
+    if (!staging_explicit && (world != 2 || pair.split_tail)) pair.coherent = false;
     if (pair.coherent && world != 2) throw std::invalid_argument("coherent K/V requires --world 2");
     if (pair.kv_fmt != KvFmt::bf16 && world != 2)
         throw std::invalid_argument("--pair-kv-fmt i8|i4 requires --world 2");

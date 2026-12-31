@@ -7,7 +7,8 @@
 //        + the shared arguments of apps/cohort_bench.hpp (--lanes 1 = one lane, the requests queue: the incumbent form).
 #include "../src/hy4/hip/cohort_backend.hpp"
 #include "cohort_bench.hpp"
-#include "strix/profiles/hy4.hpp"
+#include "strix/hy4/profile_options.hpp"
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -53,29 +54,28 @@ void print_mem_receipt(const char* tag) {
 
 int main(int argc, char** argv) {
     try {
-        std::string model, mtp = "on", profile = "fast", dfly = "off";
-        std::optional<std::uint32_t> prompt_rows_cli;
-        std::optional<bool> head_q8_cli;
+        std::string model, mtp = "on", dfly = "off";
         bool force_wide = false;
-        const auto o = cb::parse(argc, argv, [&](const std::string& a, const std::function<std::string()>& next) {
-            if (a == "--model") model = next();
-            else if (a == "--mtp") mtp = next();
-            else if (a == "--profile") profile = next();
-            else if (a == "--dfly") dfly = next();
-            else if (a == "--prompt-rows") prompt_rows_cli = static_cast<std::uint32_t>(std::stoul(next()));
-            else if (a == "--head-q8") {
-                const auto v = next();
-                if (v != "0" && v != "1") throw std::invalid_argument("--head-q8 0|1");
-                head_q8_cli = v == "1";
-            }
-            else if (a == "--wide") force_wide = true;
-            else return false;
-            return true;
-        });
+        std::vector<std::string> raw_args(argv + 1, argv + argc);
+        strix::hy4::apply_model_preset(raw_args);
+        strix::profile::Inputs profile_inputs;
+        const auto profile_overrides = strix::hy4::take_profile_options(raw_args, profile_inputs);
+        std::vector<char*> filtered_argv;
+        filtered_argv.reserve(raw_args.size() + 2U);
+        filtered_argv.push_back(argv[0]);
+        for (auto& s : raw_args) filtered_argv.push_back(s.data());
+        filtered_argv.push_back(nullptr);
+        const auto o = cb::parse(static_cast<int>(filtered_argv.size() - 1U), filtered_argv.data(),
+            [&](const std::string& a, const std::function<std::string()>& next) {
+                if (a == "--model") model = next();
+                else if (a == "--mtp") mtp = next();
+                else if (a == "--dfly") dfly = next();
+                else if (a == "--wide") force_wide = true;
+                else return false;
+                return true;
+            });
         if (model.empty()) throw std::invalid_argument("--model PATH_OR_PART1[,PART2...]");
         if (mtp != "on" && mtp != "off") throw std::invalid_argument("--mtp on|off");
-        if (profile != "exact" && profile != "fast" && profile != "turbo")
-            throw std::invalid_argument("--profile exact|fast|turbo");
         const auto reqs = cb::requests(o);
         const auto t_load = cb::Clock::now();
         hb::ForwardOptions opt;
@@ -86,13 +86,31 @@ int main(int argc, char** argv) {
         }
         if (opt.parts.empty()) throw std::invalid_argument("--model must list at least one GGUF part");
         opt.context = static_cast<std::uint32_t>(std::max<std::uint64_t>(o.max_pos, cb::longest_prompt(reqs) + o.max_tokens + 64U));
-        const std::uint32_t default_prompt_rows = profile == "exact" ? 0U
+        namespace hp = strix::hy4::profile;
+        hipDeviceProp_t prop{};
+        int device = 0;
+        if (hipGetDevice(&device) != hipSuccess || hipGetDeviceProperties(&prop, device) != hipSuccess)
+            throw std::runtime_error("could not query the selected HIP device");
+        hp::Regime regime{hp::device_of(prop.gcnArchName), hp::Topology::one_node, opt.context > 0U ? opt.context - 1U : 0U};
+        regime.slots = o.lanes;
+        const auto resolved = hp::resolve(regime, profile_inputs);
+        const auto load_profile = strix::hy4::forward_profile(resolved->resolution);
+        const std::string profile = std::string(resolved->resolution.word());
+        const bool exact = resolved->resolution.profile == strix::profile::Name::standard;
+        const std::uint32_t default_prompt_rows = exact ? 0U
             : std::min<std::uint32_t>(4096U, opt.context >= 16U ? (opt.context & ~7U) : 0U);
-        const std::uint32_t prompt_rows = prompt_rows_cli.value_or(default_prompt_rows);
-        const bool head_q8 = head_q8_cli.value_or(profile != "exact");
+        const std::uint32_t prompt_rows = profile_overrides.prompt_rows.value_or(load_profile.prompt_rows.value_or(default_prompt_rows));
+        const bool head_q8 = profile_overrides.head_q8.value_or(load_profile.head_q8.value_or(!exact));
         opt.prompt_rows = prompt_rows;
         opt.head_q8 = head_q8;
-        if (profile == "turbo") opt.decode_q6 = std::string(strix::hy4::profile::kTurboDecodeQ6Set);
+        opt.decode_iu4 = load_profile.decode_iu4;
+        opt.decode_q6 = load_profile.decode_q6;
+        opt.moe_route_bf16 = load_profile.moe_route_bf16;
+        opt.prefill_expert_a8 = resolved->prefill_expert_a8;
+        opt.prefill_moe_w4a4 = resolved->prefill_moe_w4a4;
+        opt.prompt_q8_f16 = load_profile.prompt_q8_f16;
+        opt.pf_router_wmma = load_profile.pf_router_wmma;
+        strix::profile::apply(resolved->resolution);
         const bool wide = o.lanes > hb::rows::kMaxVerifyRows || (force_wide && o.lanes > 1U);
         opt.verify_rows = wide ? hb::rows::serve_verify_rows(o.lanes) : hb::rows::kMaxVerifyRows;
         opt.wide_cohort = wide;

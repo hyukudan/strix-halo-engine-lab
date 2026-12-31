@@ -680,6 +680,41 @@ void session_prefix_pricing() {
             "no-policy session placement changed");
 }
 
+void pressure_prices() {
+    auto p = policy();
+    ClusterDemand d{8, false, false, false, true, true};
+    d.decode_busy_mask = 3;
+    const auto keep = choose_cluster_mode(p, d);
+    require(keep.mode == Mode::replicated_dp && keep.reason == "keep_decode_faster" &&
+            !keep.prefill_mask && !keep.decode_mask, "offload displaced faster split decode");
+    near(keep.dp_tokens_s, 500);
+    p.curve.local_ms.back() = 14;
+    const auto win = choose_cluster_mode(p, d);
+    require(win.mode == Mode::asymmetric_dp_with_prefill_offload && win.reason == "offload_preserves_decode" &&
+            win.decode_mask == 1 && win.prefill_mask == 2, "faster full cohort not priced");
+    d.local_limits = {4, 4};
+    require(choose_cluster_mode(p, d).reason == "offload_capacity", "offload exceeded decode slots");
+    d.local_limits = {8, 8};
+    p.curve.local_ms.pop_back();
+    const auto fallback = choose_cluster_mode(p, d);
+    require(fallback.mode == Mode::asymmetric_dp_with_prefill_offload && fallback.reason == "unpriced_offload",
+            "missing full cohort extrapolated");
+
+    p = policy();
+    p.curve.lockstep_ms.clear();
+    p.allow_ring_prefill_dp_decode = true;
+    const auto warnings = cluster_price_warnings(p);
+    require(warnings.size() == 2 && warnings[0].starts_with("unpriced_width") &&
+            warnings[1].starts_with("unpriced_long_prefill"), "startup price warnings missing");
+    d = {1, true, true, false, true};
+    d.prompt_tokens = p.long_prefill_tokens;
+    require(choose_cluster_mode(p, d).reason == "unpriced_width", "missing TP price hidden");
+    p.curve.tp_cliques = {{3, {7}}};
+    require(choose_cluster_mode(p, d).reason == "unpriced_long_prefill", "missing ring price hidden");
+    p.curve.ring_curves = {{2, 2, 2048, 100}};
+    require(cluster_price_warnings(p).empty(), "measured clique and ring warned");
+}
+
 void protect_decode() {
     using namespace std::chrono_literals;
     const auto decode = job();
@@ -720,7 +755,7 @@ void protect_decode() {
     for (const auto* suffix : {"0.7", "0,\"logprobs\":1", "0,\"response_format\":{}"})
         require(mixed.place(completion(suffix), states) == kNoReplica, "ineligible request bypassed idle guard");
     require(mixed.place(completion("0"), states) == 0 &&
-            mixed.cluster_counters().last.mode == Mode::asymmetric_dp_with_prefill_offload, "usable mixed worker lost");
+            mixed.cluster_counters().last.reason == "keep_decode_faster", "usable mixed worker lost");
 
     // A cancelled hold must let a lower priority waiter retry without needing
     // any further completions, polls or explicit wakes.
@@ -1834,7 +1869,53 @@ void ring_curve_table_tests() {
 }
 } // namespace
 
+static void replica_batch_prices() {
+    auto uneven = policy();
+    uneven.curve.worker_local_ms = {{10, 19, 19}, {10}, {20}};
+    // The second lane alone adds less than opening worker 2. A third
+    // lane at the same step time makes the complete batch win.
+    const auto best = choose_cluster_mode(uneven, {4});
+    require(best.dp_active_mask == 3 && best.dp_lanes[0] == 3, "compare complete batch rates");
+    near(best.dp_tokens_s, 3000.0 / 19 + 100);
+
+    ClusterDemand queued{};
+    queued.requests = 16;
+    queued.batch_size = 2;
+    queued.local_limits = {6, 6, 5};
+    const auto large = choose_cluster_mode(policy(), queued);
+    require(large.dp_lanes[0] == 6 && large.dp_lanes[1] == 6 && large.dp_lanes[2] == 5,
+            "larger queued cohorts retain the greedy allocation");
+
+    for (const unsigned c : {4U, 8U, 16U}) {
+        auto p = policy();
+        const unsigned wide = c - 1;
+        std::vector<double> sparse(wide, 0.0);
+        sparse.front() = 10;
+        sparse.back() = 15;
+        p.curve.worker_local_ms = {sparse, {10}, {20}};
+        validate_cluster_policy(p);
+        ClusterDemand demand{};
+        demand.requests = c;
+        demand.local_limits = {wide, 1, 1};
+        const auto split = choose_cluster_mode(p, demand);
+        require(split.dp_active_mask == 3 && split.dp_lanes[0] == wide && split.dp_lanes[1] == 1,
+                "use qualified wide batch even with missing intermediate widths");
+        near(split.dp_tokens_s, 1000.0 * wide / 15 + 100);
+        near(split.dp_worst_ms, 15);
+
+        demand.local_limits[0] = wide - 1;
+        const auto capped = choose_cluster_mode(p, demand);
+        require(!capped.dp_active_mask && !capped.dp_tokens_s, "never fill a hole or exceed the slot cap");
+
+        p.curve.worker_local_ms[0].assign(wide, 10);
+        const auto dense = choose_cluster_mode(p, demand);
+        require(dense.dp_active_mask == 7 && dense.dp_lanes[0] == wide - 1,
+                "dense curves fill all available slots");
+    }
+}
+
 int main() try {
+    replica_batch_prices();
     projection();
     physical_inputs();
     split_prices();
@@ -1845,6 +1926,7 @@ int main() try {
     burst_crossover();
     affinity();
     session_prefix_pricing();
+    pressure_prices();
     protect_decode();
     simulation();
     heterogeneous_n_node_projection();

@@ -204,6 +204,7 @@ struct Tile { std::uint32_t expert, first, rows; };
 // activation rows in plan order, outputs at the destination row of each position).
 template <class View>
 struct Operands {
+    static constexpr bool kTileAtATime = requires { requires View::kTileAtATime; };
     View v;
     const std::uint8_t* codes;
     const float* steps;

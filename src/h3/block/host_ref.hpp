@@ -3,6 +3,7 @@
 // refiner, final layer and the model-level velocity conversion (audio carry). The device driver uses the same
 // interfaces with its own ops.
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -113,11 +114,58 @@ void embed_rows(const PackedLayout& L, const StreamInputs& in, std::vector<float
 std::vector<std::uint16_t> embed_and_pack(const GlobalWeights& g, const PackedLayout& L, const StreamInputs& in);
 
 // ---------------------------------------------------------------------------------------- final layer
+// Single-device image carry in patch order. Only the first and last calls cross the host boundary.
+struct ImageEulerStep {
+    std::vector<float> rows;
+    std::size_t index = 0;
+    float dt = 0;
+    bool complete = false;
+
+    void validate(const PackedLayout& layout, const StreamInputs& in) const {
+        const auto& video = layout.find(SegKind::video);
+        const auto count = static_cast<std::size_t>(video.stop - video.start);
+        if (index >= 6 || complete || in.T != 1 || layout.latent_t != 1 || in.H != layout.latent_h ||
+            in.W != layout.latent_w || layout.audio_t || in.audio_t || !in.cond_video.empty() || !count ||
+            in.H % 2 || in.W % 2 || count != std::size_t(in.H / 2) * (in.W / 2) ||
+            count != layout.img_pos.size() || rows.size() != count * kVideoPatch)
+            throw std::invalid_argument("device Euler: incompatible image layout");
+    }
+};
+// A later step must reuse the same forward workspace without an intervening host forward.
+struct ImageEulerCursor {
+    std::size_t next = 0, size = 0;
+    void begin(const ImageEulerStep* step) {
+        if (step && step->index && (step->index != next || size != step->rows.size()))
+            throw std::invalid_argument("device Euler: missing or mismatched carry");
+        next = 0;
+    }
+    void commit(const ImageEulerStep& step) {
+        next = step.complete ? 0 : step.index + 1;
+        size = step.rows.size();
+    }
+};
 struct PddContext {
     std::vector<float> sample_sigmas;  // the sampler's schedule (needed when pdd_steps > 1)
     float sigma = 0.0F;                // the step's sigma (sampler value)
     float shift_video = 12.0F, shift_audio = 3.0F;
+    ImageEulerStep* euler = nullptr;
 };
+// Strict improvement keeps the first schedule entry on ties. The terminal
+// sigma participates in the search but has no corresponding fused head.
+inline std::size_t pdd_index(const PddContext* pdd, float sigma, std::uint32_t fused_steps) {
+    if (!pdd || pdd->sample_sigmas.empty()) throw std::runtime_error("final layer: PDD heads need the sampler schedule");
+    const auto& ss = pdd->sample_sigmas;
+    std::size_t i = 0;
+    float best = std::fabs(ss[0] - sigma);
+    for (std::size_t j = 1; j < ss.size(); ++j) {
+        const float d = std::fabs(ss[j] - sigma);
+        if (d < best) { best = d; i = j; }
+    }
+    if (fused_steps && (ss.size() - 1 != fused_steps || i >= fused_steps))
+        throw std::runtime_error("final layer: fused head schedule mismatch");
+    return i;
+}
+
 struct FinalRows {
     std::vector<float> video;  // [n_video][96] fp32
     std::vector<float> audio;  // [n_audio][32] fp32

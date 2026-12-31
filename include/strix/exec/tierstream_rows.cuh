@@ -253,6 +253,9 @@ struct TierOptions {
     // Empty defaults preserve exact legacy behavior for existing callers.
     std::optional<tier::TierPolicy> policy;
     std::vector<uint32_t> layer_weights;
+    // Optional explicit unit byte size override (e.g. rot-lut225/275/325).
+    // Zero preserves exact recipe::unit_bytes default for MXFP4.
+    uint64_t unit_bytes = 0;
 };
 
 // Gauges and counters of one bank, read between tokens.
@@ -519,7 +522,13 @@ class GatedBank {
         if (options.policy && options.policy->winpf.enable)
             (void)set_winpf(options.policy->winpf, options.winpf_top_k);
         checked(ts_dg_get_device_view(c, &view));
-        if (view.n_parts != 1 || view.parts[0].bytes != bytes || bytes % sizeof(uint4))
+        uint64_t sum_parts = 0;
+        for (uint32_t pi = 0; pi < view.n_parts; ++pi) {
+            if (view.parts[pi].bytes % sizeof(uint4))
+                throw std::runtime_error("invalid DG unit");
+            sum_parts += view.parts[pi].bytes;
+        }
+        if (view.n_parts == 0 || view.n_parts > 2 || sum_parts != bytes)
             throw std::runtime_error("invalid DG unit");
     }
     // The slot table, arena and unit range a staging launch reads.
@@ -630,7 +639,7 @@ class GatedBank {
     // Single-token multi-layer pass (DS41 pattern): open one TierStream token
     // on `stream` before the layer loop, export/wait each gated layer on the
     // same stream, and close once at the end of the forward pass.
-    void begin_pass(Queue stream, unsigned active_layers = 0) {
+    void begin_pass(Queue stream, unsigned active_layers = 0, unsigned row_count = 1) {
         Wait wait{*this};
         auto c = ctx.get();
         const unsigned n = static_cast<unsigned>(rows.size());
@@ -639,7 +648,26 @@ class GatedBank {
             std::fill(rows.begin(), rows.end(), 0U);
             const unsigned lim = (active_layers == 0 || active_layers >= n) ? n : active_layers;
             for (unsigned i = 0; i < lim; ++i)
-                rows[i] = 1;
+                rows[i] = row_count ? row_count : 1U;
+            gate.join_rows();
+            checked(ts_begin(c, rows.data(), int(rows.size())));
+        }
+        open = true;
+        try {
+            checked(ts_dg_enqueue_begin(c, stream));
+        } catch (...) {
+            open = false;
+            (void)ts_end(c);
+            throw;
+        }
+    }
+    void begin_layer_pass(Queue stream, unsigned layer, unsigned row_count = 1) {
+        Wait wait{*this};
+        auto c = ctx.get();
+        {
+            ResetRows reset_rows{rows};
+            std::fill(rows.begin(), rows.end(), 0U);
+            rows[layer] = row_count ? row_count : 1U;
             gate.join_rows();
             checked(ts_begin(c, rows.data(), int(rows.size())));
         }
@@ -679,7 +707,7 @@ class GatedBank {
         checked(s_enq);
         checked(s_end);
     }
-    void begin_pass_host(unsigned active_layers = 0) {
+    void begin_pass_host(unsigned active_layers = 0, unsigned row_count = 1) {
         Wait wait{*this};
         auto c = ctx.get();
         const unsigned n = static_cast<unsigned>(rows.size());
@@ -688,7 +716,7 @@ class GatedBank {
             std::fill(rows.begin(), rows.end(), 0U);
             const unsigned lim = (active_layers == 0 || active_layers >= n) ? n : active_layers;
             for (unsigned i = 0; i < lim; ++i)
-                rows[i] = 1;
+                rows[i] = row_count ? row_count : 1U;
             gate.join_rows();
             checked(ts_begin(c, rows.data(), int(rows.size())));
         }

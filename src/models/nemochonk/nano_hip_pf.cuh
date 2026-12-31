@@ -12,10 +12,13 @@
 #include "models/nemochonk/flash_wy_fa.cuh"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include <hip/hip_runtime.h>
-#include "strix/env_flags.hpp"
+#include "strix/models/nemochonk/nano_launch_defaults.hpp"
+#include "moe_core/b17_var16.cuh"
+#include "strix/hip/core/b17_decode.cuh"
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
 
 namespace strix::nemochonk::nano_hip_pf {
 
@@ -117,7 +120,8 @@ __global__ void gather_f32_to_f16_kernel(const float *__restrict__ x,
                                          const unsigned *__restrict__ sorted_tok,
                                          _Float16 *__restrict__ dst,
                                          unsigned total_slots, unsigned k) {
-    const unsigned slot = blockIdx.y;
+    // REGW uses a flat X grid for large slot counts. Legacy grids are (1, slots).
+    const unsigned slot = blockIdx.y * gridDim.x + blockIdx.x;
     if (slot >= total_slots) return;
     const unsigned tok = sorted_tok[slot];
     const float *src = x + std::size_t(tok) * k;
@@ -285,6 +289,48 @@ __global__ __launch_bounds__(512) void moe_b17_w4a16_wmma_64x128_512_kernel(
     store_tile(acc1, n_base0 + 16U);
 }
 
+struct B17Ops {
+    using Acc = F32x8;
+    static __device__ __forceinline__ Half16 load(const _Float16 *p) { return load_h16(p); }
+    static __device__ __forceinline__ Acc mma(Half16 a, Half16 b, Acc c) { return wmma_f16(a, b, c); }
+
+    static __device__ __forceinline__ void decode(const std::uint8_t *bp, unsigned w_half, _Float16 *wd) {
+        const std::uint8_t e = bp[0];
+        const std::uint32_t w0 = load_u32_unaligned(bp + 1U + w_half * 8U);
+        const std::uint32_t w1 = load_u32_unaligned(bp + 5U + w_half * 8U);
+        const unsigned lo0 = w_half * 8U;
+        if (strix::hip::core::b17::lds_table_range(e)) {
+#if defined(STRIX_MOE_B17_BYTE_TABLE) && STRIX_MOE_B17_BYTE_TABLE && STRIX_HAS_WMMA_F16_W32
+            strix::hip::core::b17::store_word(w0, e, wd + lo0);
+            strix::hip::core::b17::store_word(w1, e, wd + lo0 + 4U);
+#else
+            const std::uint32_t sh = std::uint32_t(e - 112U) << 10U;
+            const Half2 s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
+            decode_b17_u32_fast(w0, s2, wd, lo0, 16U + lo0);
+            decode_b17_u32_fast(w1, s2, wd, lo0 + 4U, 20U + lo0);
+#endif
+        } else {
+            const float sc = e8m0_half(e);
+            decode_b17_u32_slow(w0, sc, wd, lo0, 16U + lo0);
+            decode_b17_u32_slow(w1, sc, wd, lo0 + 4U, 20U + lo0);
+        }
+    }
+
+    template<bool IS_UP>
+    static __device__ __forceinline__ void store(void *out_ptr, std::size_t idx, float v, float clamp_val) {
+        if constexpr (IS_UP) {
+            if (clamp_val >= 0.0f) {
+                v = fmaxf(v, 0.0f);
+                if (clamp_val > 0.0f) v = clamp_val * tanhf(v / clamp_val);
+                v *= v;
+            }
+            reinterpret_cast<_Float16 *>(out_ptr)[idx] = static_cast<_Float16>(v);
+        } else {
+            reinterpret_cast<float *>(out_ptr)[idx] = v;
+        }
+    }
+};
+
 template <bool IS_UP>
 __global__ __launch_bounds__(256) void moe_b17_w4a16_wmma_32x128_256_kernel(
     const std::uint8_t *__restrict__ w_exps,
@@ -340,21 +386,7 @@ __global__ __launch_bounds__(256) void moe_b17_w4a16_wmma_32x128_256_kernel(
         }
 
         const std::uint8_t *bp = w_row_base + std::size_t(kb) * 17U;
-        const std::uint8_t e = bp[0];
-        const std::uint32_t w0 = load_u32_unaligned(bp + 1U + w_half * 8U);
-        const std::uint32_t w1 = load_u32_unaligned(bp + 5U + w_half * 8U);
-        _Float16 *wd = s_w[buf] + w_row * SK;
-        const unsigned lo0 = w_half * 8U;
-        if (e >= 115U && e <= 139U) {
-            const std::uint32_t sh = std::uint32_t(e - 112U) << 10U;
-            const Half2 s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
-            decode_b17_u32_fast(w0, s2, wd, lo0, 16U + lo0);
-            decode_b17_u32_fast(w1, s2, wd, lo0 + 4U, 20U + lo0);
-        } else {
-            const float sc = e8m0_half(e);
-            decode_b17_u32_slow(w0, sc, wd, lo0, 16U + lo0);
-            decode_b17_u32_slow(w1, sc, wd, lo0 + 4U, 20U + lo0);
-        }
+        B17Ops::decode(bp, w_half, s_w[buf] + w_row * SK);
     };
 
     const bool live_m = (m_base < cnt);
@@ -390,16 +422,7 @@ __global__ __launch_bounds__(256) void moe_b17_w4a16_wmma_32x128_256_kernel(
             if (r_loc >= cnt) continue;
             float v = acc[e];
             const std::size_t idx = std::size_t(start + r_loc) * n + col;
-            if constexpr (IS_UP) {
-                if (clamp_val >= 0.0f) {
-                    v = fmaxf(v, 0.0f);
-                    if (clamp_val > 0.0f) v = clamp_val * tanhf(v / clamp_val);
-                    v *= v;
-                }
-                reinterpret_cast<_Float16 *>(out_ptr)[idx] = static_cast<_Float16>(v);
-            } else {
-                reinterpret_cast<float *>(out_ptr)[idx] = v;
-            }
+            B17Ops::store<IS_UP>(out_ptr, idx, v, clamp_val);
         }
     };
     store_tile(acc0, n_base0);
@@ -465,21 +488,7 @@ __global__ __launch_bounds__(512) void moe_b17_w4a16_wmma_64x128_512_bk64_kernel
 
         const unsigned kb = (st << 1) + w_blk;
         const std::uint8_t *bp = w_row_base + std::size_t(kb) * 17U;
-        const std::uint8_t e = bp[0];
-        const std::uint32_t w0 = load_u32_unaligned(bp + 1U + w_half * 8U);
-        const std::uint32_t w1 = load_u32_unaligned(bp + 5U + w_half * 8U);
-        _Float16 *wd = s_w[buf] + w_row * SK + w_blk * 32U;
-        const unsigned lo0 = w_half * 8U;
-        if (e >= 115U && e <= 139U) {
-            const std::uint32_t sh = std::uint32_t(e - 112U) << 10U;
-            const Half2 s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
-            decode_b17_u32_fast(w0, s2, wd, lo0, 16U + lo0);
-            decode_b17_u32_fast(w1, s2, wd, lo0 + 4U, 20U + lo0);
-        } else {
-            const float sc = e8m0_half(e);
-            decode_b17_u32_slow(w0, sc, wd, lo0, 16U + lo0);
-            decode_b17_u32_slow(w1, sc, wd, lo0 + 4U, 20U + lo0);
-        }
+        B17Ops::decode(bp, w_half, s_w[buf] + w_row * SK + w_blk * 32U);
     };
 
     const bool live_m = (m_base < cnt);
@@ -531,6 +540,21 @@ __global__ __launch_bounds__(512) void moe_b17_w4a16_wmma_64x128_512_bk64_kernel
     store_tile(acc1, n_base0 + 16U);
 }
 
+struct Var16Work {
+    moe::var16::Queue *queue = nullptr;
+    moe::var16::Tile *tiles = nullptr;
+};
+
+template<bool Up>
+inline void launch_var16(Var16Work work, const std::uint8_t *weights, const _Float16 *x, void *out,
+                         unsigned experts, unsigned slots, unsigned k, unsigned n, float clamp,
+                         hipStream_t stream) {
+    // Limit workers independently of output width. Each claims successive panels.
+    const unsigned workers = moe::var16::capacity(experts, slots);
+    moe::var16::b17_persistent<Up, B17Ops><<<workers, 256, 0, stream>>>(
+        work.queue, work.tiles, weights, x, out, k, n, clamp);
+}
+
 inline void launch_moe_b17_w4a16_wmma_up(
     const std::uint8_t *up_exps,
     const unsigned *offsets,
@@ -540,20 +564,25 @@ inline void launch_moe_b17_w4a16_wmma_up(
     std::uint16_t *moe_act_f16_buf,
     unsigned experts, unsigned total_slots,
     unsigned latent, unsigned inter, float clamp_val,
-    hipStream_t stream) {
+    hipStream_t stream, Var16Work work) {
     auto *z_f16 = reinterpret_cast<_Float16 *>(moe_z_f16_buf);
     auto *act_f16 = reinterpret_cast<_Float16 *>(moe_act_f16_buf);
-    static const bool use_bm32 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BM32") != nullptr);
-    static const bool use_bk64 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BK64") != nullptr);
+    static const auto options = nano_launch::read_b17_tile_options();
+    const auto tile = options.select(work.queue != nullptr, latent, inter);
 
     gather_f32_to_f16_kernel<<<dim3(1U, total_slots), 128, 0, stream>>>(
         moe_z_f32, sorted_tok, z_f16, total_slots, latent);
 
-    if (use_bm32) {
+    if (tile == moe::B17Tile::var16) {
+        if (!latent || !inter || latent % 128 || inter % 128)
+            throw std::runtime_error("B17 VAR16 requires latent and intermediate widths divisible by 128");
+        moe::var16::build_queue<<<1, 256, 0, stream>>>(work.queue, work.tiles, offsets, experts);
+        launch_var16<true>(work, up_exps, z_f16, act_f16, experts, total_slots, latent, inter, clamp_val, stream);
+    } else if (tile == moe::B17Tile::bm32) {
         const unsigned max_tiles = experts + ((total_slots + 31U) >> 5);
         moe_b17_w4a16_wmma_32x128_256_kernel<true><<<dim3(inter / 128U, max_tiles), 256, 0, stream>>>(
             up_exps, offsets, z_f16, act_f16, experts, latent, inter, clamp_val);
-    } else if (use_bk64 && ((latent & 63U) == 0U) && ((inter & 63U) == 0U)) {
+    } else if (tile == moe::B17Tile::bk64) {
         const unsigned max_tiles = experts + ((total_slots + 63U) >> 6);
         moe_b17_w4a16_wmma_64x128_512_bk64_kernel<true><<<dim3(inter / 128U, max_tiles), 512, 0, stream>>>(
             up_exps, offsets, z_f16, act_f16, experts, latent, inter, clamp_val);
@@ -571,16 +600,18 @@ inline void launch_moe_b17_w4a16_wmma_down(
     float *moe_slots_f32,
     unsigned experts, unsigned total_slots,
     unsigned latent, unsigned inter,
-    hipStream_t stream) {
+    hipStream_t stream, Var16Work work) {
     auto *act_f16 = reinterpret_cast<_Float16 *>(moe_act_f16_buf);
-    static const bool use_bm32 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BM32") != nullptr);
-    static const bool use_bk64 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BK64") != nullptr);
+    static const auto options = nano_launch::read_b17_tile_options();
+    const auto tile = options.select(work.queue != nullptr, latent, inter);
 
-    if (use_bm32) {
+    if (tile == moe::B17Tile::var16) {
+        launch_var16<false>(work, dn_exps, act_f16, moe_slots_f32, experts, total_slots, inter, latent, -1.0f, stream);
+    } else if (tile == moe::B17Tile::bm32) {
         const unsigned max_tiles = experts + ((total_slots + 31U) >> 5);
         moe_b17_w4a16_wmma_32x128_256_kernel<false><<<dim3(latent / 128U, max_tiles), 256, 0, stream>>>(
             dn_exps, offsets, act_f16, moe_slots_f32, experts, inter, latent, -1.0f);
-    } else if (use_bk64 && ((latent & 63U) == 0U) && ((inter & 63U) == 0U)) {
+    } else if (tile == moe::B17Tile::bk64) {
         const unsigned max_tiles = experts + ((total_slots + 63U) >> 6);
         moe_b17_w4a16_wmma_64x128_512_bk64_kernel<false><<<dim3(latent / 128U, max_tiles), 512, 0, stream>>>(
             dn_exps, offsets, act_f16, moe_slots_f32, experts, inter, latent, -1.0f);
@@ -602,13 +633,13 @@ inline void launch_moe_b17_w4a16_wmma(
     float *moe_slots_f32,
     unsigned experts, unsigned total_slots,
     unsigned latent, unsigned inter, float clamp_val,
-    hipStream_t stream) {
+    hipStream_t stream, Var16Work work) {
     launch_moe_b17_w4a16_wmma_up(
         up_exps, offsets, sorted_tok, moe_z_f32, moe_z_f16_buf, moe_act_f16_buf,
-        experts, total_slots, latent, inter, clamp_val, stream);
+        experts, total_slots, latent, inter, clamp_val, stream, work);
     launch_moe_b17_w4a16_wmma_down(
         dn_exps, offsets, moe_act_f16_buf, moe_slots_f32,
-        experts, total_slots, latent, inter, stream);
+        experts, total_slots, latent, inter, stream, work);
 }
 
 // ============================================================================
@@ -851,7 +882,8 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_dpos_kernel(
         __syncthreads();
 
         F32x8 s_acc = {};
-#pragma unroll
+        // Bound Q/K lookahead while all 128 output floats are live.
+#pragma unroll 2
         for (int dt = 0; dt < DT; ++dt) {
             Half16 qf;
             if (q_live_r) {
@@ -866,7 +898,6 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_dpos_kernel(
             s_acc = wmma_f16(qf, kf, s_acc);
         }
 
-        float p_val[8];
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             const unsigned row_in_tile = 2U * e + rh;
@@ -884,7 +915,7 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_dpos_kernel(
             const float m_new = fmaxf(m_old, m_tile);
             const float alpha = (m_new > -INFINITY) ? expf(m_old - m_new) : 0.0f;
             const float p = valid ? expf(sc - m_new) : 0.0f;
-            p_val[e] = p;
+            s_p[wid][row_in_tile * TK + l16] = static_cast<_Float16>(p);
 
             float l_tile = p;
             l_tile += __shfl_xor(l_tile, 1, 32);
@@ -897,15 +928,17 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_dpos_kernel(
 #pragma unroll
             for (int dt = 0; dt < DT; ++dt) o_acc[dt][e] *= alpha;
         }
-
-#pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            s_p[wid][(2U * e + rh) * TK + l16] = static_cast<_Float16>(p_val[e]);
-        }
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_amdgcn_wave_barrier();
+#else
         __syncwarp();
+#endif
         const Half16 pf = load_h16(&s_p[wid][l16 * TK]);
 #pragma unroll
         for (int dt = 0; dt < DT; ++dt) {
+            // Keep the unrolled accumulator indexing static, but limit LDS
+            // prefetch to two V fragments at a time.
+            if ((dt & 1) == 0) flash_w4a16::f16t::detail::sched_fence();
             Half16 vf;
 #pragma unroll
             for (int kk = 0; kk < TK; ++kk) vf[kk] = s_v[kk * D + dt * 16 + l16];
@@ -925,6 +958,15 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_dpos_kernel(
             op[dt * 16 + l16] = o_acc[dt][e] * inv_l;
         }
     }
+}
+
+// The indexer supplies causal, absolute cache indices in the first count[t] slots.
+// A block processes all 16 heads of one query, sharing the E4M3 gather.
+inline void enqueue_nano_dsa_selected(const std::uint8_t *kv, const float *scales,
+                                      const unsigned *ids, const unsigned *count,
+                                      const float *q, float *out, unsigned rows,
+                                      unsigned stride, hipStream_t stream) {
+    flash_wy_fa::enqueue_dsa_selected_wmma_batch<16>(kv, scales, ids, q, out, rows, stride, stream, count);
 }
 
 // ============================================================================
@@ -1028,14 +1070,14 @@ template <unsigned Waves, unsigned H = 24U> struct NanoGdp6Iu4Cols {
     __device__ __forceinline__ Raw stage_load(unsigned tile, unsigned col, unsigned unit) const {
         const unsigned o0 = 16U * (v.tile0 + tile) + col;
         const unsigned o = o0 < kTot ? o0 : (kTot - 1U);
-        unsigned mi = 0, lo = o;
-        if (o < kO1)      { mi = 0; lo = o; }
-        else if (o < kO2) { mi = 1; lo = o - kO1; }
-        else if (o < kO3) { mi = 2; lo = o - kO2; }
-        else if (o < kO4) { mi = 3; lo = o - kO3; }
-        else if (o < kO5) { mi = 4; lo = o - kO4; }
-        else              { mi = 5; lo = o - kO5; }
-        return flash_w4a16::RmIu4Cols<Waves>::load(v.w[mi], v.s[mi], v.in, lo, unit);
+        // Constant slots let the compiler scalarize both six-pointer arrays.
+        using Cols = flash_w4a16::RmIu4Cols<Waves>;
+        if (o < kO1) return Cols::load(v.w[0], v.s[0], v.in, o, unit);
+        if (o < kO2) return Cols::load(v.w[1], v.s[1], v.in, o - kO1, unit);
+        if (o < kO3) return Cols::load(v.w[2], v.s[2], v.in, o - kO2, unit);
+        if (o < kO4) return Cols::load(v.w[3], v.s[3], v.in, o - kO3, unit);
+        if (o < kO5) return Cols::load(v.w[4], v.s[4], v.in, o - kO4, unit);
+        return Cols::load(v.w[5], v.s[5], v.in, o - kO5, unit);
     }
     __device__ __forceinline__ void stage_decode(const Raw &raw, flash_w4a16::U4 *nb) const {
         Raw r = raw;
@@ -1073,7 +1115,8 @@ inline void enqueue_nano_gdp6_iu4_x16_h(flash_w4a16::Gdp6View v, const _Float16 
     const flash_w4a16::f16t::Plan pl = flash_w4a16::f16t::plan(kTiles, v.rows, true);
     v.tile0 = 0U;
     if (pl.full) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<16U, W, H>), dim3(pl.full, gx), dim3(32U * W), 0, stream, v, xt);
+        // Two TC8 blocks cover each full TC16 panel with half the accumulators.
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<8U, W, H>), dim3(2U * pl.full, gx), dim3(32U * W), 0, stream, v, xt);
     }
     v.tile0 = 16U * pl.full;
     if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<1U, W, H>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);

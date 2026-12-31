@@ -65,7 +65,7 @@ public:
         return *this;
     }
 
-    void open(const std::filesystem::path& path) {
+    void open(const std::filesystem::path& path, bool unbuffered = true) {
         close();
 #ifdef _WIN32
         overlapped_ = CreateFileW(path.c_str(), GENERIC_READ,
@@ -74,6 +74,7 @@ public:
         if (overlapped_ == INVALID_HANDLE_VALUE) {
             throw std::runtime_error("staged upload: cannot open " + path.string());
         }
+        if (!unbuffered) return;
         std::uint64_t align = kAlign;
         FILE_STORAGE_INFO storage{};
         if (GetFileInformationByHandleEx(overlapped_, FileStorageInfo, &storage, sizeof storage)) {
@@ -92,6 +93,7 @@ public:
         if (fd_ < 0) {
             throw std::runtime_error("staged upload: cannot open " + path.string() + ": " + std::strerror(errno));
         }
+        if (!unbuffered) return;
 #if defined(__linux__)
         direct_fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
         direct_align_ = direct_fd_ >= 0 ? ::strix::weight::direct_alignment(direct_fd_) : kAlign;
@@ -110,6 +112,8 @@ public:
             overlapped_ = INVALID_HANDLE_VALUE;
         }
         direct_align_ = kAlign;
+        direct_fallbacks_.store(0U, std::memory_order_relaxed);
+        buffered_bytes_.store(0U, std::memory_order_relaxed);
 #else
         if (direct_fd_ >= 0) {
             ::close(direct_fd_);
@@ -119,6 +123,9 @@ public:
             ::close(fd_);
             fd_ = -1;
         }
+        direct_align_ = kAlign;
+        direct_fallbacks_.store(0U, std::memory_order_relaxed);
+        buffered_bytes_.store(0U, std::memory_order_relaxed);
 #endif
     }
 
@@ -139,6 +146,16 @@ public:
     }
 
     [[nodiscard]] std::uint64_t alignment() const noexcept { return direct_align_; }
+
+    // Count of direct (NO_BUFFERING / O_DIRECT) read attempts that failed and fell back to buffered I/O.
+    [[nodiscard]] std::uint64_t direct_fallbacks() const noexcept {
+        return direct_fallbacks_.load(std::memory_order_relaxed);
+    }
+
+    // Total bytes satisfied through the buffered file handle (either direct unavailable or fallback).
+    [[nodiscard]] std::uint64_t buffered_bytes() const noexcept {
+        return buffered_bytes_.load(std::memory_order_relaxed);
+    }
 
     // Lock-free positioned read of exactly `bytes` at `offset` into `dst`.
     void read_exact(std::uint64_t offset, std::uint64_t bytes, void* dst, std::size_t capacity = 0) const {
@@ -161,6 +178,7 @@ public:
                 if (head) std::memmove(dst, static_cast<std::uint8_t*>(dst) + head, bytes);
                 return;
             }
+            direct_fallbacks_.fetch_add(1U, std::memory_order_relaxed);
         }
 #ifdef _WIN32
         if (!read_overlapped(overlapped_, offset, bytes, dst)) {
@@ -171,6 +189,7 @@ public:
             throw std::runtime_error("staged upload: positioned pread failed");
         }
 #endif
+        buffered_bytes_.fetch_add(bytes, std::memory_order_relaxed);
     }
 
 private:
@@ -184,6 +203,10 @@ private:
         direct_fd_ = std::exchange(other.direct_fd_, -1);
         direct_align_ = std::exchange(other.direct_align_, kAlign);
 #endif
+        direct_fallbacks_.store(other.direct_fallbacks_.exchange(0U, std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+        buffered_bytes_.store(other.buffered_bytes_.exchange(0U, std::memory_order_relaxed),
+                              std::memory_order_relaxed);
     }
 
 #ifdef _WIN32
@@ -245,6 +268,8 @@ private:
     int direct_fd_ = -1;
     std::uint64_t direct_align_ = kAlign;
 #endif
+    mutable std::atomic<std::uint64_t> direct_fallbacks_{0U};
+    mutable std::atomic<std::uint64_t> buffered_bytes_{0U};
 };
 
 // Splits a byte range into chunks bounded by `max_chunk`, aligning interior split points to `align`
@@ -314,6 +339,7 @@ public:
     PinnedUploadRing(const PinnedUploadRing&) = delete;
     PinnedUploadRing& operator=(const PinnedUploadRing&) = delete;
 
+    [[nodiscard]] std::size_t slot_count() const noexcept { return slot_count_; }
     [[nodiscard]] std::size_t slot_bytes() const noexcept { return slot_bytes_; }
     [[nodiscard]] std::size_t peak_pinned_bytes() const noexcept { return initialized_ ? slot_count_ * slot_bytes_ : 0U; }
     [[nodiscard]] cudaStream_t stream() {

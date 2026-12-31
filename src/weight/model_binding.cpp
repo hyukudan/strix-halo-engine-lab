@@ -14,7 +14,8 @@ Status channel_parameters(const TensorIndex& index,const RawTensor& raw,Paramete
             if(!t.name.starts_with(prefix+".") || t.wire_dtype!="U8")continue;
             const auto suffix=t.name.substr(prefix.size()+1);
             if(suffix.find('.')!=std::string::npos || suffix=="weight" || suffix=="weight_scale" || suffix=="bias")continue;
-            if(config)return {Error::malformed,"multiple channel quant configs"};config=&t;
+            if(config)return {Error::malformed,"multiple channel quant configs"};
+            config=&t;
         }
     }
     if(!config || config->wire_dtype!="U8" || config->payload.range.bytes>65536)return {Error::malformed,"channel quant needs bounded U8 config"};
@@ -29,7 +30,8 @@ Status channel_parameters(const TensorIndex& index,const RawTensor& raw,Paramete
         }else if(format->as_string()=="asym_w4a8_int8") {
             const auto group=setting("group_size",16);if(group<4 || group>UINT32_MAX || setting("convrot_groupsize",256)!=256)return {Error::malformed,"unsupported packed grouping"};
             p.transform="linear.w4a8-grouped@1";p.bits=4;p.group_size=std::uint32_t(group);
-            if(logical.rank!=2 || logical.dims[1]>UINT64_MAX/2)return {Error::unsupported_shape,"invalid packed channel shape"};logical.dims[1]*=2;
+            if(logical.rank!=2 || logical.dims[1]>UINT64_MAX/2)return {Error::unsupported_shape,"invalid packed channel shape"};
+            logical.dims[1]*=2;
             if(named(index,prefix+".weight_correction") || named(index,prefix+".bias"))return {Error::unsupported_arithmetic,"packed correction/bias requires separate arithmetic"};
         }else return {Error::unknown_format,"unsupported channel quant format"};
         p.semantic_metadata=digest_bytes({reinterpret_cast<const Byte*>(bytes.data()),bytes.size()});

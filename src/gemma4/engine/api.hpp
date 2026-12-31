@@ -42,6 +42,9 @@ private:
 // STRIX_G4_SERVE_BATCH=0 (one chat job at a time). Api's `slots` argument (a deployment plan's) replaces the variable.
 [[nodiscard]] std::size_t serve_slots(std::size_t requested = 0, bool single_pass = false);
 [[nodiscard]] std::size_t serve_slots(std::size_t requested, const Backend& backend, bool has_drafts);
+// One-line startup diagnostic when a HIP device backend runs the legacy SessionEngine/Coordinator route instead of
+// configure_packed() (empty for packed backends or non-device backends).
+[[nodiscard]] std::string legacy_serve_route_notice(const Backend& backend, std::size_t slots);
 // Slots of the shared-decoder cohort routes: one native frame by default, up to Gemma4CohortDecoder::kPassRows on request.
 [[nodiscard]] std::size_t cohort_serve_slots(std::size_t requested = 0);
 // The prompt prefix cache of the serve routes, one pair of switches for the Coordinator route and the cohort route:

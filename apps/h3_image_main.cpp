@@ -8,6 +8,7 @@
 #include "h3/dist/pair_options.hpp"
 #include "h3/common/alongside.hpp"
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +22,7 @@
 #endif
 #ifdef STRIX_H3_IMAGE_HIP
 #include "core/sha256.hpp"
+#include "h3/dist/image_execution.hpp"
 #include "h3/block/device_forward.hpp"
 #include "h3/dist/accel.hpp"
 #include "h3/dist/device_dist.hpp"
@@ -40,7 +42,8 @@ constexpr std::uint32_t kSplitAuto=0xffffffffU;
     return requested!=kSplitAuto?requested:(packed_rows<=2048U?20U:30U);
 }
 struct Args {
-    std::string decode_latent,model,prompt,te_pack,output="image.png",vae,dit,tokenizer,pdd;
+    b::ImagePdd pdd;
+    std::string decode_latent,model,prompt,te_pack,output="image.png",vae,dit,tokenizer;
     std::string transport="usb4gpu";
     d::PairOptions pair;
     std::uint32_t width=1024,height=1024,seed=42,world=1,rank=0,requests=1;
@@ -49,7 +52,7 @@ struct Args {
 #else
     v::ImageDecoder decoder = v::ImageDecoder::fp32_host;
 #endif
-    bool inspect=false,fast_sparse=false,dist=false,attn_2p15=false,latent_only=false;
+    bool inspect=false,fast_sparse=true,sparse_explicit=false,dist=false,attn_2p15=true,latent_only=false;
     bool eager_prepare=true,vae_parallel=true,dump_receipts=false,no_te_cache=false,daemon=false;
     // sequence pair: tail row share of the split K/V schedule (0: one message per block), per-block exposure
     // receipts; TE before (not alongside) DiT residency; VAE loaded after (not during) sampling
@@ -67,13 +70,13 @@ std::uint32_t integer(const std::string& s) {
 Args parse(int argc,char** argv) {
     Args a;
     bool decoder_selected = false;
-    bool staging_explicit = false;
+    bool staging_explicit = false, kv_fmt_explicit = false;
     for(int i=1;i<argc;++i) {
         const std::string k=argv[i];
         auto val=[&]() { if(i+1>=argc) throw std::invalid_argument("missing option value"); return std::string(argv[++i]); };
         if(k=="--model") a.model=val(); else if(k=="--prompt") a.prompt=val();
         else if(k=="--dit") a.dit=val(); else if(k=="--tokenizer") a.tokenizer=val();
-        else if(k=="--pdd-fused-heads") a.pdd=val();
+        else if(k=="--pdd-bank" || k=="--pdd-fused-heads") a.pdd.select(k,val());
         else if(k=="--prompt-file") { std::ifstream f(val()); if(!f) throw std::runtime_error("missing prompt file"); a.prompt.assign(std::istreambuf_iterator<char>(f),{}); }
         else if(k=="--te-pack") a.te_pack=val(); else if(k=="--vae") a.vae=val();
         else if(k=="--output") a.output=val(); else if(k=="--ref") a.refs.push_back(val());
@@ -87,7 +90,7 @@ Args parse(int argc,char** argv) {
         else if(k=="--pair-split-tail") { const auto v=val(); if(v=="auto") a.split_tail=kSplitAuto; else { a.split_tail=integer(v); if(a.split_tail>=100) throw std::invalid_argument("--pair-split-tail must be auto or 0..99"); } }
         else if(k=="--pair-staging") { a.pair.staging(val()); staging_explicit=true; }
         else if(k=="--pair-crc") a.pair.crc(val());
-        else if(k=="--pair-kv-fmt") a.pair.kv(val());
+        else if(k=="--pair-kv-fmt") { a.pair.kv(val()); kv_fmt_explicit=true; }
         else if(k=="--pair-fc1") {
             const auto v=val();
             if(v!="plain" && v!="fused") throw std::invalid_argument("--pair-fc1 must be plain or fused");
@@ -102,15 +105,19 @@ Args parse(int argc,char** argv) {
             if (decoder_selected && decoder != a.decoder) throw std::invalid_argument("select one image VAE path");
             a.decoder = decoder;
             decoder_selected = true;
-        } else if(k=="--fast-sparse") a.fast_sparse=true;
+        } else if(k=="--fast-sparse") { a.fast_sparse=true; a.sparse_explicit=true; }
+        else if(k=="--no-fast-sparse") { a.fast_sparse=false; a.sparse_explicit=false; }
         else if(k=="--dump-receipts") a.dump_receipts=true;
         else if(k=="--no-te-cache") a.no_te_cache=true;
         else if(k=="--daemon") a.daemon=true;
-        else if(k=="--dist") a.dist=true; else if(k=="--attn-score-2p15") a.attn_2p15=true;
-        else if(k=="--help") { std::cout<<"strix-h3-image --model MODEL_DIR_OR_FILE [--dit FILE] --prompt TEXT --te-pack TE_PACK [--tokenizer DIR] [--pdd-fused-heads FILE] --width W --height H --seed N [--ref PNG] [--vae FILE] [--output PNG] [--world 2 --rank R --transport usb4gpu|usb4auto|usb4-host] [--parallel auto|sequence|request] [--requests N (same prompt; seed+index)] [--daemon (resident stdin loop: SEED\\tOUTPUT\\tPROMPT)] [--vae-parallel auto|off] [--pair-split-tail auto|PCT (0..99; auto: 20 up to 2048 packed rows, else 30; 0 = one K/V message per block)] [--pair-fc1 plain|fused (default fused)] [--pair-staging copy|coherent (one K/V message)] [--pair-crc inline|deferred] [--pair-timing] [--serial-te] [--serial-vae] [--lazy-prepare] [--dump-receipts] [--no-te-cache] [--dist] [--vae-fp32-host|--vae-fp32-gpu|--fast-vae-fp16] [--fast-sparse] [--attn-score-2p15] [--print-config] [--latent-only] [--decode-latent LATENT.f32]\n"; std::exit(0); }
+        else if(k=="--dist") a.dist=true; else if(k=="--attn-score-2p15") a.attn_2p15=true; else if(k=="--attn-score-2p14") a.attn_2p15=false;
+        else if(k=="--help") { std::cout<<"strix-h3-image --model MODEL_DIR_OR_FILE [--dit FILE] --prompt TEXT --te-pack TE_PACK [--tokenizer DIR] [--pdd-bank raw|fused | --pdd-fused-heads FILE] --width W --height H --seed N [--ref PNG] [--vae FILE] [--output PNG] [--world 2 --rank R --transport usb4gpu|usb4auto|usb4-host] [--parallel auto|sequence|request] [--requests N (same prompt; seed+index)] [--daemon (resident stdin loop: SEED\\tOUTPUT\\tPROMPT)] [--vae-parallel auto|off] [--pair-kv-fmt bf16|i8|i4 (default i8 for world 2 sparse sequence, bf16 otherwise)] [--pair-split-tail auto|PCT (0..99; auto and nonzero require --no-fast-sparse; auto: 20 up to 2048 packed rows, else 30; 0 = one K/V message per block)] [--pair-fc1 plain|fused (default fused)] [--pair-staging copy|coherent (one K/V message)] [--pair-crc inline|deferred] [--pair-timing] [--serial-te] [--serial-vae] [--lazy-prepare] [--dump-receipts] [--no-te-cache] [--dist] [--vae-fp32-host|--vae-fp32-gpu|--fast-vae-fp16] [--fast-sparse (default, set STRIX_H3_SPARSE_HEAD_SPLIT=0 to disable head splitting)] [--no-fast-sparse (dense attention, bf16 pair K/V by default)] [--attn-score-2p15] [--print-config] [--latent-only] [--decode-latent LATENT.f32]\n"; std::exit(0); }
         else throw std::invalid_argument("unknown image option");
     }
     a.work=d::image_work(a.parallel,a.requests,a.seed,a.world,a.rank);
+    if(a.fast_sparse && a.split_tail!=0)
+        throw std::invalid_argument("--pair-split-tail auto or nonzero requires --no-fast-sparse");
+    if(a.work.sequence && a.fast_sparse && !kv_fmt_explicit) a.pair.kv_fmt=d::KvFmt::i8;
     if(!staging_explicit && (!a.work.sequence || (a.split_tail!=kSplitAuto && a.split_tail))) a.pair.coherent=false;
     if(a.pair.coherent && (!a.work.sequence || (a.split_tail!=kSplitAuto && a.split_tail)))
         throw std::invalid_argument("coherent staging requires the sequence pair and --pair-split-tail auto or 0");
@@ -121,8 +128,7 @@ Args parse(int argc,char** argv) {
     if(a.width>16384 || a.height>16384) throw std::invalid_argument("image side exceeds runner memory admission bound");
     (void)b::ImageConfig::layout(1,a.width,a.height);
     if(std::filesystem::path(a.model).extension()==".safetensors") {
-        a.dit=a.model;auto parent=std::filesystem::path(a.model).parent_path();
-        a.model=(parent.filename()=="diffusion_models"?parent.parent_path():parent).string();
+        a.dit=a.model; a.model=b::image_model_root(a.dit);
     }
     if(a.dit.empty()) {
         const std::string base=a.model+"/diffusion_models/minimax_h3_image_pruned_";
@@ -131,7 +137,7 @@ Args parse(int argc,char** argv) {
         a.dit=i8?base+"int8_convrot.safetensors":w4?base+"w4a8.safetensors":a.model+"/transformer";
     }
     if(a.tokenizer.empty()) { const auto* env=strix::envcfg::lookup_unrecorded("H3_TOKENIZER_DIR");a.tokenizer=env?env:a.model+"/tokenizer"; }
-    if(a.pdd.empty() && std::filesystem::exists(a.model+"/pdd_fused_heads.safetensors")) a.pdd=a.model+"/pdd_fused_heads.safetensors";
+    if(!a.inspect && a.decode_latent.empty()) a.pdd.resolve(a.model);
     if(a.vae.empty()) {
         a.vae=a.model+"/vae/minimax_h3_image_vae_fp16.safetensors";
         if(!std::filesystem::exists(a.vae)) a.vae=a.model+"/vae";
@@ -151,7 +157,6 @@ struct ImagePipeline {
     v::ImageVae vae;
 #ifdef STRIX_H3_IMAGE_HIP
     std::unique_ptr<v::GpuDecoder> fast;
-    v::H16 tile_in;
 #endif
     void prepare(const Args& a) {
         if (a.decoder == v::ImageDecoder::fp32_host) {
@@ -165,21 +170,15 @@ struct ImagePipeline {
         throw std::invalid_argument("selected image VAE requires an H3 HIP build");
 #endif
     }
+    v::ImageTilePipeline* pipeline() {
+#ifdef STRIX_H3_IMAGE_HIP
+        if (fast) return fast->image_pipeline();
+#endif
+        return nullptr;
+    }
     v::ImageVae::TileFn tile_fn() {
 #ifdef STRIX_H3_IMAGE_HIP
-        static const bool vae_pipelined = [] {
-            const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_PIPELINED");
-            return raw && raw[0] == '1' && raw[1] == '\0';
-        }();
-        if (fast) return [this, pipelined = vae_pipelined](const auto& pq, int h, int w) {
-            if (pipelined) {
-                tile_in.resize(pq.size());
-                for (std::size_t i = 0; i < pq.size(); ++i) tile_in[i] = v::f2h(pq[i]);
-                const auto p = fast->decode_call(tile_in, 1, h, w);
-                std::vector<float> f(p.size());
-                for (std::size_t i = 0; i < f.size(); ++i) f[i] = v::h2f(p[i]);
-                return f;
-            }
+        if (fast) return [this](const auto& pq, int h, int w) {
             v::H16 x(pq.size());
             for (std::size_t i = 0; i < x.size(); ++i) x[i] = v::f2h(pq[i]);
             const auto p = fast->decode_call(x, 1, h, w);
@@ -235,6 +234,7 @@ std::vector<float> widen(const std::vector<std::uint16_t>& x) {
     std::vector<float> y(x.size());for(std::size_t i=0;i<x.size();++i)y[i]=b::bf(x[i]);return y;
 }
 int run(const Args& a,const b::ImageConfig& cfg) {
+    const bool write_receipts=a.dump_receipts && a.work.writes_output;
     if(a.work.requests.empty()) { std::cout<<"{\"image_rank_idle\":true}\n"; return 0; }
     if(a.te_pack.empty() || (!a.daemon && a.prompt.empty())) throw std::invalid_argument("execution needs --te-pack and --prompt");
     std::string active_prompt = a.prompt;
@@ -247,9 +247,16 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     // input/policy agreement and direct setup still happen after both, before any collective.
     const auto link_opt=d::pair_link_options(a.rank);
     d::PairLinkJob link;
+    const bool digest_vae=!a.refs.empty() || !a.latent_only;
+    std::future<strix::h3::Timed<d::ImageDigest>> dit_digest_job,pdd_digest_job,vae_digest_job;
     if(a.work.sequence) {
         if(a.split_tail) d::prepare_split_chunks();
         link=d::start_pair_link(link_opt);
+        // Overlap SHA-256 of checkpoint assets with each other, reference VAE, TE, DiT residency and pair link.
+        dit_digest_job=strix::h3::start_alongside([path=a.dit] { return d::image_asset_digest(path); });
+        pdd_digest_job=strix::h3::start_alongside([path=a.pdd.sidecar] { return d::image_asset_digest(path); });
+        if(digest_vae)
+            vae_digest_job=strix::h3::start_alongside([path=a.vae] { return d::image_asset_digest(path); });
     }
     std::vector<Pixels> refs; std::vector<b::RefBlock> shapes;
     for(const auto& file:a.refs) { refs.push_back(read_png(file)); const auto& p=refs.back();shapes.push_back({b::RefBlock::image,1,unsigned(p.h/16),unsigned(p.w/16),0}); }
@@ -292,6 +299,10 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         }
         key_in += '|';
         key_in += te::TextEncoder::requested_identity();
+        if (!a.refs.empty()) {
+            key_in += '|';
+            key_in += te::VisionTower::requested_identity();
+        }
         key_in += '|';
         const auto tok_json = std::filesystem::path(a.tokenizer) / "tokenizer.json";
         if (std::filesystem::exists(tok_json)) key_in += strix::core::sha256_file_hex(tok_json.string());
@@ -409,34 +420,31 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     std::cout<<"{\"image_checkpoint\":\""<<b::image_operand_identity(st)<<"\",\"timestep\":\""
              <<(st.find("adaln_t_table")?"checkpoint-curve-finite":"raw-mlp-finite")<<"\"}\n";
     auto g=b::load_global(st,b::ImageConfig::weights_policy(st));
-    if(!a.pdd.empty()) { b::SafeTensors pdd(a.pdd); b::load_image_pdd(g,pdd,cfg); }
-    else {
-        if(g.pdd_steps!=6) throw std::invalid_argument("image: checkpoint needs six complete heads or --pdd-fused-heads FILE");
-        // Detect raw PDD offset bank (base head[0] + small residual delta heads[1..5]) and fuse in place.
-        const std::size_t out=b::kVideoPatch, k=g.video_out.k, slice=out*k;
-        double sum0=0.0, sum_rest=0.0;
-        for(std::size_t j=0;j<slice;++j) sum0+=double(g.video_out.w[j])*g.video_out.w[j];
-        for(std::size_t i=1;i<6;++i) for(std::size_t j=0;j<slice;++j) { const double v=g.video_out.w[i*slice+j]; sum_rest+=v*v; }
-        const double rms0=std::sqrt(sum0/double(slice)), rms_rest=std::sqrt(sum_rest/double(5*slice));
-        if(rms0>0.0 && rms_rest<0.15*rms0) {
-            for(std::size_t i=1;i<6;++i) {
-                for(std::size_t j=0;j<slice;++j) g.video_out.w[i*slice+j]+=g.video_out.w[j];
-                for(std::size_t j=0;j<out;++j) g.video_out.b[i*out+j]+=g.video_out.b[j];
-            }
-            std::cout<<"{\"image_pdd\":\"fused-raw-offset-bank\",\"rms0\":"<<rms0<<",\"rms_rest\":"<<rms_rest<<"}\n";
-        }
-        g.pdd_fused=true;
-    }
+    a.pdd.apply(g, cfg, std::cout);
     b::ImageBlockSource source(st,g,cfg);
     std::unique_ptr<d::DeviceModel> early_model;
     std::unique_ptr<b::DeviceForward> forward_owner;  // single node: driver and resident linear weights
     std::unique_ptr<b::GemmDeviceLinear> linear_owner;
+    const bool fuse_residual_requested = strix::envcfg::h3_fuse_residual();
+    const bool fuse_residual = !(a.work.sequence || a.dist) && fuse_residual_requested;
+    const char* fuse_residual_reason =
+        !fuse_residual_requested ? nullptr
+        : a.dist                 ? "--dist"
+        : a.work.sequence        ? "sequence"
+                                 : nullptr;
+    std::cout << "{\"fuse_residual\":" << (fuse_residual ? "true" : "false");
+    if (fuse_residual_reason)
+        std::cout << ",\"fuse_residual_reason\":\"" << fuse_residual_reason << "\"";
+    std::cout << "}\n";
+    auto make_linear = [fuse_residual](std::uint32_t rows) {
+        return std::make_unique<b::GemmDeviceLinear>(rows, true, fuse_residual);
+    };
     if(te_alongside) {
         const auto residency_start=std::chrono::steady_clock::now();
         if(a.work.sequence) early_model=std::make_unique<d::DeviceModel>(g,source,50,!a.pair_fc1_fused);
         else {
             forward_owner=std::make_unique<b::DeviceForward>(g);
-            linear_owner=std::make_unique<b::GemmDeviceLinear>(0); // rows set once the text length is known
+            linear_owner=make_linear(0); // rows set once the text length is known
             forward_owner->prepare(source,*linear_owner);
         }
         stage("dit_residency_alongside_te",residency_start);
@@ -470,6 +478,58 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     }();
     const std::uint64_t kv_setup_word = static_cast<std::uint64_t>(a.pair.kv_fmt) |
         (allow_i4_split ? (1ULL << 8) : 0ULL) | (allow_i4_prune ? (1ULL << 9) : 0ULL);
+    const bool prune_sparse_kv=a.work.sequence && a.fast_sparse &&
+        (a.pair.kv_fmt==d::KvFmt::bf16 || (allow_i4_prune && a.pair.kv_fmt==d::KvFmt::i4));
+    strix::h3::levers::sparse::Params sp_params;
+    sp_params.tau=0.75F; sp_params.dense_calls=1U; sp_params.dense_layers=2U;
+    sp_params.dense_layer_mask=strix::h3::levers::sparse::layer_mask("39-42");
+    d::PairLink paired;
+    d::ImageExecution execution{};
+    auto control=[&](std::span<const std::byte> out,std::span<std::byte> in) {
+        if(comm) comm->exchange_host(out,in,
+            strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control),0x48U,control_sequence++});
+        else paired.transport->exchange(out,in);
+    };
+    if(a.work.sequence) {
+        const auto digest_start=std::chrono::steady_clock::now();
+        const auto dit_digest=dit_digest_job.get();
+        const auto pdd_digest=pdd_digest_job.get();
+        const auto vae_digest=vae_digest_job.valid()?vae_digest_job.get():strix::h3::Timed<d::ImageDigest>{};
+        execution={{},a.daemon,a.fast_sparse,prune_sparse_kv,a.dump_receipts,a.split_tail,kv_setup_word,
+            hash(cfg.sigmas),0,dit_digest.value,pdd_digest.value,vae_digest.value};
+        stage("asset_digest_wait",digest_start);
+        const auto link_start=std::chrono::steady_clock::now();
+        paired=std::move(link.get().value);
+        stage("pair_link_wait",link_start);
+        // Match the old pair preamble size so older peers fail before a daemon reads stdin.
+        d::image_agree(std::array<std::uint64_t,10>{d::ImageExecution::version,a.daemon,a.sparse_explicit},control);
+        d::image_agree(execution.words({a.width,a.height,a.requests}),control);
+    }
+    auto fused_mask=[](const d::DeviceModel& model) {
+        std::uint64_t mask=0;
+        for(std::uint32_t i=0;i<model.num_blocks();++i)
+            if(model.fc1_fused(i)) mask|=std::uint64_t{1}<<i;
+        return mask;
+    };
+    auto open_sequence=[&](const auto& layout,d::Split split,std::uint32_t tail,
+                           std::uint32_t seed,std::uint64_t fused_blocks) {
+        execution.split=split;
+        execution.split_tail=tail;
+        execution.fused_blocks=fused_blocks;
+        const auto setup=execution.words({a.width,a.height,seed,hash(text),hash(conditions),
+            std::uint64_t(a.decoder),a.attn_2p15,a.requests,a.vae_parallel,a.latent_only,hash(g.inv_freq),
+            hash(g.video_out.w),hash(g.video_out.b),hash(layout.position_ids),hash(tags),
+            a.transport!="usb4-host",sizeof(float),a.pair_fc1_fused,a.pair_timing,a.pair.coherent,
+            sp_params.dense_calls,sp_params.dense_layers,sp_params.dense_layer_mask,std::bit_cast<std::uint32_t>(sp_params.tau)});
+        const auto ty=v::split_tiles(int(a.height)),tx=v::split_tiles(int(a.width));
+        std::vector<std::size_t> sizes;
+        for(auto h:ty.len) for(auto w:tx.len) sizes.push_back(std::size_t(3)*std::size_t(h)*std::size_t(w));
+        const auto vae_bytes=d::ImageTileExchange(sizes).elements()*sizeof(float);
+        std::string receipt;
+        comm=d::open_pair(paired,link_opt,strix::dist::Group{a.rank,2,0x483349U,0x4833494d47ULL},
+            std::max({split.message_bytes(),vae_bytes,std::size_t(1024)}),a.transport!="usb4-host",a.pair,setup,receipt);
+        std::cerr<<"image transport: "<<receipt<<"\nimage effective transport: "<<comm->transport_name()<<'\n';
+    };
     auto json_escape = [](const std::string& in) {
         std::string out;
         out.reserve(in.size());
@@ -505,7 +565,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         if(a.work.sequence && a.vae_parallel) dispatch=[&](const auto& sizes,const auto& eval) {
             const d::ImageTileExchange layout(sizes);
             std::vector<std::vector<float>> tiles(sizes.size());
-            for(auto i=layout.first(a.rank);i<layout.last(a.rank);++i) tiles[i]=eval(i);
+            for(auto i=layout.first(a.rank);i<layout.last(a.rank);++i) tiles[i]=eval.pull(i,layout.last(a.rank));
             const auto mine=layout.pack(a.rank,tiles); std::vector<float> peer(mine.size());
             comm->exchange_host(std::as_bytes(std::span(mine)),std::as_writable_bytes(std::span(peer)),
                 strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::raw_slots),0x56U,control_sequence++});
@@ -518,18 +578,15 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         run_options.hashes=false;
         run_options.score_bound=a.attn_2p15?d::kScoreBoundExtended:d::kScoreBound;
         run_options.timing=a.work.sequence && a.pair_timing;
-        run_options.prune_sparse_kv=a.work.sequence && a.fast_sparse && (a.pair.kv_fmt==d::KvFmt::bf16 || (allow_i4_prune && a.pair.kv_fmt==d::KvFmt::i4));
+        run_options.prune_sparse_kv=prune_sparse_kv;
         if(a.work.sequence || a.dist) {
             model=early_model?std::move(early_model):std::make_unique<d::DeviceModel>(g,source,50,!a.pair_fc1_fused);
             if(a.fast_sparse) {
                 dist_accel=std::make_unique<d::DistAccel>(nullptr,false);
-                strix::h3::levers::sparse::Params sp_params;
-                sp_params.tau=0.75F; sp_params.dense_calls=1U; sp_params.dense_layers=2U;
-                sp_params.dense_layer_mask=strix::h3::levers::sparse::layer_mask("39-42");
                 dist_accel->set_sparse(sp_params);
             }
         } else if(a.eager_prepare) {
-            if(!linear_owner) linear_owner=std::make_unique<b::GemmDeviceLinear>(base_L.seq_len);
+            if(!linear_owner) linear_owner=make_linear(base_L.seq_len);
             forward.prepare(source,*linear_owner);
         }
         d::ForwardTables tables;
@@ -537,7 +594,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
                  <<",\"width\":"<<a.width<<",\"height\":"<<a.height<<"}"<<std::endl;
         std::string line;
         std::uint64_t req_idx=0;
-        while(std::getline(std::cin,line)) {
+        while(a.work.sequence ? d::image_command(std::cin,line,a.rank,control) : bool(std::getline(std::cin,line))) {
             if(!line.empty() && line.back()=='\r') line.pop_back();
             if(line.empty()) continue;
             if(line=="QUIT") break;
@@ -563,37 +620,22 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             run_te();
             const auto text_len=static_cast<std::uint32_t>(text.size()/5120);
             const auto L=b::ImageConfig::layout(text_len,a.width,a.height,shapes);
+            const bool rows_ok=a.work.sequence ? d::image_rows_match(L.seq_len,resident_seq_len,control)
+                                               : !rank || L.seq_len==resident_seq_len;
+            if(!rows_ok) {
+                std::cout<<"{\"image_daemon_error\":\"seq_len_mismatch\",\"expected\":"<<resident_seq_len<<",\"got\":"<<L.seq_len<<"}"<<std::endl;
+                continue;
+            }
             run_options.pair_split_tail_pct=a.work.sequence?split_tail_for(a.split_tail,L.seq_len):0U;
             if(a.work.sequence || a.dist) {
                 if(!rank) {
                     resident_seq_len=L.seq_len;
-                    const auto split=a.fast_sparse ? d::Split::sparse(L.seq_len) : d::Split::of(L.seq_len);
-                    if(a.work.sequence) {
-                        const auto link_start=std::chrono::steady_clock::now();
-                        auto paired=std::move(link.get().value);
-                        stage("pair_link_wait",link_start);
-                        const std::array<std::uint64_t,24> setup={0x4833495331370004ULL,run_options.pair_split_tail_pct,a.width,a.height,0,L.seq_len,
-                            hash(text),hash(conditions),hash(cfg.sigmas),std::uint64_t(a.decoder),std::uint64_t(a.attn_2p15),
-                            1,std::uint64_t(a.vae_parallel),std::uint64_t(a.latent_only),hash(g.inv_freq),
-                            hash(g.video_out.w),hash(g.video_out.b),hash(L.position_ids),hash(tags),
-                            std::uint64_t(a.transport!="usb4-host"),sizeof(float),std::uint64_t(a.pair_fc1_fused),0ULL,
-                            kv_setup_word};
-                        const auto ty=v::split_tiles(int(a.height)),tx=v::split_tiles(int(a.width));
-                        std::vector<std::size_t> sizes;
-                        for(auto hh:ty.len) for(auto ww:tx.len) sizes.push_back(std::size_t(3)*std::size_t(hh)*std::size_t(ww));
-                        const auto vae_bytes=d::ImageTileExchange(sizes).elements()*sizeof(float);
-                        std::string receipt;
-                        comm=d::open_pair(paired,link_opt,strix::dist::Group{a.rank,2,0x483349U,0x4833494d47ULL},
-                            std::max({split.message_bytes(),vae_bytes,std::size_t(1024)}),a.transport!="usb4-host",a.pair,setup,receipt);
-                        std::cerr<<"image daemon transport: "<<receipt<<"\nimage effective transport: "<<comm->transport_name()<<'\n';
-                    }
+                    const auto split=d::image_split(L.seq_len,a.fast_sparse,a.sparse_explicit);
+                    if(a.work.sequence) open_sequence(L,split,run_options.pair_split_tail_pct,req_seed,fused_mask(*model));
                     rank=std::make_unique<d::DeviceDistRank>(*model,split,d::Role{a.work.sequence?a.rank:0U,a.work.sequence?2U:1U,false},comm.get());
-                } else if(L.seq_len!=resident_seq_len) {
-                    std::cout<<"{\"image_daemon_error\":\"seq_len_mismatch\",\"expected\":"<<resident_seq_len<<",\"got\":"<<L.seq_len<<"}"<<std::endl;
-                    continue;
                 }
             } else {
-                if(!linear_owner) linear_owner=std::make_unique<b::GemmDeviceLinear>(L.seq_len);
+                if(!linear_owner) linear_owner=make_linear(L.seq_len);
                 else linear_owner->set_max_rows(L.seq_len);
             }
             text=forward.refine_text(text.data(),text_len,attention);
@@ -602,11 +644,13 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             b::StreamInputs input; input.T=1; input.H=a.height/16; input.W=a.width/16; input.text=text; input.cond_video=conditions;
             b::TorchCpuGenerator rng(req_seed);
             const auto noise=rng.randn(std::size_t(24)*input.H*input.W);
-            agree(std::array<std::uint64_t,5>{req_idx,req_seed,hash(noise),hash(text),hash(tags)},0x4AU);
-            const auto result=b::sample_image(cfg,noise,[&](const b::AvState& x,float sigma) {
-                input.video_x=narrow(x.video);
+            agree(std::array<std::uint64_t,6>{req_idx,req_seed,hash(noise),hash(text),hash(tags),hash(L.position_ids)},0x4AU);
+            const bool resident=!rank && !a.dump_receipts && conditions.empty() && strix::envcfg::h3_device_euler();
+            const auto result=b::sample_image_steps(cfg,noise,input,resident,
+                [&](const b::AvState& x,float sigma,b::ImageEulerStep* euler) {
+                if(!euler) input.video_x=narrow(x.video);
                 const auto plan=b::ForwardPlan::build(L,sigma,tags,b::ImageConfig::plan_policy());
-                const b::PddContext pc{cfg.sigmas,sigma,1,1}; b::StreamOutputs out;
+                const b::PddContext pc{cfg.sigmas,sigma,1,1,euler}; b::StreamOutputs out;
                 if(rank) {
                     tables.update(g,L,plan);
                     auto f=rank->forward(L,plan,input,tables,50,run_options,dist_accel.get(),&pc);
@@ -618,9 +662,9 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             });
             agree(std::array<std::uint64_t,2>{req_idx,hash(result.video)},0x4CU);
             if(!a.latent_only) {
-                const auto pixels=image->vae.decode(result.video,int(a.height),int(a.width),fn,dispatch);
+                const auto pixels=image->vae.decode(result.video,int(a.height),int(a.width),fn,dispatch,image->pipeline());
                 agree(std::array<std::uint64_t,2>{req_idx,hash(pixels)},0x4DU);
-                if(a.rank==0) {
+                if(a.work.writes_output) {
                     std::vector<std::uint8_t> rgb(pixels.size()); const auto plane=std::size_t(a.height)*a.width;
                     for(std::size_t i=0;i<rgb.size();++i) rgb[i]=static_cast<std::uint8_t>(std::clamp(std::nearbyint(pixels[(i%3)*plane+i/3]*255),0.0F,255.0F));
                     strix::h3::io::write_png(req_output,rgb.data(),int(a.width),int(a.height));
@@ -653,53 +697,25 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         if(a.attn_2p15) forward.set_attn_score_limit(b::kAttnScoreLimitExtended);
         text=forward.refine_text(text.data(),text_len,attention);
         std::unique_ptr<b::SparseAccel> sparse;
-        if(a.fast_sparse) { sparse=std::make_unique<b::SparseAccel>(0.75F,1,2,"39-42"); b::AccelOptions opt; opt.sparse=sparse.get();forward.set_accel(opt);forward.reset_accel_run(); }
+        if(a.fast_sparse) { sparse=std::make_unique<b::SparseAccel>(0.75F,1,2,"39-42"); b::AccelOptions opt; opt.sparse=sparse.get();forward.set_accel(opt); }
         // fused fc1+SwiGLU where the operand allows (int8_convrot), else fc1+K5
-        if(linear_owner) linear_owner->set_max_rows(L.seq_len); else linear_owner=std::make_unique<b::GemmDeviceLinear>(L.seq_len);
+        if(linear_owner) linear_owner->set_max_rows(L.seq_len); else linear_owner=make_linear(L.seq_len);
         auto& linear=*linear_owner;
         std::unique_ptr<d::DeviceModel> model;
         std::unique_ptr<d::DeviceDistRank> rank;
         std::unique_ptr<d::DistAccel> dist_accel;
         const auto prepare_start=std::chrono::steady_clock::now();
         if(a.work.sequence || a.dist) {
-            const auto split=a.fast_sparse ? d::Split::sparse(L.seq_len) : d::Split::of(L.seq_len);
+            const auto split=d::image_split(L.seq_len,a.fast_sparse,a.sparse_explicit);
             if(a.fast_sparse) {
                 dist_accel=std::make_unique<d::DistAccel>(nullptr,false);
-                strix::h3::levers::sparse::Params sp_params;
-                sp_params.tau=0.75F; sp_params.dense_calls=1U; sp_params.dense_layers=2U;
-                sp_params.dense_layer_mask=strix::h3::levers::sparse::layer_mask("39-42");
                 dist_accel->set_sparse(sp_params);
             }
             // Residency before the pair agreement (the pairing itself started at entry, on its own thread).
             model=early_model?std::move(early_model):std::make_unique<d::DeviceModel>(g,source,50,!a.pair_fc1_fused);
-            std::uint64_t fused_blocks=0;
-            for(std::uint32_t i=0;i<model->num_blocks();++i)
-                if(model->fc1_fused(i)) fused_blocks|=std::uint64_t{1}<<i;
+            const auto fused_blocks=fused_mask(*model);
             std::cerr<<"image pair fc1 requested "<<(a.pair_fc1_fused?"fused":"plain")<<", fused block mask "<<fused_blocks<<'\n';
-            if(a.work.sequence) {
-                const auto link_start=std::chrono::steady_clock::now();
-                auto paired=std::move(link.get().value);
-                stage("pair_link_wait",link_start);
-                // Agree BEFORE direct setup or size-dependent collectives. usb4auto is the
-                // GPU-preferred alias; usb4-host is an explicit diagnostic off switch.
-                const std::array<std::uint64_t,24> setup={0x4833495331370004ULL,split_tail,a.width,a.height,a.seed,L.seq_len,
-                    hash(text),hash(conditions),hash(cfg.sigmas),std::uint64_t(a.decoder),std::uint64_t(a.attn_2p15),
-                    a.requests,std::uint64_t(a.vae_parallel),std::uint64_t(a.latent_only),hash(g.inv_freq),
-                    hash(g.video_out.w),hash(g.video_out.b),hash(L.position_ids),hash(tags),
-                    std::uint64_t(a.transport!="usb4-host"),sizeof(float),std::uint64_t(a.pair_fc1_fused),fused_blocks,
-                    kv_setup_word};
-                const auto ty=v::split_tiles(int(a.height)),tx=v::split_tiles(int(a.width));
-                std::vector<std::size_t> sizes;
-                for(auto h:ty.len) for(auto w:tx.len) sizes.push_back(std::size_t(3)*std::size_t(h)*std::size_t(w));
-                const auto vae_bytes=d::ImageTileExchange(sizes).elements()*sizeof(float);
-                std::string receipt;
-                comm=d::open_pair(paired,link_opt,strix::dist::Group{a.rank,2,0x483349U,0x4833494d47ULL},
-                    std::max({split.message_bytes(),vae_bytes,std::size_t(1024)}),a.transport!="usb4-host",a.pair,setup,receipt);
-                std::cerr<<"image transport: "<<receipt<<"\nimage effective transport: "<<comm->transport_name()<<'\n';
-                agree(std::array<std::uint64_t,17>{a.width,a.height,a.seed,L.seq_len,hash(text),hash(conditions),hash(cfg.sigmas),
-                    std::uint64_t(a.decoder),std::uint64_t(a.attn_2p15),a.requests,std::uint64_t(a.vae_parallel),std::uint64_t(a.latent_only),
-                    hash(g.inv_freq),hash(g.video_out.w),hash(g.video_out.b),hash(L.position_ids),hash(tags)},0x49U);
-            }
+            if(a.work.sequence) open_sequence(L,split,split_tail,a.seed,fused_blocks);
             rank=std::make_unique<d::DeviceDistRank>(*model,split,d::Role{a.work.sequence?a.rank:0U,a.work.sequence?2U:1U,false},comm.get());
         } else if(a.eager_prepare) {
             forward.prepare(source,linear); // no-op for blocks already made resident alongside the TE
@@ -713,7 +729,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         run_options.score_bound=a.attn_2p15?d::kScoreBoundExtended:d::kScoreBound;
         run_options.pair_split_tail_pct=a.work.sequence?split_tail:0U; // handshaken in the pair setup above
         run_options.timing=a.work.sequence && a.pair_timing;
-        run_options.prune_sparse_kv=a.work.sequence && a.fast_sparse && (a.pair.kv_fmt==d::KvFmt::bf16 || (allow_i4_prune && a.pair.kv_fmt==d::KvFmt::i4));
+        run_options.prune_sparse_kv=prune_sparse_kv;
         b::StreamInputs input;input.T=1;input.H=a.height/16;input.W=a.width/16;input.text=text;input.cond_video=conditions;
         std::cout<<"{\"image_parallel\":\""<<(a.work.sequence?"sequence":"request")<<"\",\"rank\":"<<a.rank
                  <<",\"packed_tokens\":"<<L.seq_len<<",\"local_requests\":"<<a.work.requests.size()<<"}\n";
@@ -725,13 +741,15 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             b::TorchCpuGenerator rng(a.seed+request);
             const auto noise=rng.randn(std::size_t(24)*input.H*input.W);
             agree(std::array<std::uint64_t,2>{request,hash(noise)},0x4AU); // also wake the link before embedding/QKV
-            if(a.dump_receipts) write_f32(output+".noise.f32",noise);
+            if(write_receipts) write_f32(output+".noise.f32",noise);
             int step=0;
-            const auto result=b::sample_image(cfg,noise,[&](const b::AvState& x,float sigma) {
-                const auto begin=std::chrono::steady_clock::now();input.video_x=narrow(x.video);
-                if(a.dump_receipts) write_f32(output+".state"+std::to_string(step)+".f32",x.video);
+            const bool resident=!rank && !a.dump_receipts && conditions.empty() && strix::envcfg::h3_device_euler();
+            const auto result=b::sample_image_steps(cfg,noise,input,resident,
+                [&](const b::AvState& x,float sigma,b::ImageEulerStep* euler) {
+                const auto begin=std::chrono::steady_clock::now();if(!euler) input.video_x=narrow(x.video);
+                if(write_receipts) write_f32(output+".state"+std::to_string(step)+".f32",x.video);
                 const auto plan=b::ForwardPlan::build(L,sigma,tags,b::ImageConfig::plan_policy());
-                const b::PddContext pc{cfg.sigmas,sigma,1,1};b::StreamOutputs out;
+                const b::PddContext pc{cfg.sigmas,sigma,1,1,euler};b::StreamOutputs out;
                 if(rank) {
                     tables.update(g,L,plan);
                     auto f=rank->forward(L,plan,input,tables,50,run_options,dist_accel.get(),&pc);
@@ -748,15 +766,18 @@ int run(const Args& a,const b::ImageConfig& cfg) {
                 const auto velocity=widen(out.video_neg_v);
                 if(a.dump_receipts) {
                     agree(std::array<std::uint64_t,4>{request,std::uint64_t(step),hash(x.video),hash(velocity)},0x4BU);
-                    write_f32(output+".step"+std::to_string(step)+".f32",velocity);
+                    if(write_receipts) write_f32(output+".step"+std::to_string(step)+".f32",velocity);
                 }
-                std::cout<<"{\"image_step\":"<<step<<",\"request\":"<<request<<",\"rank\":"<<a.rank<<",\"sigma\":"<<sigma
-                         <<",\"state_hash\":"<<hash(x.video)<<",\"velocity_hash\":"<<hash(velocity)
-                         <<",\"seconds\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count()<<"}\n";
+                std::cout<<"{\"image_step\":"<<step<<",\"request\":"<<request<<",\"rank\":"<<a.rank<<",\"sigma\":"<<sigma;
+                if(euler) std::cout<<",\"device_euler\":true";
+                else std::cout<<",\"state_hash\":"<<hash(x.video)<<",\"velocity_hash\":"<<hash(velocity);
+                std::cout<<",\"seconds\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count()<<"}\n";
                 ++step;return b::AvState{velocity,{}};
             });
             agree(std::array<std::uint64_t,2>{request,hash(result.video)},0x4CU);
-            if(a.dump_receipts) write_f32(output+".latent.f32",result.video);
+            if(!rank && strix::envcfg::h3_device_euler())
+                std::cout<<"{\"device_euler\":"<<(resident?"true":"false")<<",\"latent_hash\":"<<hash(result.video)<<"}\n";
+            if(write_receipts) write_f32(output+".latent.f32",result.video);
             if(!a.latent_only) latents.push_back(result.video);
         }
     }
@@ -775,7 +796,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     if(comm && a.vae_parallel) dispatch=[&](const auto& sizes,const auto& eval) {
         const d::ImageTileExchange layout(sizes);
         std::vector<std::vector<float>> tiles(sizes.size());
-        for(auto i=layout.first(a.rank);i<layout.last(a.rank);++i) tiles[i]=eval(i);
+        for(auto i=layout.first(a.rank);i<layout.last(a.rank);++i) tiles[i]=eval.pull(i,layout.last(a.rank));
         const auto mine=layout.pack(a.rank,tiles);std::vector<float> peer(mine.size());
         comm->exchange_host(std::as_bytes(std::span(mine)),std::as_writable_bytes(std::span(peer)),
             strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::raw_slots),0x56U,control_sequence++});
@@ -783,10 +804,10 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     };
     for(std::size_t j=0;j<latents.size();++j) {
         const auto request=a.work.requests[j];const auto output=request_output(a,request);
-        const auto pixels=vae.decode(latents[j],int(a.height),int(a.width),fn,dispatch);
+        const auto pixels=vae.decode(latents[j],int(a.height),int(a.width),fn,dispatch,image->pipeline());
         agree(std::array<std::uint64_t,2>{request,hash(pixels)},0x4DU);
-        if(a.dump_receipts) write_f32(output+".rgb.f32",pixels);
-        if(a.rank==0) {
+        if(write_receipts) write_f32(output+".rgb.f32",pixels);
+        if(a.work.writes_output) {
             std::vector<std::uint8_t> rgb(pixels.size());const auto plane=std::size_t(a.height)*a.width;
             for(std::size_t i=0;i<rgb.size();++i) rgb[i]=static_cast<std::uint8_t>(std::clamp(std::nearbyint(pixels[(i%3)*plane+i/3]*255),0.0F,255.0F));
             strix::h3::io::write_png(output,rgb.data(),int(a.width),int(a.height));
@@ -812,6 +833,7 @@ int main(int argc,char** argv) try {
                  <<",\"reference_count\":"<<a.refs.size()<<",\"packed_tokens\":null,\"steps\":6,\"cfg\":false,\"world\":"<<a.world
                  <<",\"rank\":"<<a.rank<<",\"requests\":"<<a.requests<<",\"local_requests\":"<<a.work.requests.size()
                  <<",\"parallel\":\""<<(a.work.sequence?"sequence":"request")<<"\",\"eager_prepare\":"<<(a.eager_prepare || a.work.sequence || a.dist?"true":"false")
+                 <<",\"pair_kv_fmt\":\""<<(a.pair.kv_fmt==d::KvFmt::bf16?"bf16":a.pair.kv_fmt==d::KvFmt::i8?"i8":"i4")<<"\""
                  <<",\"pair_staging\":\""<<(a.work.sequence?(a.pair.coherent?"coherent":"copy"):"none")<<"\""
                  <<",\"pair_crc_requested\":\""<<(a.pair.defer_crc?"deferred-if-verified":"inline")<<"\""
                  <<",\"host_chunk_bytes\":"<<(a.work.sequence?d::host_chunk_bytes(a.split_tail!=0):0U)
@@ -830,7 +852,7 @@ int main(int argc,char** argv) try {
         const auto t0=std::chrono::steady_clock::now();
         ImagePipeline image(a.vae);
         image.prepare(a);
-        const auto pixels = image.vae.decode(z, int(a.height), int(a.width), image.tile_fn());
+        const auto pixels = image.vae.decode(z, int(a.height), int(a.width), image.tile_fn(), {}, image.pipeline());
         if(a.dump_receipts) write_f32(a.output+".rgb.f32",pixels);
         std::vector<std::uint8_t> rgb(pixels.size());const auto plane=std::size_t(a.height)*a.width;
         for(std::size_t i=0;i<rgb.size();++i) rgb[i]=static_cast<std::uint8_t>(std::clamp(std::nearbyint(pixels[(i%3)*plane+i/3]*255),0.0F,255.0F));

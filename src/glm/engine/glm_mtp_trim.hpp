@@ -43,11 +43,16 @@ inline constexpr bool kCacheIndexQuery = false;
 constexpr unsigned index_projection_jobs(bool query) { return query ? 3U : 2U; }
 
 // The switch's value form: on unless exactly "0" (unset, empty and any other text keep the default trimmed pass).
-inline bool requested_from(const char* raw) { return ::strix::envcfg::parse_flag(raw, true, ::strix::EnvFlagMatch::exact); }
+inline bool requested_from(const char* raw) { return !::strix::detail::env_flag_matches(raw, "0", ::strix::EnvFlagMatch::exact); }
 
 // Process-wide request (read once).
 inline bool requested() {
-    static const bool on = ::strix::envcfg::flag("STRIX_GLM_PF_MTP_TRIM", true, ::strix::EnvFlagMatch::exact);
+    static const bool on = [] {
+        const char* raw = ::strix::envcfg::lookup_unrecorded("STRIX_GLM_PF_MTP_TRIM");
+        const bool enabled = requested_from(raw);
+        ::strix::envcfg::record("STRIX_GLM_PF_MTP_TRIM", raw, enabled ? "1" : "0");
+        return enabled;
+    }();
     return on;
 }
 

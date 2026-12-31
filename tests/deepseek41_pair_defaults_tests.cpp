@@ -1,6 +1,7 @@
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
+#include "strix/ds41_engram_tp.hpp"
 #include "strix/ds41_checkpoint_revision.hpp"
 #include "strix/ds41_decode_xport.hpp"
 #include "strix/ds41_rot_lut_routes.hpp"
@@ -764,8 +765,8 @@ void test_d1_request_profile() {
                     check(regular.find("d1_prefill")->value == (expect_d1 && n >= 4096U ? "1" : "0"),
                           "ordinary routed overlay keeps D1 prompt floor and EXACT bypass");
                 }
-                for (const auto n : {2047U, 2048U, 2900U, 6000U, 8127U, 8193U, 11900U, 12288U, 12289U}) {
-                    const bool active = expect_d1 && n >= 2048U && n <= 12288U;
+                for (const auto n : {1023U, 1024U, 2047U, 2048U, 2900U, 6000U, 8127U, 8193U, 11900U, 12288U, 12289U}) {
+                    const bool active = expect_d1 && n >= 1024U && n <= 12288U;
                     const auto r = pd::resolve_prefill_profile(*bench.profile, overlay, n, 1U, device, true);
                     check(r && !r->json().empty() && r->find("d1_prefill")->value == (active || (expect_d1 && n >= 4096U) ? "1" : "0") &&
                               r->find("decoder_replay")->value == (active ? "512" : "0") &&
@@ -774,9 +775,31 @@ void test_d1_request_profile() {
                     check(resolve(n, overlay).find("decoder_replay")->value == "0",
                           "routed replay outside the band needs explicit opt-in");
                 }
-                const auto plain = pd::resolve_prefill_profile(*bench.profile, measured, 2900U, 1U, device, true);
-                check(plain && plain->find("d1_prefill")->value == "0" && plain->find("decoder_replay")->value == "0",
-                      "pending trial does not extend plain D1");
+                auto solo = measured;
+                solo.world = 1U;
+                solo.tp_attention = false;
+                solo.max_positions = 32768U;
+                for (const auto n : {1023U, 1024U, 2048U, 4095U, 4096U, 8127U, 8128U, 8192U, 8193U}) {
+                    const auto pair = pd::resolve_prefill_profile(*bench.profile, measured, n, 1U, device, true);
+                    if (n <= 8127U) {
+                        const bool on = expect_d1 && n >= 1024U;
+                        check(pair && pair->find("d1_prefill")->value == (on ? "1" : "0") &&
+                              pair->find("decoder_replay")->value == (on ? "512" : "0") &&
+                              (!on || pair->find("decoder_replay")->status == pr::Status::unqualified) &&
+                              (!on || n >= 4096U || pair->find("d1_prefill")->status == pr::Status::unqualified),
+                              "pending pair short D1 and replay");
+                    }
+                    const auto single = pd::resolve_prefill_profile(*bench.profile, solo, n, 1U, device, true);
+                    const bool active = expect_d1 && n >= 1024U && n <= 8192U;
+                    check(!pd::resolve_prefill_profile(*startup.profile, solo, n, 1U, device, true) &&
+                          single.has_value() == active && (!active ||
+                          (single->find("d1_prefill")->value == "1" && single->find("decoder_replay")->value == "512" &&
+                           single->find("d1_prefill")->status == pr::Status::unqualified &&
+                           single->find("decoder_replay")->status == pr::Status::unqualified)),
+                          "single pending only, never inherits pair evidence");
+                }
+                check(!pd::resolve_prefill_profile(*bench.profile, solo, 2048U, 2U, device, true),
+                      "single trial excludes multiple lanes");
             }
             // The R512 timing floor is 8,128 and TURBO nests FAST. D1 runs without replay on either side.
             const auto expect_replay = [&](std::uint64_t prompt) -> std::string_view {
@@ -1122,17 +1145,17 @@ void test_profile() {
         check(threw, "duplicate --profile is an argument error");
     }
     {
-        // The serve entry's implicit preset (Effective): no word resolves as '--profile fast'; an explicit word and
+        // The serve entry's implicit preset (Effective): no word resolves as '--profile turbo'; an explicit word and
         // the baseline switch keep their tier.
         const World w;
         const std::vector<std::string> plain{MODEL, "--rank", "0", "--transport", "usb4auto"};
-        auto fast_args = plain;
-        fast_args.insert(fast_args.end(), {"--profile", "fast"});
+        auto turbo_args = plain;
+        turbo_args.insert(turbo_args.end(), {"--profile", "turbo"});
         const auto implicit = w.run(pd::App::serve, plain, {}, pd::kImplicitServeProfile);
-        const auto fast = w.run(pd::App::serve, fast_args);
-        check(implicit.profile->profile == pr::Name::fast && implicit.profile->fingerprint() == fast.profile->fingerprint() &&
-                  implicit.args == fast.args && implicit.set_env == fast.set_env,
-              "serve: no --profile resolves the FAST preset");
+        const auto turbo = w.run(pd::App::serve, turbo_args);
+        check(implicit.profile->profile == pr::Name::turbo && implicit.profile->fingerprint() == turbo.profile->fingerprint() &&
+                  implicit.args == turbo.args && implicit.set_env == turbo.set_env,
+              "serve: no --profile resolves the TURBO preset");
         check(w.run(pd::App::serve, plain).profile->profile == pr::Name::standard, "resolve: no implicit preset, no tier change");
         for (const char* word : {"exact", "default"}) {
             auto args = plain;
@@ -1501,6 +1524,52 @@ void test_unbound_levers() {
     }
 }
 
+void test_engram_chunks() {
+    namespace ds = strix::ds41;
+    ds::set_engram_tp(-1);
+    for (unsigned rows = 1; rows <= 8; ++rows)
+        check(ds::engram_tp(rows) && ds::engram_chunk_rows(rows) == rows,
+              "Engram TP default covers 1..8 rows in a single chunk");
+    check(!ds::engram_tp(9), "Engram TP default stays capped at 8 rows");
+    ds::set_engram_tp(1);
+    for (unsigned rows = 9; rows <= 16; ++rows) {
+        const auto first = ds::engram_chunk_rows(rows);
+        check(ds::engram_tp(rows) && first == 8 && ds::engram_chunk_rows(rows - first) == rows - 8,
+              "Engram TP splits every wide step into eight rows and its tail");
+    }
+    check(!ds::engram_tp(0) && ds::engram_tp(8) && !ds::engram_tp(17), "Engram TP boundaries");
+    ds::set_engram_tp(2);
+    check(ds::engram_tp(1) && !ds::engram_tp(9), "Engram r1 excludes wide steps");
+    ds::set_engram_tp(0);
+    check(!ds::engram_tp(1) && !ds::engram_tp(16), "Engram TP off");
+    ds::set_engram_tp(-1);
+}
+
+void test_dense_decline() {
+    World w;
+    const auto run = [&](const char* tier) { return w.run(pd::App::serve, {MODEL, "--profile", tier}); };
+    const auto declined = [](const pd::Resolved& r) { return contains(r.profile->declined_levers_json(), "dense_format"); };
+    w.files.erase(PACKS + "/c-u6.gguf");
+    check(!declined(run("fast")), "complete trellis pair prevents Q8 decline");
+    w.dirs.erase(PACKS + "/ours-K5");
+    for (const auto* tier : {"fast", "turbo"}) {
+        const auto r = run(tier);
+        check(declined(r) && contains(r.profile->json(), "Q8_0") &&
+                  contains(pd::describe(pd::App::serve, r), "lever=dense_format requested=U6/trellis effective=Q8_0 origin=load"),
+              "incomplete packs report Q8 in profile JSON and effective config");
+    }
+    check(!declined(run("exact")), "exact does not request packed dense");
+    w.env["STRIX_DS41_DENSE_U6"] = "1";
+    check(!declined(run("fast")), "onfly U6 prevents Q8 decline");
+    check(declined(w.run(pd::App::serve, {MODEL, "--profile", "fast", "--dense-u6-onfly=off"})),
+          "explicit onfly off restores Q8 reporting");
+    w.env.clear();
+    check(!declined(w.run(pd::App::serve, {MODEL, "--profile", "fast", "--dense-u6-onfly"})),
+          "serve onfly opt-in prevents Q8 decline");
+    w.files.insert(PACKS + "/c-u6.gguf");
+    check(!declined(run("turbo")), "overlay prevents Q8 decline");
+}
+
 void test_checkpoint_1214_guard() {
     const std::string model1214 = MD + "/DeepSeek-V4.1-Flash-1214-Q2.gguf";
     const std::string draft1214 = MD + "/DeepSeek-V4.1-Flash-1214-DSpark-MXFP4.gguf";
@@ -1510,6 +1579,8 @@ void test_checkpoint_1214_guard() {
         w.files.insert(model1214);
         const auto r = w.run(pd::App::serve, {model1214, "--rank", "0", "--transport", "usb4auto"});
         const auto e = env_of(r);
+        const auto fast = w.run(pd::App::serve, {model1214, "--profile", "fast"});
+        check(contains(fast.profile->declined_levers_json(), "checkpoint revision mismatch"), "stale packs report dense decline");
         check(!e.count("STRIX_DS41_OVERLAY") && !e.count("STRIX_DS41_CB4"), "1214 declines unversioned 1017 c-u6.gguf");
         check(!e.count("STRIX_DS41_TRELLIS") && !e.count("STRIX_DS41_TRELLIS_MIX"), "1214 declines unversioned 1017 ours-K4/K5");
         check(contains(packs_line(r, "overlay"), "overlay source=declined"), "1214 overlay provenance declined");
@@ -1672,6 +1743,8 @@ int main(int argc, char** argv) {
     test_rot_lut_routes();
     test_pending_weights_inspection();
     test_unbound_levers();
+    test_engram_chunks();
+    test_dense_decline();
     test_decode_xport();
     test_equivalence();
     test_serve_route();

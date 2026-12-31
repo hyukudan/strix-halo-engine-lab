@@ -9,6 +9,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_check.hpp"
 #include "core/lds_barrier.hpp"
+#include "core/mask_compact.hpp"
 #include "core/ordered_reduce.hpp"
 #include "core/pointwise.hpp"
 
@@ -19,13 +20,9 @@
 #include <vector>
 
 #include "h3/levers/sparse/router_ref.hpp"
+#include "h3/levers/sparse/lut_report.hpp"
 
 namespace strix::h3::levers::sparse {
-
-struct LutReport {
-    std::uint32_t entries, dense_tiles;
-    unsigned long long union_sum, parts_sum;
-};
 
 namespace dev {
 // kc (bf16) or qbar (fp32) of tiles j0 .. j0 + gridDim.x - 1. One work-group per tile covering all 56 x 128 elements
@@ -249,23 +246,22 @@ struct LutScan {
     }
 };
 
-// LUT build pass 2: one thread per mask word; its position = list offset + popcounts of the earlier words of the list;
-// set bits are written in ascending key order (the same entries as a serial compaction).
-template <int = 0>
-__global__ __launch_bounds__(256) void compact_kernel(std::uint32_t lists, std::uint32_t words, std::uint32_t j0, const std::uint32_t* __restrict__ mask,
-    const std::uint32_t* __restrict__ offsets, std::int32_t* __restrict__ entries) {
-    const std::uint64_t g = static_cast<std::uint64_t>(blockIdx.x) * 256U + threadIdx.x;
-    if (g >= static_cast<std::uint64_t>(lists) * words) return;
-    const std::uint32_t list = static_cast<std::uint32_t>(g / words), w = static_cast<std::uint32_t>(g % words);
-    const std::uint32_t* m = mask + static_cast<std::uint64_t>(list) * words;
-    std::uint32_t pos = offsets[list];
-    for (std::uint32_t k = 0; k < w; ++k) pos += static_cast<std::uint32_t>(__builtin_popcount(m[k]));
-    std::uint32_t bits = m[w];
-    while (bits) {
-        const std::uint32_t b = static_cast<std::uint32_t>(__builtin_ctz(bits));
-        entries[pos++] = static_cast<std::int32_t>(j0 + 32U * w + b);
-        bits &= bits - 1U;
+// LUT build pass 2: eight independent lists per block, one ordered wave per list.
+struct MaskScan {
+    __device__ core::MaskPrefix operator()(unsigned count, unsigned lane) const {
+        const unsigned prefix = core::ordered_reduce::wave_inclusive_scan(count, lane);
+        return {prefix, __shfl(prefix, 31, 32)};
     }
+};
+
+template <int = 0>
+__global__ __launch_bounds__(256) void compact_kernel(std::uint32_t lists, std::uint32_t tiles, std::uint32_t j0,
+    const std::uint32_t* __restrict__ mask, const std::uint32_t* __restrict__ offsets, std::int32_t* __restrict__ entries) {
+    const unsigned list = blockIdx.x * 8U + threadIdx.x / 32U;
+    if (list >= lists) return;
+    const unsigned words = (tiles + 31U) / 32U;
+    core::compact_mask_lane(mask + static_cast<std::uint64_t>(list) * words, tiles, j0, offsets[list],
+        entries, threadIdx.x % 32U, MaskScan{});
 }
 
 class Buf {
@@ -379,8 +375,8 @@ inline void enqueue_lut(DeviceLut& L, LutReport* report, const Geometry& g, cons
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(core::pointwise::elements_kernel<false, false, unsigned, dev::LutScan>),
         dim3(1), dim3(32), 0, s, 32U, scan);
     dev::check(hipGetLastError(), "route scan");
-    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(dev::compact_kernel<0>), dim3(static_cast<unsigned>((nl * words + 255U) / 256U)),
-        dim3(256), 0, s, lists, words, j0, L.mask.as<std::uint32_t>(), L.offsets.as<std::uint32_t>(), L.entries.as<std::int32_t>());
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(dev::compact_kernel<0>), dim3(static_cast<unsigned>((nl + 7U) / 8U)),
+        dim3(256), 0, s, lists, tiles, j0, L.mask.as<std::uint32_t>(), L.offsets.as<std::uint32_t>(), L.entries.as<std::int32_t>());
     dev::check(hipGetLastError(), "route compact");
 }
 

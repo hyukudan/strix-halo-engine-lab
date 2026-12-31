@@ -12,10 +12,41 @@
 //  - Device-pointer d_pos0 attention so entire MTP K=1/K=2 draft+verify rounds capture into CUDA Graphs
 //  - Exact greedy parity between target-only, chunk=1, chunk=2048, and MTP K=1/K=2.
 
+#include "strix/model_data/nemochonk_nano_95b.hpp"
 #include "strix/exec/gpu_rows.cuh"
+#include "strix/exec/advance_decode_slots.cuh"
+#include "strix/exec/route_counters.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/models/nemochonk/nano_shortcut_overlap_runtime.hpp"
+#include "strix/models/nemochonk/nano_launch_defaults.hpp"
+#include "strix/core/ep2_graph_cache_key.hpp"
+#include "strix/serve/packed_segments.hpp"
+#include "strix/core/prefill_chunk_policy.hpp"
+#include "strix/moe/ep2_route_filter.hpp"
+#include "strix/moe/route_lane.hpp"
+#ifdef __HIPCC__
+#include "core/iu4a4_gdp6_hip.hpp"
+#include "strix/hip/core/gdp_decode_fused.cuh"
+#include "strix/moe/route_combine_512.cuh"
+#endif
 #include "strix/moe/mxfp4_soa.hpp"
+#include "core/act_q8_1.cuh"
+#include "strix/core/bf16_cast_kernels.cuh"
+#include "strix/core/batch_norm_kernels.cuh"
+#include "strix/core/hc_write_kernels.cuh"
+#include "core/gdp_prepare.cuh"
+#include "strix/core/iu4_gdp6.cuh"
+#include "strix/core/iu4_retile.cuh"
+#include "strix/hip/core/iu4_k4096.cuh"
 #include "core/screened_head.hpp"
+#include "strix/core/iu4_screen_device.cuh"
+#include "strix/core/screen_head_iu4_device.cuh"
+#include "strix/core/screen_head_rot_device.cuh"
+#include "strix/models/nemochonk/nano_screen_head_bind.hpp"
+#ifdef __HIPCC__
+#include "strix/core/lm_head_masked_argmax.cuh"
+#include "strix/core/moe_wave32_gemv.cuh"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -30,6 +61,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -44,11 +76,29 @@
 #include "core/dense_linear.hpp"
 #include "core/hip_screened_head.hpp"
 #include "core/iu4_onfly.hpp"
+#include "hip/core/hw_queue_probe.hpp"
+#include "hip/core/screen_head_4bit.cuh"
 #include "hip/core/q8_soa_to_bf16.cuh"
 #include "hip/core/attn_splitkv_hip.cuh"
 #include "hip/core/nano_slot_kernels_hip.cuh"
+#include "strix/hip/core/gdp_direct_pf.cuh"
+#include "strix/hip/core/gdp6_conv_l2_epilogue.cuh"
+#include "strix/hip/core/hc_row_reduce.cuh"
+#include "strix/hip/core/hc_deferred_rms.cuh"
+#include "strix/core/q8_fast_admission.hpp"
+#include "strix/core/q8_1_reuse_key.hpp"
+#include "moe_core/moe_q8_1.cuh"
 #include "models/nemochonk/flash_w4a16.cuh"
+#include "strix/hip/core/iu4_regw_pf.cuh"
+#include "strix/hip/core/dsa_index_select.cuh"
+#include "strix/hip/core/dsa_selected_pf.cuh"
+#include "strix/core/bitwise_compare.hpp"
+#include "strix/hip/core/b17_up16.hpp"
+#include "strix/hip/core/gather_f32_to_f16.cuh"
+#include "strix/hip/core/moe_regw_pf.cuh"
+#include "strix/models/nemochonk/nano_dsa_bind.hpp"
 #include "models/nemochonk/nano_hip_pf.cuh"
+#include "strix/weight/tensor_rank.hpp"
 #include "strix/weight/formats/bf16_exponent_band.hpp"
 #ifdef STRIX_NANO_USE_HIPBLAS
 #include <hipblas/hipblas.h>
@@ -58,8 +108,8 @@
 #include "hip/core/nano_mapped_join.cuh"
 #include "strix/dist/int8_g256_wire_hip.hpp"
 #include "strix/pair/link_mux.hpp"
+#include "strix/pair/phase_handoff.hpp"
 #include "strix/pair/window_ring.hpp"
-#include <span>
 #endif
 #define STRIX_GN_API(x) hip##x
 using u32x4_nt = std::uint32_t __attribute__((ext_vector_type(4)));
@@ -69,10 +119,11 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 }
 #else
 #include <cuda_runtime.h>
+#include "cuda/core/attn_splitkv_cuda.cuh"
 #include <cuda_fp16.h>
 #include "cuda/core/dense/q8_soa_to_bf16.cuh"
 #include "attn_core/split_decode_e4m3.cuh"
-#include "strix/moe/mxfp4_soa.hpp"
+#include "cuda/core/hybrid_rot_lut_cuda.cuh"
 #ifdef STRIX_NANO_USE_CUBLAS
 #include <cublas_v2.h>
 #include "cuda/core/arch/sm120/four_lt_fp8.cuh"
@@ -80,37 +131,85 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #endif
 #define STRIX_GN_API(x) cuda##x
 #endif
+#include "strix/models/nemochonk/nano_w2_pair_sparse_bind.hpp"
 #include "strix/spec/draft_shortlist.hpp"
+#include "spec/adaptive_mtp_planner.hpp"
+#include "spec/round_rate_planner.hpp"
+#include "strix/models/nemochonk/nano_copy15_loop.hpp"
+#include "attn_core/affine_folded_kv8.hpp"
+#include "attn_core/alpha_skip_pv_share.hpp"
+#include "moe_core/gfold2_tile_queue.hpp"
+#ifdef STRIX_NEMOCHONK_VISION
+#include "vision/embedding_cache.hpp"
+#include "nemochonk/vision_adapter.hpp"
+#include "strix/vision/encoder.hpp"
+#include "strix/vision/gguf_weights.hpp"
+#include "strix/vision/image.hpp"
+#ifdef STRIX_NEMOCHONK_VISION_CUDA
+#include "strix/vision/encoder_cuda.hpp"
+#endif
+#endif
+
+#include "strix/spec/eagle3_verify_state.hpp"
+#ifdef __HIPCC__
+#include "strix/spec/eagle3_gru_draft_hip.cuh"
+#include "strix/models/nemochonk/nano_dflash_resident.cuh"
+#include "strix/models/nemochonk/nano_draft_v2_device.hpp"
+#else
+#include "strix/spec/eagle3_gru_draft_cuda.cuh"
+#include "nano_host_draft.hpp"
+#include "strix/models/nemochonk/nano_dflash_cuda.cuh"
+#endif
+#include "strix/spec/eagle3_gru_factorized.cuh"
 
 namespace strix::nemochonk::gguf_nano {
+
+inline constexpr auto kRouterBiasSpace = strix::model_data::nemochonk_nano_95b::params::moe::router_bias_space;
+static_assert(kRouterBiasSpace == "score" || kRouterBiasSpace == "logit", "unknown router_bias_space");
+inline constexpr bool kScoreBias = kRouterBiasSpace == "score";
+
+
+#ifdef __HIPCC__
+namespace nano_dsa = strix::models::nemochonk::nano_dsa;
+namespace dsa = strix::hip::core::dsa;
+namespace selected_pf = strix::hip::core::selected_pf;
+namespace rw = strix::hip::core::regw;
+#endif
 namespace gpu = exec::gpu_rows;
+namespace iu4_screen = strix::core::iu4_screen::device;
 namespace sf = weight::scalar_float;
+
+#ifndef __HIPCC__
+inline bool iu4_gdp6_retile_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_IU4_GDP6_RETILE", false);
+    return enabled;
+}
+#endif
 using Byte = std::uint8_t;
 using Clock = std::chrono::steady_clock;
+
+// ---------------------------------------------------------------------------
+// Opt-in hooks for original SDK-free optimizations (default OFF for parity)
+// ---------------------------------------------------------------------------
+inline bool env_w2_skip_zero_enabled() noexcept {
+    static const bool enabled = strix::env_flag_default_off("STRIX_NANO_W2_SKIP_ZERO");
+    return enabled;
+}
+
+inline bool env_w2_sparsity_stats_enabled() noexcept {
+    static const bool enabled = strix::env_flag_default_off("STRIX_NANO_W2_SPARSITY_STATS");
+    return enabled;
+}
 
 // ---------------------------------------------------------------------------
 // Warp / block reductions & math helpers
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ float warp_sum32(float v) {
-#ifdef __HIPCC__
-    for (int d = 16; d > 0; d >>= 1)
-        v += __shfl_down(v, d, 32);
-#else
-    for (int d = 16; d > 0; d >>= 1)
-        v += __shfl_down_sync(0xffffffffU, v, d);
-#endif
-    return v;
+    return strix::core::act_q8_1::warp_sum32(v);
 }
 
 __device__ __forceinline__ float warp_max32(float v) {
-#ifdef __HIPCC__
-    for (int d = 16; d > 0; d >>= 1)
-        v = fmaxf(v, __shfl_down(v, d, 32));
-#else
-    for (int d = 16; d > 0; d >>= 1)
-        v = fmaxf(v, __shfl_down_sync(0xffffffffU, v, d));
-#endif
-    return v;
+    return strix::core::act_q8_1::warp_max32(v);
 }
 
 __device__ __forceinline__ float warp_bcast32(float v, int src = 0) {
@@ -161,6 +260,9 @@ __device__ __forceinline__ float apply_sq_clamp(float v, float clamp) {
     return v;
 }
 
+#ifdef __HIPCC__
+using strix::core::moe_wave32::e2m1_lut;
+#else
 __device__ __forceinline__ float e2m1_lut(unsigned c) {
     static constexpr float kTab[16] = {
         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
@@ -168,27 +270,15 @@ __device__ __forceinline__ float e2m1_lut(unsigned c) {
     };
     return kTab[c & 15U];
 }
+#endif
 
-__device__ __forceinline__ float bf16_to_f32(std::uint16_t b) {
-    return __uint_as_float(unsigned(b) << 16U);
-}
-
-__device__ __forceinline__ std::uint16_t f32_to_bf16_rne(float v) {
-    unsigned bits = __float_as_uint(v);
-    unsigned round_bias = 0x7fffU + ((bits >> 16U) & 1U);
-    return std::uint16_t((bits + round_bias) >> 16U);
-}
+using strix::core::bf16_to_f32;
+using strix::core::f32_to_bf16_rne;
 
 __device__ __forceinline__ void cuda_e2m1x8_to_f32x8(std::uint32_t w, float4 &lo, float4 &hi) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     unsigned h0, h1, h2, h3;
-    asm("{ .reg .b8 b0, b1, b2, b3;\n"
-        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-        "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3) : "r"(w));
+    strix::moe::cuda::unpack_e2m1x8(w, h0, h1, h2, h3);
     const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&h0));
     const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&h1));
     const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&h2));
@@ -250,33 +340,7 @@ __device__ __forceinline__ float b17_dot32(const Byte *p, const float *x) {
     }
     return acc * scale;
 #else
-    const float scale = sf::e8m0(p[0]);
-    std::uint8_t bytes[16];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        std::uint32_t w;
-        memcpy(&w, p + 1 + i * 4, 4);
-        memcpy(bytes + i * 4, &w, 4);
-    }
-    float acc = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float4 xl = *reinterpret_cast<const float4 *>(x + i * 4);
-        const float4 xh = *reinterpret_cast<const float4 *>(x + 16 + i * 4);
-        const Byte b0 = bytes[i * 4 + 0];
-        const Byte b1 = bytes[i * 4 + 1];
-        const Byte b2 = bytes[i * 4 + 2];
-        const Byte b3 = bytes[i * 4 + 3];
-        acc = fmaf(e2m1_lut(b0 & 15U), xl.x, acc);
-        acc = fmaf(e2m1_lut(b1 & 15U), xl.y, acc);
-        acc = fmaf(e2m1_lut(b2 & 15U), xl.z, acc);
-        acc = fmaf(e2m1_lut(b3 & 15U), xl.w, acc);
-        acc = fmaf(e2m1_lut(b0 >> 4), xh.x, acc);
-        acc = fmaf(e2m1_lut(b1 >> 4), xh.y, acc);
-        acc = fmaf(e2m1_lut(b2 >> 4), xh.z, acc);
-        acc = fmaf(e2m1_lut(b3 >> 4), xh.w, acc);
-    }
-    return acc * scale;
+    return strix::core::moe_wave32::b17_dot32(p, x);
 #endif
 }
 
@@ -456,14 +520,6 @@ __global__ void dequant_iu4_g64_soa_to_bf16_kernel(const std::uint8_t *__restric
     reinterpret_cast<uint4 *>(dst)[i] = out;
 }
 
-__device__ __forceinline__ float dot_i8x4_f4(std::uint32_t packed, float4 xv) {
-    const float w0 = float(static_cast<std::int8_t>(packed));
-    const float w1 = float(static_cast<std::int8_t>(packed >> 8U));
-    const float w2 = float(static_cast<std::int8_t>(packed >> 16U));
-    const float w3 = float(static_cast<std::int8_t>(packed >> 24U));
-    return fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, w3 * xv.w)));
-}
-
 // Decode 4 signed int8 weights once into float4 (fast register reuse across BM tokens)
 __device__ __forceinline__ float4 decode_i8x4(std::uint32_t packed) {
     return make_float4(
@@ -473,31 +529,15 @@ __device__ __forceinline__ float4 decode_i8x4(std::uint32_t packed) {
         float(static_cast<std::int8_t>(packed >> 24U)));
 }
 
-// Fast branchless signed 4-bit decode using arithmetic shift: (int(u << s)) >> 28
-// 8 nibbles -> 2 float4s (hoisted outside BM loop!)
-__device__ __forceinline__ void decode_i4x8(std::uint32_t packed, float4 &wa, float4 &wb) {
-    const int p = static_cast<int>(packed);
-    wa = make_float4(
-        float((p << 28) >> 28),
-        float((p << 24) >> 28),
-        float((p << 20) >> 28),
-        float((p << 16) >> 28));
-    wb = make_float4(
-        float((p << 12) >> 28),
-        float((p << 8) >> 28),
-        float((p << 4) >> 28),
-        float(p >> 28));
-}
-
-__device__ __forceinline__ float dot_f4_f4(float4 a, float4 b) {
-    return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
-}
+using ::strix::core::iu4_gdp6::decode_i4x8;
+using ::strix::core::iu4_gdp6::dot_f4_f4;
 
 // Fast Wave32 NT SoA Q8_0 GEMV/GEMM (BM = 1..4). Reads 16 int8 weights per uint4 NT load!
 // Streams one uint32_t (4 int8s) at a time to keep VGPR pressure tiny.
 template <int RPB = 4, int BM = 1>
 __global__ void matmat_q8_0_soa_hip_kernel(const std::uint8_t *__restrict__ W, const float *__restrict__ X,
-                                           float *__restrict__ Y, unsigned k, unsigned rows, float clamp) {
+                                           float *__restrict__ Y, unsigned k, unsigned rows, float clamp,
+                                           unsigned active = BM) {
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
     if (r >= rows) return;
     const unsigned n_blocks = k >> 5;
@@ -514,6 +554,7 @@ __global__ void matmat_q8_0_soa_hip_kernel(const std::uint8_t *__restrict__ W, c
             const float4 wa = decode_i8x4(word);
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
+                if (BM == 8 && unsigned(m) >= active) continue;
                 const float4 *x4 = reinterpret_cast<const float4 *>(X + size_t(m) * k) + off;
                 g[m] += dot_f4_f4(wa, __ldg(x4));
             }
@@ -539,6 +580,7 @@ __global__ void matmat_q8_0_soa_hip_kernel(const std::uint8_t *__restrict__ W, c
     for (; j < n16; j += 32U) do_step(j);
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
+        if (BM == 8 && unsigned(m) >= active) continue;
         const float v = warp_sum32(sum[m]);
         if (lane == 0) Y[size_t(m) * rows + r] = apply_sq_clamp(v, clamp);
     }
@@ -553,8 +595,8 @@ inline void dispatch_matmat_q8_0_soa_hip(const std::uint8_t *w, const float *X, 
         const unsigned rem = T - off;
         const float *xo = X + size_t(off) * k;
         float *yo = Y + size_t(off) * rows;
-        if (rem >= 8U) {
-            matmat_q8_0_soa_hip_kernel<4, 8><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
+        if (nano_launch::hip_dense_bm8(rem)) {
+            matmat_q8_0_soa_hip_kernel<4, 8><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp, rem);
             off += 8U;
         } else if (rem >= 6U) {
             matmat_q8_0_soa_hip_kernel<4, 6><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
@@ -580,7 +622,8 @@ inline void dispatch_matmat_q8_0_soa_hip(const std::uint8_t *w, const float *X, 
 // Multiplies FP16 group scale ONCE per uint4 per token.
 template <int RPB = 4, int BM = 1>
 __global__ void matmat_iu4_g64_soa_hip_kernel(const std::uint8_t *__restrict__ W, const float *__restrict__ X,
-                                              float *__restrict__ Y, unsigned k, unsigned rows, float clamp) {
+                                              float *__restrict__ Y, unsigned k, unsigned rows, float clamp,
+                                              unsigned active = BM) {
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
     if (r >= rows) return;
     const unsigned n_groups = k >> 6;
@@ -601,6 +644,7 @@ __global__ void matmat_iu4_g64_soa_hip_kernel(const std::uint8_t *__restrict__ W
             decode_i4x8(wv.w, wa[3], wb[3]);
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
+                if (BM == 8 && unsigned(m) >= active) continue;
                 const float4 *x4 = reinterpret_cast<const float4 *>(X + size_t(m) * k);
                 float g = 0.0f;
 #pragma unroll
@@ -648,22 +692,49 @@ __global__ void matmat_iu4_g64_soa_hip_kernel(const std::uint8_t *__restrict__ W
     }
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
+        if (BM == 8 && unsigned(m) >= active) continue;
         const float v = warp_sum32(sum[m]);
         if (lane == 0) Y[size_t(m) * rows + r] = apply_sq_clamp(v, clamp);
     }
+}
+
+inline bool is_gfx1151_wave32() {
+    int device = -1;
+    gpu::check(hipGetDevice(&device));
+    static thread_local int cached = -1;
+    static thread_local bool admitted = false;
+    if (cached != device) {
+        hipDeviceProp_t props{};
+        gpu::check(hipGetDeviceProperties(&props, device));
+        admitted = props.warpSize == 32 && std::strncmp(props.gcnArchName, "gfx1151", 7) == 0 &&
+                   (props.gcnArchName[7] == 0 || props.gcnArchName[7] == ':');
+        cached = device;
+    }
+    return admitted;
+}
+
+inline bool use_iu4_retile(unsigned bm, unsigned k) {
+    static const auto policy = nano_launch::width_policy("STRIX_NANO_IU4_DENSE_RETILE");
+    return k != 0 && k % 64U == 0 && policy.retile(bm, is_gfx1151_wave32());
 }
 
 // Shared row-group dispatcher for Wave32 NT SoA IU4 g64 GEMV/GEMM (BM in {1, 2, 3, 4, 6, 8}).
 inline void dispatch_matmat_iu4_g64_soa_hip(const std::uint8_t *w, const float *X, float *Y,
                                             unsigned T, unsigned k, unsigned rows, float clamp,
                                             hipStream_t stream) {
+    if (use_iu4_retile(T, k) && (T != 1 || strix::core::iu4_retile::direct_bm1_shape(rows, k))) {
+        const strix::core::iu4_retile::Projection out{w, Y, rows};
+        if (T == 1) strix::core::iu4_retile::launch_direct_bm1(stream, X, k, out, clamp);
+        else strix::core::iu4_retile::launch<4>(stream, X, k, out, {}, clamp);
+        return;
+    }
     const unsigned grid = (rows + 3U) / 4U;
     for (unsigned off = 0U; off < T;) {
         const unsigned rem = T - off;
         const float *xo = X + size_t(off) * k;
         float *yo = Y + size_t(off) * rows;
-        if (rem >= 8U) {
-            matmat_iu4_g64_soa_hip_kernel<4, 8><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
+        if (nano_launch::hip_dense_bm8(rem)) {
+            matmat_iu4_g64_soa_hip_kernel<4, 8><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp, rem);
             off += 8U;
         } else if (rem >= 6U) {
             matmat_iu4_g64_soa_hip_kernel<4, 6><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
@@ -1067,6 +1138,11 @@ __host__ __device__ __forceinline__ unsigned iu4_h2_smem_bytes(unsigned bm, unsi
     return (b <= 65536U) ? unsigned(b) : 0U;
 }
 
+inline bool use_iu4_retile(unsigned bm, unsigned k) {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_IU4_DENSE_RETILE", false);
+    return enabled && k != 0 && k % 64U == 0 && iu4_h2_smem_bytes(bm, k) != 0;
+}
+
 struct CudaDynSmemKey {
     int device_id;
     const void *fn;
@@ -1119,24 +1195,7 @@ inline void ensure_cuda_dyn_smem(KernelFn fn, unsigned bytes) {
     tls[key] = configured;
 }
 
-template <int BM>
-__device__ __forceinline__ void cuda_load_x_to_half_smem(const float *__restrict__ X,
-                                                         __half *__restrict__ s_xh,
-                                                         unsigned k) {
-    const unsigned n32 = k >> 5U;
-    const unsigned k2p = n32 * 17U;
-    const unsigned total = BM * n32 * 16U;
-    __half2 *s2 = reinterpret_cast<__half2 *>(s_xh);
-    for (unsigned idx = threadIdx.x; idx < total; idx += blockDim.x) {
-        const unsigned m = idx / (n32 * 16U);
-        const unsigned rem = idx - m * (n32 * 16U);
-        const unsigned j = rem >> 4U;
-        const unsigned t = rem & 15U;
-        const float2 v = __ldg(reinterpret_cast<const float2 *>(X + size_t(m) * k + (j << 5U) + (t << 1U)));
-        s2[size_t(m) * k2p + j * 17U + t] = __float22half2_rn(v);
-    }
-    __syncthreads();
-}
+using ::strix::core::iu4_gdp6::cuda_load_x_to_half_smem;
 
 // Fast IU4_G64_SOA dot product using LOP3 + HFMA2 (1,609.8 GB/s on sm_120a, 93.9% of HW read ceiling!)
 template <int BM>
@@ -1496,11 +1555,12 @@ __global__ void matmat_soa_pair_cuda_kernel(
 }
 
 // Fast single-pass SoA LM head argmax (Q8_0_SOA: 0.80 GiB; IU4_G64_SOA: 0.40 GiB!)
-template <bool IsIU4, int RPB = 8, int BM = 1>
+template <bool IsIU4, int RPB = 8, int BM = 1, bool Raw = false, bool Sample = false, bool Screen = false>
 __global__ void argmax_soa_batch_partial_cuda_kernel(
     const std::uint8_t *__restrict__ W, const float *__restrict__ X,
     float *__restrict__ part_val, unsigned *__restrict__ part_id,
-    unsigned *__restrict__ bad_flag, unsigned k, unsigned vocab) {
+    unsigned *__restrict__ bad_flag, unsigned k, unsigned vocab, unsigned valid_m = BM,
+    const unsigned *mask = nullptr) {
     extern __shared__ __half s_xh[];
     __shared__ float s_val[BM][RPB];
     __shared__ unsigned s_id[BM][RPB];
@@ -1518,6 +1578,8 @@ __global__ void argmax_soa_batch_partial_cuda_kernel(
     }
     const unsigned stride = gridDim.x * RPB;
     for (unsigned r = blockIdx.x * RPB + wid; r < vocab; r += stride) {
+        if constexpr (Sample) if (r >= RPB) break;
+        if constexpr (Screen) if (!iu4_screen::score_row(mask, r, vocab / 4U)) continue;
         float sum[BM]{};
         if constexpr (IsIU4) {
             if (use_h2) iu4_g64_soa_row_dot_h2<BM>(W, s_xh, r, vocab, k, lane, sum);
@@ -1526,12 +1588,14 @@ __global__ void argmax_soa_batch_partial_cuda_kernel(
 #pragma unroll
         for (int m = 0; m < BM; ++m) {
             const float v = warp_sum32(sum[m]);
-            if (lane == 0U) {
+            if (lane == 0U && (BM != 8 || unsigned(m) < valid_m)) {
+                if constexpr (Raw) part_val[size_t(m) * vocab + r] = v;
                 if (!isfinite(v)) atomicExch(bad_flag, 1U);
                 else if (v > bv[m] || (v == bv[m] && r < bi[m])) { bv[m] = v; bi[m] = r; }
             }
         }
     }
+    if constexpr (Raw) return;
     if (lane == 0U) {
 #pragma unroll
         for (int m = 0; m < BM; ++m) {
@@ -1543,6 +1607,9 @@ __global__ void argmax_soa_batch_partial_cuda_kernel(
     if (threadIdx.x == 0U) {
 #pragma unroll
         for (int m = 0; m < BM; ++m) {
+            if constexpr (BM == 8) {
+                if (unsigned(m) >= valid_m) break;
+            }
             float fv = -sf::u2f(0x7f800000U);
             unsigned fi = 0U;
             for (int w = 0; w < RPB; ++w) {
@@ -1748,14 +1815,22 @@ struct GgufSet {
             auto vt = gguf_io::read_pod<std::uint32_t>(f);
             if (key == "general.alignment")
                 meta.alignment = unsigned(gguf_io::read_uint_val(f, vt));
-            else if (key == "nemochonk.block_count")
+            else if (key == "nemochonk.router_bias_space" || key == "router_bias_space") {
+                if (vt != 8 || gguf_io::read_str(f) != kRouterBiasSpace)
+                    throw std::runtime_error("invalid or conflicting router_bias_space in " + path);
+            } else if (key == "nemochonk.block_count")
                 cfg.n_layers = unsigned(gguf_io::read_uint_val(f, vt));
             else if (key == "nemochonk.embedding_length")
                 cfg.hidden = unsigned(gguf_io::read_uint_val(f, vt));
             else if (key == "nemochonk.vocab_size")
                 cfg.vocab = unsigned(gguf_io::read_uint_val(f, vt));
-            else if (key == "nemochonk.hyper_connection.count")
+            else if (key == "nemochonk.hyper_connection.count") {
                 cfg.hc_count = unsigned(gguf_io::read_uint_val(f, vt));
+                if (!strix::core::hc_write_lanes_supported(cfg.hc_count))
+                    throw std::runtime_error(
+                        "invalid nemochonk.hyper_connection.count=" + std::to_string(cfg.hc_count) +
+                        " (supported range 1.." + std::to_string(strix::core::kHcWriteMaxLanes) + ") in " + path);
+            }
             else if (key == "nemochonk.attention.head_count")
                 cfg.attn_heads = unsigned(gguf_io::read_uint_val(f, vt));
             else if (key == "nemochonk.attention.key_length")
@@ -1880,10 +1955,10 @@ struct LoadSlice {
     size_t nbytes = 0;
 };
 
-template <class TensorList, class OnAlloc>
+template <class TensorList, class OnAlloc, class Inspect = std::nullptr_t>
 inline size_t load_shard_pinned_async(const std::string &path, const TensorList &list, OnAlloc &&on_alloc,
                                       size_t chunk_bytes = 64ULL << 20,
-                                      const std::vector<LoadSlice> *slices = nullptr) {
+                                      const std::vector<LoadSlice> *slices = nullptr, Inspect inspect = nullptr) {
     std::ifstream f(path, std::ios::binary);
     if (!f)
         throw std::runtime_error("cannot open shard: " + path);
@@ -1934,6 +2009,8 @@ inline size_t load_shard_pinned_async(const std::string &path, const TensorList 
                 gpu::check(STRIX_GN_API(EventSynchronize)(ev[bi]));
                 if (!f.read(reinterpret_cast<char *>(pin[bi]), std::streamsize(step)))
                     throw std::runtime_error("short read on " + ti->name);
+                if constexpr (!std::is_same_v<Inspect, std::nullptr_t>)
+                    inspect(ti, pin[bi], step, done);
                 gpu::check(STRIX_GN_API(MemcpyAsync)(dst + done, pin[bi], step,
                                                      STRIX_GN_API(MemcpyHostToDevice), stream));
                 gpu::check(STRIX_GN_API(EventRecord)(ev[bi], stream));
@@ -1958,18 +2035,90 @@ inline size_t load_shard_pinned_async(const std::string &path, const TensorList 
     return uploaded;
 }
 
-__global__ void f32_to_bf16_kernel(const float *__restrict__ src, std::uint16_t *__restrict__ dst, size_t n);
+using strix::core::bf16_to_f32_kernel;
+using strix::core::f32_to_bf16_kernel;
 
 struct ResidentTensor {
     const TensorInfo *info = nullptr;
     GgmlType dtype = GgmlType::F32;
     std::unique_ptr<gpu::Buffer<Byte>> dev;
     std::unique_ptr<TensorInfo> owned_info;
+    std::unique_ptr<gpu::Buffer<Byte>> pair_planes;
+
+    const Byte *original_down() const {
+        if (!dev) throw std::logic_error("original W2 required after pair conversion");
+        return dev->p;
+    }
 };
 
+// Runtime selector for Nano's IU4A4 activation group size and S1 selective clipping:
+//   s1 (default on HIP TURBO, W13-226) = Opus S1: G64 + clip 0.9f everywhere except ffn_down_shexp.weight & ffn_down.weight (G32, clip 1.0f)
+//   32 (opt-out) = G32 everywhere, clip 1.0f
+//   64           = G64 everywhere, clip 1.0f (backward-compatible default when STRIX_HIP_IU4A4_GROUP64=1)
+enum class Iu4a4GroupMode : unsigned { g32 = 0U, g64 = 1U, s1 = 2U };
+
+inline Iu4a4GroupMode iu4a4_group_mode() {
+    static const Iu4a4GroupMode mode = []() -> Iu4a4GroupMode {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_IU4A4_GROUP");
+        if (v && *v) {
+            const std::string_view sv(v);
+            if (sv == "32" || sv == "g32" || sv == "G32") return Iu4a4GroupMode::g32;
+            if (sv == "64" || sv == "g64" || sv == "G64") return Iu4a4GroupMode::g64;
+            if (sv == "s1" || sv == "S1") return Iu4a4GroupMode::s1;
+            throw std::invalid_argument(
+                std::string("STRIX_NANO_IU4A4_GROUP must be one of 32, 64, s1 (got '") + v + "')");
+        }
+#if defined(STRIX_HIP_IU4A4_GROUP64) && STRIX_HIP_IU4A4_GROUP64
+        return Iu4a4GroupMode::g64;
+#elif defined(__HIPCC__)
+        return Iu4a4GroupMode::s1;
+#else
+        return Iu4a4GroupMode::g32;
+#endif
+    }();
+    return mode;
+}
+
+inline const char *iu4a4_group_mode_name(Iu4a4GroupMode m) noexcept {
+    switch (m) {
+    case Iu4a4GroupMode::g64: return "64";
+    case Iu4a4GroupMode::s1:  return "s1";
+    default:                  return "32";
+    }
+}
+
+#ifdef __HIPCC__
+struct Iu4a4TensorCfg {
+    unsigned group_a;
+    float clip;
+};
+
+inline Iu4a4TensorCfg resolve_iu4a4_group_and_clip(std::string_view tensor_name) noexcept {
+    namespace rot = strix::core::iu4a4_rot;
+    const Iu4a4GroupMode m = iu4a4_group_mode();
+    if (m == Iu4a4GroupMode::g64) return {64U, 1.0f};
+    if (m == Iu4a4GroupMode::s1) return {rot::iu4a4_s1_group_a(tensor_name), rot::iu4a4_s1_clip(tensor_name)};
+    return {32U, 1.0f};
+}
+#endif
+
 struct ResidentStore {
+#ifdef __HIPCC__
+    bool regw_admitted = false;
+#endif
     std::map<std::string, ResidentTensor> map;
+    std::map<std::string, ResidentTensor> overlay_map;
+    bool overlay_active = false;
     size_t total_bytes = 0;
+
+    void activate_overlay(bool on) {
+        if (on == overlay_active || overlay_map.empty()) return;
+        for (auto &[name, rt] : overlay_map) {
+            auto it = map.find(name);
+            if (it != map.end()) std::swap(it->second, rt);
+        }
+        overlay_active = on;
+    }
 
     void load_shard_fast(const GgufSet &set, size_t shard_idx, unsigned ep_rank = 0U, unsigned ep_world = 1U,
                          bool tp_split_moe = false) {
@@ -2031,7 +2180,18 @@ struct ResidentStore {
                 map.emplace(ti->name, ResidentTensor{ti, ti->type, std::move(buf)});
                 return p;
             },
-            64ULL << 20, slices_ptr);
+            64ULL << 20, slices_ptr
+#ifdef __HIPCC__
+            , [&](const TensorInfo *ti, const Byte *data, size_t bytes, size_t done) {
+                if (regw_admitted && ti->type == GgmlType::MXFP4 &&
+                    (ends_with(ti->name, "ffn_up_exps.weight") || ends_with(ti->name, "ffn_down_exps.weight")) &&
+                    !rw::admitted_chunk(data, bytes, done)) {
+                    regw_admitted = false;
+                    std::fprintf(stderr, "REGW disabled: B17 exponent exceeds 128 in %s\n", ti->name.c_str());
+                }
+            }
+#endif
+        );
         if (!tp_moe_list.empty()) {
             const std::string &path = set.shards.at(shard_idx).path;
             std::ifstream f(path, std::ios::binary);
@@ -2148,7 +2308,7 @@ struct ResidentStore {
     const void *mat_ptr(const std::string &name, GgmlType &out_type) const {
         const auto &t = req(name);
         out_type = t.dtype;
-        return t.dev->p;
+        return t.original_down();
     }
     void cast_f32_mat_to_bf16(const std::string &name, STRIX_GN_API(Stream_t) stream) {
         auto it = map.find(name);
@@ -2166,9 +2326,15 @@ struct ResidentStore {
 #ifdef __HIPCC__
     void quantize_dense_tensor(const std::string &name, DenseFmt fmt, STRIX_GN_API(Stream_t) stream,
                                size_t &bytes_before, size_t &bytes_after, unsigned &count) {
+        quantize_dense_tensor_in(map, name, fmt, stream, bytes_before, bytes_after, count, &total_bytes);
+    }
+    void quantize_dense_tensor_in(std::map<std::string, ResidentTensor> &target,
+                                  const std::string &name, DenseFmt fmt, STRIX_GN_API(Stream_t) stream,
+                                  size_t &bytes_before, size_t &bytes_after, unsigned &count,
+                                  size_t *tracked_bytes = nullptr) {
         if (fmt == DenseFmt::BF16) return;
-        auto it = map.find(name);
-        if (it == map.end() || it->second.dtype != GgmlType::BF16) return;
+        auto it = target.find(name);
+        if (it == target.end() || it->second.dtype != GgmlType::BF16) return;
         if (it->second.info->dims.size() < 2) return;
         for (size_t di = 2; di < it->second.info->dims.size(); ++di)
             if (it->second.info->dims[di] != 1) return;
@@ -2185,7 +2351,7 @@ struct ResidentStore {
                 out->p, reinterpret_cast<std::uint16_t *>(out->p + packed_b), n_groups);
             bytes_before += rows * k * 2U;
             bytes_after += packed_b + scale_b;
-            total_bytes = total_bytes - rows * k * 2U + packed_b + scale_b;
+            if (tracked_bytes) *tracked_bytes = *tracked_bytes - rows * k * 2U + packed_b + scale_b;
             it->second.dev = std::move(out);
             it->second.dtype = GgmlType::IU4_G64_SOA;
             ++count;
@@ -2201,11 +2367,33 @@ struct ResidentStore {
                 reinterpret_cast<std::uint16_t *>(out->p + code_b), n_blocks);
             bytes_before += rows * k * 2U;
             bytes_after += code_b + scale_b;
-            total_bytes = total_bytes - rows * k * 2U + code_b + scale_b;
+            if (tracked_bytes) *tracked_bytes = *tracked_bytes - rows * k * 2U + code_b + scale_b;
             it->second.dev = std::move(out);
             it->second.dtype = GgmlType::Q8_0_SOA;
             ++count;
         }
+    }
+    size_t quantize_overlay_dense(DenseFmt fmt, STRIX_GN_API(Stream_t) stream) {
+        if (fmt == DenseFmt::BF16 || overlay_map.empty()) {
+            size_t b = 0;
+            for (const auto &[nm, rt] : overlay_map)
+                if (is_dense_proj_tensor(nm) && rt.dev) b += rt.dev->n;
+            return b;
+        }
+        size_t before = 0, after = 0;
+        unsigned count = 0;
+        std::vector<std::string> names;
+        names.reserve(overlay_map.size());
+        for (const auto &[nm, _] : overlay_map)
+            if (is_dense_proj_tensor(nm)) names.push_back(nm);
+        for (const auto &nm : names)
+            quantize_dense_tensor_in(overlay_map, nm, fmt, stream, before, after, count, nullptr);
+        gpu::check(hipStreamSynchronize(stream));
+        std::cout << "Overlay dense quant -> " << (fmt == DenseFmt::IU4 ? "iu4_g64_soa" : "q8_0_soa")
+                  << ": " << count << " tensors, " << std::fixed << std::setprecision(2)
+                  << (double(before) / double(1ULL << 30)) << " -> "
+                  << (double(after) / double(1ULL << 30)) << " GiB (no A4W4 images)\n";
+        return after;
     }
     void quantize_all_dense(DenseFmt fmt, STRIX_GN_API(Stream_t) stream, const char *label) {
         if (fmt == DenseFmt::BF16) return;
@@ -2276,13 +2464,79 @@ struct ResidentStore {
         unsigned in = 0, n = 0;
     };
     std::map<std::string, A4W4Weight> a4_map;
-    void build_all_a4w4_dense(STRIX_GN_API(Stream_t) stream, const char *label) {
+    struct GdpA4Weight : A4W4Weight {
+        strix::core::iu4a4_gdp6::T2Image<> image;
+    };
+    std::map<std::string, GdpA4Weight> gdp_a4_map;
+
+    std::map<std::string, A4W4Weight> beta_alpha_a4_map;
+
+    template<bool FromBf16, bool GatesOnly = false>
+    size_t build_gdp_a4(const std::string &prefix, unsigned in, hipStream_t stream) {
+        namespace gdp = strix::core::iu4a4_gdp6;
+        using Shape = gdp::T2;
+        constexpr const char *names[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight",
+                                         "ssm_beta.weight", "ssm_alpha.weight", "attn_gate.weight"};
+        using Values = std::conditional_t<FromBf16, gdp::Bf16Values, gdp::G64Values>;
+        std::conditional_t<GatesOnly, gdp::BetaAlphaSource<Values>, Shape::Source<Values>> src{};
+        if constexpr (FromBf16) src.rule = strix::core::iu4a4_rot::WeightRule::mse_s16;
+        src.value.in = in;
+        for (unsigned i = 0; i < gdp::count; ++i) {
+            if (GatesOnly && i != gdp::beta && i != gdp::alpha) continue;
+            const auto it = map.find(prefix + names[i]);
+            if (it == map.end()) return 0;
+            const auto &rt = it->second;
+            if (rt.dtype != (FromBf16 ? GgmlType::BF16 : GgmlType::IU4_G64_SOA) || !rt.dev || !rt.dev->p || !rt.info ||
+                rt.info->dims.size() < 2 || !strix::weight::rank_at_most(rt.info->dims, 2) ||
+                rt.info->dims[0] != in || rt.info->dims[1] != Shape::slice(i).size ||
+                !src.value.bind(i, Shape::slice(i).size, {rt.dev->p, rt.dev->n})) return 0;
+        }
+        if constexpr (GatesOnly) {
+            namespace dense = strix::core::iu4a4_dense;
+            constexpr unsigned rows = gdp::BetaAlpha::rows;
+            A4W4Weight w;
+            w.in = in;
+            w.n = rows;
+            const auto cb = dense::weight_code_bytes(in, rows);
+            const auto sb = dense::weight_step_bytes(in, rows);
+            w.codes = std::make_unique<gpu::Buffer<Byte>>(cb);
+            w.steps = std::make_unique<gpu::Buffer<float>>(sb / sizeof(float));
+            dense::enqueue_requantise_source(src, in, rows, w.codes->p, w.steps->p, stream);
+            gpu::check(hipGetLastError());
+            beta_alpha_a4_map.emplace(prefix, std::move(w));
+            return cb + sb;
+        } else {
+            const auto layout = Shape::physical(in);
+            GdpA4Weight w;
+            w.in = in;
+            w.n = Shape::rows;
+            w.codes = std::make_unique<gpu::Buffer<Byte>>(layout.weight_code_bytes());
+            w.steps = std::make_unique<gpu::Buffer<float>>(layout.weight_step_bytes() / sizeof(float));
+            std::span<Byte> codes{w.codes->p, w.codes->n};
+            std::span<float> steps{w.steps->p, w.steps->n};
+            if (!Shape::fits(in, codes, steps)) return 0;
+            gpu::check(w.image.enqueue_build(src, in, codes, steps,
+                                             strix::core::iu4a4_projections::RoundPolicy::none, stream));
+            gdp_a4_map.emplace(prefix, std::move(w));
+            return codes.size_bytes() + steps.size_bytes();
+        }
+    }
+
+    template<bool FromBf16>
+    void build_all_a4w4_dense(STRIX_GN_API(Stream_t) stream, const char *label, unsigned heads, unsigned in,
+                              bool default_skip_router = false, bool default_beta_alpha_a4 = false) {
         namespace iu4d = strix::core::iu4a4_dense;
         auto t0 = Clock::now();
         unsigned count = 0;
         size_t total_b = 0;
+        const bool skip_router = strix::envcfg::flag("STRIX_NANO_A4_SKIP_ROUTER", default_skip_router);
         for (const auto &[nm, rt] : map) {
-            if (rt.dtype != GgmlType::IU4_G64_SOA || !rt.info || rt.info->dims.size() < 2) continue;
+            if (skip_router && nm.ends_with(".ffn_gate_inp.weight")) continue;
+            if constexpr (FromBf16) {
+                if (!is_dense_proj_tensor(nm) || !rt.dev || !rt.dev->p) continue;
+            }
+            if (rt.dtype != (FromBf16 ? GgmlType::BF16 : GgmlType::IU4_G64_SOA) || !rt.info || rt.info->dims.size() < 2 ||
+                !strix::weight::rank_at_most(rt.info->dims, 2)) continue;
             const unsigned k = unsigned(rt.info->dims[0]);
             const unsigned rows = unsigned(rt.info->dims[1]);
             if (!iu4d::supported(k, rows)) continue;
@@ -2294,19 +2548,182 @@ struct ResidentStore {
             aw.codes = std::make_unique<gpu::Buffer<Byte>>(cb);
             aw.steps = std::make_unique<gpu::Buffer<float>>(sb / sizeof(float));
             const auto *bytes = static_cast<const std::uint8_t *>(rt.dev->p);
-            const auto *scales = reinterpret_cast<const std::uint16_t *>(bytes + (size_t(rows) * k) / 2U);
-            iu4d::enqueue_requantise(bytes, scales, k, rows, aw.codes->p, aw.steps->p, stream);
+            if constexpr (FromBf16) {
+                const iu4d::RowMajorBf16Source src{reinterpret_cast<const std::uint16_t *>(bytes), k};
+                iu4d::enqueue_requantise_source(src, k, rows, aw.codes->p, aw.steps->p, stream);
+            } else {
+                const auto *scales = reinterpret_cast<const std::uint16_t *>(bytes + (size_t(rows) * k) / 2U);
+                iu4d::enqueue_requantise_source(iu4d::RowMajorG64Source{bytes, scales, k},
+                                                k, rows, aw.codes->p, aw.steps->p, stream);
+            }
             a4_map.emplace(nm, std::move(aw));
             total_b += cb + sb;
             ++count;
         }
-        gpu::check(hipStreamSynchronize(stream));
-        if (count > 0) {
-            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            std::cout << label << " A4W4 (iu4a4_dense 118.8 TOPS) load-time requant: " << count
-                      << " tensors, " << std::fixed << std::setprecision(2)
-                      << (double(total_b) / double(1ULL << 30)) << " GiB in " << ms << " ms\n";
+        // Keep individual images for other callers and scratch/admission misses.
+        const bool single = strix::envcfg::nano_gdp6_single_a4();
+        const bool pair = strix::envcfg::nano_gdp_beta_alpha_a4(default_beta_alpha_a4);
+        if ((single || pair) && heads == strix::core::iu4a4_gdp6::T2::heads &&
+            in % 128U == 0 && strix::core::iu4a4_gdp6::T2::physical(in).admitted()) {
+            constexpr std::string_view suffix = "ssm_beta.weight";
+            for (const auto &entry : map)
+                if (entry.first.ends_with(suffix)) {
+                    const auto prefix = entry.first.substr(0, entry.first.size() - suffix.size());
+                    if (single) total_b += build_gdp_a4<FromBf16>(prefix, in, stream);
+                    if (pair) total_b += build_gdp_a4<FromBf16, true>(prefix, in, stream);
+                }
         }
+        gpu::check(hipStreamSynchronize(stream));
+        if (count == 0)
+            throw std::runtime_error("STRIX_NANO_DENSE_IU4A4=1 built zero dense images");
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::cout << label << " A4W4 (iu4a4_dense 118.8 TOPS) load-time requant: " << count
+                  << " tensors, " << (FromBf16 ? "source=BF16 rule=mse_s16" : "source=IU4_G64_SOA rule=amax")
+                  << " group=" << iu4a4_group_mode_name(iu4a4_group_mode())
+                  << " skip_router=" << skip_router << ", " << std::fixed << std::setprecision(2)
+                  << (double(total_b) / double(1ULL << 30)) << " GiB in " << ms << " ms\n";
+    }
+    void tp2_slice_bf16_rows_to(const std::string &name, size_t row0, size_t row_count,
+                                STRIX_GN_API(Stream_t) stream,
+                                std::map<std::string, ResidentTensor> &dst) const {
+        auto it = map.find(name);
+        if (it == map.end() || it->second.dtype != GgmlType::BF16 || !it->second.info ||
+            it->second.info->dims.size() < 2) return;
+        const size_t k = size_t(it->second.info->dims[0]);
+        const size_t old_rows = size_t(it->second.info->dims[1]);
+        if (row0 + row_count > old_rows)
+            throw std::runtime_error("tp2_slice_bf16_rows_to out of bounds: " + name);
+        const size_t row_b = k * 2U;
+        const size_t new_b = row_count * row_b;
+        auto out = std::make_unique<gpu::Buffer<Byte>>(new_b);
+        gpu::check(hipMemcpyAsync(out->p, it->second.dev->p + row0 * row_b, new_b,
+                                  hipMemcpyDeviceToDevice, stream));
+        auto oi = std::make_unique<TensorInfo>(*it->second.info);
+        oi->dims[1] = std::uint64_t(row_count);
+        oi->nbytes = new_b;
+        ResidentTensor rt;
+        rt.info = oi.get();
+        rt.dtype = GgmlType::BF16;
+        rt.dev = std::move(out);
+        rt.owned_info = std::move(oi);
+        dst[name] = std::move(rt);
+    }
+    void tp2_slice_bf16_cols_to(const std::string &name, size_t col0, size_t col_count,
+                                STRIX_GN_API(Stream_t) stream,
+                                std::map<std::string, ResidentTensor> &dst) const {
+        auto it = map.find(name);
+        if (it == map.end() || it->second.dtype != GgmlType::BF16 || !it->second.info ||
+            it->second.info->dims.size() < 2) return;
+        const size_t old_k = size_t(it->second.info->dims[0]);
+        const size_t rows = size_t(it->second.info->dims[1]);
+        if (col0 + col_count > old_k)
+            throw std::runtime_error("tp2_slice_bf16_cols_to out of bounds: " + name);
+        const size_t new_b = rows * col_count * 2U;
+        auto out = std::make_unique<gpu::Buffer<Byte>>(new_b);
+        gpu::check(hipMemcpy2DAsync(out->p, col_count * 2U,
+                                    it->second.dev->p + col0 * 2U, old_k * 2U,
+                                    col_count * 2U, rows, hipMemcpyDeviceToDevice, stream));
+        auto oi = std::make_unique<TensorInfo>(*it->second.info);
+        oi->dims[0] = std::uint64_t(col_count);
+        oi->nbytes = new_b;
+        ResidentTensor rt;
+        rt.info = oi.get();
+        rt.dtype = GgmlType::BF16;
+        rt.dev = std::move(out);
+        rt.owned_info = std::move(oi);
+        dst[name] = std::move(rt);
+    }
+    void tp2_slice_bf16_r_heads_to(const std::string &name, size_t r_count, size_t full_h,
+                                   size_t h0, size_t local_h, size_t head_dim,
+                                   STRIX_GN_API(Stream_t) stream,
+                                   std::map<std::string, ResidentTensor> &dst) const {
+        auto it = map.find(name);
+        if (it == map.end() || it->second.dtype != GgmlType::BF16 || !it->second.info ||
+            it->second.info->dims.size() < 2) return;
+        const size_t k = size_t(it->second.info->dims[0]);
+        const size_t old_rows = size_t(it->second.info->dims[1]);
+        if (old_rows != r_count * full_h * head_dim)
+            throw std::runtime_error("tp2_slice_bf16_r_heads_to shape mismatch: " + name);
+        const size_t new_rows = r_count * local_h * head_dim;
+        const size_t row_b = k * 2U;
+        const size_t chunk_b = local_h * head_dim * row_b;
+        const size_t src_stride_b = full_h * head_dim * row_b;
+        const size_t src_off_b = h0 * head_dim * row_b;
+        auto out = std::make_unique<gpu::Buffer<Byte>>(new_rows * row_b);
+        for (size_t r = 0; r < r_count; ++r) {
+            gpu::check(hipMemcpyAsync(out->p + r * chunk_b,
+                                      it->second.dev->p + r * src_stride_b + src_off_b,
+                                      chunk_b, hipMemcpyDeviceToDevice, stream));
+        }
+        auto oi = std::make_unique<TensorInfo>(*it->second.info);
+        oi->dims[1] = std::uint64_t(new_rows);
+        oi->nbytes = new_rows * row_b;
+        ResidentTensor rt;
+        rt.info = oi.get();
+        rt.dtype = GgmlType::BF16;
+        rt.dev = std::move(out);
+        rt.owned_info = std::move(oi);
+        dst[name] = std::move(rt);
+    }
+    void tp2_slice_f32_1d_to(const std::string &name, size_t off, size_t cnt,
+                             STRIX_GN_API(Stream_t) stream,
+                             std::map<std::string, ResidentTensor> &dst) const {
+        auto it = map.find(name);
+        if (it == map.end() || it->second.dtype != GgmlType::F32 || !it->second.info) return;
+        const size_t new_b = cnt * sizeof(float);
+        auto out = std::make_unique<gpu::Buffer<Byte>>(new_b);
+        gpu::check(hipMemcpyAsync(out->p, it->second.dev->p + off * sizeof(float), new_b,
+                                  hipMemcpyDeviceToDevice, stream));
+        auto oi = std::make_unique<TensorInfo>(*it->second.info);
+        oi->dims[0] = std::uint64_t(cnt);
+        oi->nbytes = new_b;
+        ResidentTensor rt;
+        rt.info = oi.get();
+        rt.dtype = GgmlType::F32;
+        rt.dev = std::move(out);
+        rt.owned_info = std::move(oi);
+        dst[name] = std::move(rt);
+    }
+    void tp2_slice_gdp_conv1d_to(const std::string &name, size_t full_h, size_t h0, size_t local_h,
+                                 STRIX_GN_API(Stream_t) stream,
+                                 std::map<std::string, ResidentTensor> &dst) const {
+        auto it = map.find(name);
+        if (it == map.end() || it->second.dtype != GgmlType::F32 || !it->second.info ||
+            it->second.info->dims.size() < 2) return;
+        const size_t taps = size_t(it->second.info->dims[0]);
+        const size_t old_ch = size_t(it->second.info->dims[1]);
+        const size_t q_tot = full_h * 128U, k_tot = 3U * full_h * 128U, v_tot = 3U * full_h * 64U;
+        if (old_ch != q_tot + k_tot + v_tot)
+            throw std::runtime_error("tp2_slice_gdp_conv1d_to shape mismatch: " + name);
+        const size_t new_ch = local_h * (128U + 384U + 192U);
+        const size_t ch_b = taps * sizeof(float);
+        auto out = std::make_unique<gpu::Buffer<Byte>>(new_ch * ch_b);
+        size_t dst_ch = 0;
+        gpu::check(hipMemcpyAsync(out->p + dst_ch * ch_b,
+                                  it->second.dev->p + (h0 * 128U) * ch_b,
+                                  local_h * 128U * ch_b, hipMemcpyDeviceToDevice, stream));
+        dst_ch += local_h * 128U;
+        for (size_t r = 0; r < 3U; ++r) {
+            gpu::check(hipMemcpyAsync(out->p + dst_ch * ch_b,
+                                      it->second.dev->p + (q_tot + r * full_h * 128U + h0 * 128U) * ch_b,
+                                      local_h * 128U * ch_b, hipMemcpyDeviceToDevice, stream));
+            dst_ch += local_h * 128U;
+        }
+        for (size_t r = 0; r < 3U; ++r) {
+            gpu::check(hipMemcpyAsync(out->p + dst_ch * ch_b,
+                                      it->second.dev->p + (q_tot + k_tot + r * full_h * 64U + h0 * 64U) * ch_b,
+                                      local_h * 64U * ch_b, hipMemcpyDeviceToDevice, stream));
+            dst_ch += local_h * 64U;
+        }
+        auto oi = std::make_unique<TensorInfo>(*it->second.info);
+        oi->dims[1] = std::uint64_t(new_ch);
+        oi->nbytes = new_ch * ch_b;
+        ResidentTensor rt;
+        rt.info = oi.get();
+        rt.dtype = GgmlType::F32;
+        rt.dev = std::move(out);
+        rt.owned_info = std::move(oi);
+        dst[name] = std::move(rt);
     }
     void tp2_slice_bf16_rows(const std::string &name, size_t row0, size_t row_count,
                              STRIX_GN_API(Stream_t) stream) {
@@ -2473,6 +2890,23 @@ struct ResidentStore {
             src_bf16, out->p, reinterpret_cast<std::uint16_t *>(out->p + packed_b), n_groups);
         gpu::check(hipStreamSynchronize(stream));
         return out;
+    }
+    void quantize_overlay_output_head_iu4(STRIX_GN_API(Stream_t) stream, size_t rows_override = 0) {
+        auto it = overlay_map.find("output.weight");
+        if (it == overlay_map.end() || it->second.dtype != GgmlType::BF16) return;
+        const size_t k = size_t(it->second.info->dims[0]);
+        const size_t rows = rows_override ? rows_override : size_t(it->second.info->dims[1]);
+        if ((k % 64U) != 0U) return;
+        auto out = build_head_iu4_soa(
+            reinterpret_cast<const std::uint16_t *>(it->second.dev->p), rows, k, stream);
+        const size_t out_b = out->n;
+        const size_t old_b = rows * k * 2U;
+        it->second.dev = std::move(out);
+        it->second.dtype = GgmlType::IU4_G64_SOA;
+        std::cout << "Overlay output.weight quant -> iu4_g64_soa: " << std::fixed << std::setprecision(2)
+                  << (double(old_b) / double(1ULL << 30)) << " -> "
+                  << (double(out_b) / double(1ULL << 30)) << " GiB ("
+                  << (double(out_b) / double(1ULL << 20)) << " MiB, sliced half head)\n";
     }
     void quantize_output_head_iu4(STRIX_GN_API(Stream_t) stream, size_t rows_override = 0) {
         auto it = map.find("output.weight");
@@ -2812,6 +3246,7 @@ struct DecodeGraph {
     STRIX_GN_API(Graph_t) graph = nullptr;
     STRIX_GN_API(GraphExec_t) exec = nullptr;
     bool captured = false;
+    strix::exec::GraphRouteCounter counter;
     DecodeGraph() = default;
     DecodeGraph(const DecodeGraph &) = delete;
     DecodeGraph &operator=(const DecodeGraph &) = delete;
@@ -2822,30 +3257,35 @@ struct DecodeGraph {
         captured = false;
     }
     template <class Fn> void launch(STRIX_GN_API(Stream_t) stream, Fn &&fn) {
-        if (captured) {
-            gpu::check(STRIX_GN_API(GraphLaunch)(exec, stream));
-            return;
+        if (!captured) {
+            const strix::exec::GraphRecording recording;
+            gpu::check(STRIX_GN_API(StreamBeginCapture)(stream, STRIX_GN_API(StreamCaptureModeGlobal)));
+            fn();
+            gpu::check(STRIX_GN_API(StreamEndCapture)(stream, &graph));
+            gpu::check(STRIX_GN_API(GraphInstantiate)(&exec, graph, nullptr, nullptr, 0));
+            captured = true;
+            counter.installed(recording);
         }
-        gpu::check(STRIX_GN_API(StreamBeginCapture)(stream, STRIX_GN_API(StreamCaptureModeGlobal)));
-        fn();
-        gpu::check(STRIX_GN_API(StreamEndCapture)(stream, &graph));
-        gpu::check(STRIX_GN_API(GraphInstantiate)(&exec, graph, nullptr, nullptr, 0));
-        captured = true;
         gpu::check(STRIX_GN_API(GraphLaunch)(exec, stream));
+        counter.launched();
     }
 };
 
 // ---------------------------------------------------------------------------
 // cuBLAS / hipBLAS BF16 / F32 GEMM wrapper
 // ---------------------------------------------------------------------------
-__global__ void bf16_to_f32_kernel(const std::uint16_t *__restrict__ src, float *__restrict__ dst, size_t n);
-
 struct CublasCtx {
 #if defined(__HIPCC__) && defined(STRIX_NANO_USE_HIPBLAS)
     static constexpr int kMoeStreams = 4;
     hipblasHandle_t handle = nullptr;
     hipblasHandle_t moe_handles[kMoeStreams]{};
     hipStream_t moe_streams[kMoeStreams]{};
+    // Grouped BLAS can fork independently at 16 rows, including during capture.
+    const nano_launch::WidthPolicy shexp_policy =
+        nano_launch::width_policy("STRIX_NANO_SHARED_FFN_OVERLAP_ALL");
+    const bool shexp_gfx1151 = is_gfx1151_wave32();
+    hipStream_t shexp_stream{};
+    hipEvent_t shexp_fork{}, shexp_join{};
     hipEvent_t moe_fork_ev{}, moe_join_ev[kMoeStreams]{};
     // gfx1151 WMMA fast path: hipblasGemmEx(BF16, BF16 -> BF16, COMPUTE_32F) is ~10x faster than BF16 -> F32!
     mutable std::uint16_t *c_bf16 = nullptr;
@@ -2871,6 +3311,16 @@ struct CublasCtx {
             gpu::check(hipEventCreateWithFlags(&moe_join_ev[i], hipEventDisableTiming));
         }
         gpu::check(hipEventCreateWithFlags(&moe_fork_ev, hipEventDisableTiming));
+        if (shexp_policy.extra_overlap(16U, shexp_gfx1151)) {
+            gpu::check(hipStreamCreateWithFlags(&shexp_stream, hipStreamNonBlocking));
+            gpu::check(hipEventCreateWithFlags(&shexp_fork, hipEventDisableTiming));
+            gpu::check(hipEventCreateWithFlags(&shexp_join, hipEventDisableTiming));
+        }
+        if (const char *pq = strix::envcfg::lookup_unrecorded("STRIX_NANO_PROBE_HW_QUEUES");
+            pq != nullptr && pq[0] == '1') {
+            const auto rep = strix::hip::core::probe_streams_concurrent(moe_streams, kMoeStreams);
+            std::cout << rep.summary() << "\n";
+        }
     }
     ~CublasCtx() {
         if (c_bf16) (void)hipFree(c_bf16);
@@ -2880,6 +3330,9 @@ struct CublasCtx {
             if (moe_handles[i]) (void)hipblasDestroy(moe_handles[i]);
             if (moe_streams[i]) (void)hipStreamDestroy(moe_streams[i]);
         }
+        if (shexp_join) (void)hipEventDestroy(shexp_join);
+        if (shexp_fork) (void)hipEventDestroy(shexp_fork);
+        if (shexp_stream) (void)hipStreamDestroy(shexp_stream);
         (void)hipEventDestroy(moe_fork_ev);
         if (handle) (void)hipblasDestroy(handle);
     }
@@ -3032,37 +3485,6 @@ struct CublasCtx {
 // ---------------------------------------------------------------------------
 // Core device kernels (decode + batched prefill + Blackwell TC MoE + reg GDP)
 // ---------------------------------------------------------------------------
-__global__ void bf16_to_f32_kernel(const std::uint16_t *__restrict__ src, float *__restrict__ dst, size_t n) {
-    const size_t idx4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t stride4 = size_t(gridDim.x) * blockDim.x;
-    const size_t n4 = n >> 2;
-    const uint2 *s2 = reinterpret_cast<const uint2 *>(src);
-    float4 *d4 = reinterpret_cast<float4 *>(dst);
-    for (size_t i = idx4; i < n4; i += stride4) {
-        const uint2 v = s2[i];
-        d4[i] = make_float4(bf16_to_f32(std::uint16_t(v.x)), bf16_to_f32(std::uint16_t(v.x >> 16)),
-                            bf16_to_f32(std::uint16_t(v.y)), bf16_to_f32(std::uint16_t(v.y >> 16)));
-    }
-    for (size_t idx = (n4 << 2) + idx4; idx < n; idx += stride4)
-        dst[idx] = bf16_to_f32(src[idx]);
-}
-
-__global__ void f32_to_bf16_kernel(const float *__restrict__ src, std::uint16_t *__restrict__ dst, size_t n) {
-    const size_t idx4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t stride4 = size_t(gridDim.x) * blockDim.x;
-    const size_t n4 = n >> 2;
-    const float4 *s4 = reinterpret_cast<const float4 *>(src);
-    uint2 *d2 = reinterpret_cast<uint2 *>(dst);
-    for (size_t i = idx4; i < n4; i += stride4) {
-        const float4 v = s4[i];
-        const unsigned b0 = f32_to_bf16_rne(v.x), b1 = f32_to_bf16_rne(v.y);
-        const unsigned b2 = f32_to_bf16_rne(v.z), b3 = f32_to_bf16_rne(v.w);
-        d2[i] = make_uint2(b0 | (b1 << 16U), b2 | (b3 << 16U));
-    }
-    for (size_t idx = (n4 << 2) + idx4; idx < n; idx += stride4)
-        dst[idx] = f32_to_bf16_rne(src[idx]);
-}
-
 __global__ void apply_sq_clamp_f32_to_bf16_kernel(const float *__restrict__ src,
                                                   std::uint16_t *__restrict__ dst, size_t n, float clamp) {
     const size_t idx4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -3928,6 +4350,7 @@ inline void ResidentStore::split_all_mxfp4_to_soa(STRIX_GN_API(Stream_t) stream,
         size_t rows = 1;
         for (size_t d = 1; d < it->second.info->dims.size(); ++d) rows *= size_t(it->second.info->dims[d]);
         const auto layout = strix::moe::make_mxfp4_soa_layout(rows, cols);
+        if (!it->second.dev) throw std::logic_error("SoA conversion requires original W2");
         if (layout.total_bytes != it->second.dev->n) continue;
         auto out = std::make_unique<gpu::Buffer<Byte>>(layout.total_bytes);
         const unsigned blocks = unsigned((layout.total_blocks + 255U) / 256U);
@@ -4219,68 +4642,57 @@ __global__ void extract_screened_reply_batch_kernel(
 }
 #endif
 
-// ---------------------------------------------------------------------------
-// MoE b17 device-indirect grouped (decode) & compact (MTP verify T<=8)
-// ---------------------------------------------------------------------------
-template <int RPB = 4>
-__global__ void moe_b17_up_grouped_kernel(const Byte *__restrict__ up_exps, const unsigned *__restrict__ d_ids,
-                                          const float *__restrict__ z, float *__restrict__ d_act,
-                                          unsigned latent, unsigned inter, float clamp) {
-    const unsigned slot = blockIdx.y, wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
-    const unsigned r = blockIdx.x * RPB + wid;
-    if (r >= inter) return;
-    const unsigned nblocks = latent >> 5;
-    const Byte *wrow = up_exps + (size_t(d_ids[slot]) * inter + r) * nblocks * 17U;
-    float sum = 0.f;
-    for (unsigned b = lane; b < nblocks; b += 32U)
-        sum += b17_dot32(wrow + b * 17U, z + b * 32U);
-    sum = warp_sum32(sum);
-    if (lane == 0) d_act[size_t(slot) * inter + r] = apply_sq_clamp(sum, clamp);
-}
-
-template <int RPB = 4>
-__global__ void moe_b17_down_grouped_kernel(const Byte *__restrict__ dn_exps, const unsigned *__restrict__ d_ids,
-                                            const float *__restrict__ d_act, float *__restrict__ d_slots,
-                                            unsigned inter, unsigned latent) {
-    const unsigned slot = blockIdx.y, wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
-    const unsigned r = blockIdx.x * RPB + wid;
-    if (r >= latent) return;
-    const unsigned nblocks = inter >> 5;
-    const Byte *wrow = dn_exps + (size_t(d_ids[slot]) * latent + r) * nblocks * 17U;
-    const float *act_row = d_act + size_t(slot) * inter;
-    float sum = 0.f;
-    for (unsigned b = lane; b < nblocks; b += 32U)
-        sum += b17_dot32(wrow + b * 17U, act_row + b * 32U);
-    sum = warp_sum32(sum);
-    if (lane == 0) d_slots[size_t(slot) * latent + r] = sum;
-}
-
 // On-device deduplication of active experts for MTP verify (T <= 8, total_slots <= 64).
 // Static launch grid + early exit when u >= *d_uniq_count => 100% HIP/CUDA Graph capturable!
 __global__ void moe_dedup_slots_kernel(const unsigned *__restrict__ d_ids, unsigned total_slots,
                                        unsigned *__restrict__ d_uniq_eid,
                                        std::uint64_t *__restrict__ d_uniq_mask,
                                        unsigned *__restrict__ d_uniq_count) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    unsigned ucount = 0;
-    for (unsigned s = 0; s < total_slots; ++s) {
-        const unsigned e = d_ids[s];
-        const std::uint64_t bit = std::uint64_t(1) << s;
-        bool found = false;
-        for (unsigned u = 0; u < ucount; ++u) {
-            if (d_uniq_eid[u] == e) {
-                d_uniq_mask[u] |= bit;
-                found = true;
+    if (blockIdx.x != 0) return;
+    __shared__ unsigned s_ids[64];
+    __shared__ unsigned s_is_first[64];
+    __shared__ std::uint64_t s_mask[64];
+    const unsigned s = threadIdx.x;
+    if (s < 64U) {
+        s_ids[s] = (s < total_slots) ? d_ids[s] : 0xFFFFFFFFU;
+        s_is_first[s] = 0U;
+        s_mask[s] = 0ULL;
+    }
+    __syncthreads();
+    if (s < total_slots && s < 64U) {
+        const unsigned e = s_ids[s];
+        bool first = true;
+        for (unsigned j = 0; j < s; ++j) {
+            if (s_ids[j] == e) {
+                first = false;
                 break;
             }
         }
-        if (!found) {
-            d_uniq_eid[ucount] = e;
-            d_uniq_mask[ucount] = bit;
-            ++ucount;
+        if (first) {
+            std::uint64_t mask = 0ULL;
+            for (unsigned j = s; j < total_slots; ++j) {
+                if (s_ids[j] == e) mask |= (std::uint64_t(1) << j);
+            }
+            s_is_first[s] = 1U;
+            s_mask[s] = mask;
         }
     }
-    *d_uniq_count = ucount;
+    __syncthreads();
+    if (total_slots == 0U) {
+        if (s == 0U) *d_uniq_count = 0U;
+        return;
+    }
+    if (s < total_slots && s < 64U) {
+        unsigned pos = 0U;
+        for (unsigned j = 0; j < s; ++j) pos += s_is_first[j];
+        if (s_is_first[s]) {
+            d_uniq_eid[pos] = s_ids[s];
+            d_uniq_mask[pos] = s_mask[s];
+        }
+        if (s + 1U == total_slots) {
+            *d_uniq_count = pos + s_is_first[s];
+        }
+    }
 }
 
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -4288,27 +4700,53 @@ __global__ void moe_dedup_slots_ep_kernel(const unsigned *__restrict__ d_ids, un
                                           unsigned *__restrict__ d_uniq_eid,
                                           std::uint64_t *__restrict__ d_uniq_mask,
                                           unsigned *__restrict__ d_uniq_count) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    unsigned ucount = 0;
-    for (unsigned s = 0; s < total_slots; ++s) {
-        const unsigned e = d_ids[s];
-        if (e == 0xFFFFFFFFU) continue;
-        const std::uint64_t bit = std::uint64_t(1) << s;
-        bool found = false;
-        for (unsigned u = 0; u < ucount; ++u) {
-            if (d_uniq_eid[u] == e) {
-                d_uniq_mask[u] |= bit;
-                found = true;
-                break;
+    if (blockIdx.x != 0) return;
+    __shared__ unsigned s_ids[64];
+    __shared__ unsigned s_is_first[64];
+    __shared__ std::uint64_t s_mask[64];
+    const unsigned s = threadIdx.x;
+    if (s < 64U) {
+        s_ids[s] = (s < total_slots) ? d_ids[s] : 0xFFFFFFFFU;
+        s_is_first[s] = 0U;
+        s_mask[s] = 0ULL;
+    }
+    __syncthreads();
+    if (s < total_slots && s < 64U) {
+        const unsigned e = s_ids[s];
+        if (e != 0xFFFFFFFFU) {
+            bool first = true;
+            for (unsigned j = 0; j < s; ++j) {
+                if (s_ids[j] == e) {
+                    first = false;
+                    break;
+                }
+            }
+            if (first) {
+                std::uint64_t mask = 0ULL;
+                for (unsigned j = s; j < total_slots; ++j) {
+                    if (s_ids[j] == e) mask |= (std::uint64_t(1) << j);
+                }
+                s_is_first[s] = 1U;
+                s_mask[s] = mask;
             }
         }
-        if (!found) {
-            d_uniq_eid[ucount] = e;
-            d_uniq_mask[ucount] = bit;
-            ++ucount;
+    }
+    __syncthreads();
+    if (total_slots == 0U) {
+        if (s == 0U) *d_uniq_count = 0U;
+        return;
+    }
+    if (s < total_slots && s < 64U) {
+        unsigned pos = 0U;
+        for (unsigned j = 0; j < s; ++j) pos += s_is_first[j];
+        if (s_is_first[s]) {
+            d_uniq_eid[pos] = s_ids[s];
+            d_uniq_mask[pos] = s_mask[s];
+        }
+        if (s + 1U == total_slots) {
+            *d_uniq_count = pos + s_is_first[s];
         }
     }
-    *d_uniq_count = ucount;
 }
 #endif
 
@@ -4399,7 +4837,8 @@ __global__ void moe_b17_down_compact_dedup_kernel(const Byte *__restrict__ dn_ex
                                                   const unsigned *__restrict__ d_uniq_count,
                                                   const float *__restrict__ d_act_orig,
                                                   float *__restrict__ d_slots_orig,
-                                                  unsigned inter, unsigned latent) {
+                                                  unsigned inter, unsigned latent,
+                                                  unsigned row_blocks = 0U) {
     const unsigned u = blockIdx.y;
     if (u >= *d_uniq_count) return;
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
@@ -4416,7 +4855,8 @@ __global__ void moe_b17_down_compact_dedup_kernel(const Byte *__restrict__ dn_ex
         mask &= (mask - 1ULL);
     }
     const unsigned nblocks = inter >> 5;
-    const Byte *wrow = dn_exps + (size_t(eid) * latent + r) * nblocks * 17U;
+    const unsigned pitch_blocks = row_blocks ? row_blocks : nblocks;
+    const Byte *wrow = dn_exps + (size_t(eid) * latent + r) * pitch_blocks * 17U;
     if (ns == 1) {
         const float *act_row = d_act_orig + size_t(slots[0]) * inter;
         float sum = 0.f;
@@ -4491,25 +4931,7 @@ __device__ __forceinline__ float b17_dot32_ih2(const Byte *__restrict__ p, const
         d[2] = __funnelshift_r(w2, w3, sh);
         d[3] = __funnelshift_r(w3, w4, sh);
     }
-    __half2 acc0 = __float2half2_rn(0.f);
-    __half2 acc1 = __float2half2_rn(0.f);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        unsigned h0, h1, h2, h3;
-        asm("{ .reg .b8 b0, b1, b2, b3;\n"
-            "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-            "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-            "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-            "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-            "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-            : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3) : "r"(d[i]));
-        acc0 = __hfma2(*reinterpret_cast<const __half2 *>(&h0), x2[i * 4 + 0], acc0);
-        acc1 = __hfma2(*reinterpret_cast<const __half2 *>(&h1), x2[i * 4 + 1], acc1);
-        acc0 = __hfma2(*reinterpret_cast<const __half2 *>(&h2), x2[i * 4 + 2], acc0);
-        acc1 = __hfma2(*reinterpret_cast<const __half2 *>(&h3), x2[i * 4 + 3], acc1);
-    }
-    const float2 af = __half22float2(__hadd2(acc0, acc1));
-    return (af.x + af.y) * scale;
+    return strix::moe::cuda::pair_dot_ih2(d, scale, x2);
 #else
     float scale;
     std::uint32_t d[4];
@@ -4599,25 +5021,7 @@ __device__ __forceinline__ float mxfp4_soa_dot32_ih2(const uint4 *__restrict__ c
     const uint4 v = __ldg(codes_ptr);
     const float scale = sf::e8m0(__ldg(scale_ptr));
     const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
-    __half2 acc0 = __float2half2_rn(0.f);
-    __half2 acc1 = __float2half2_rn(0.f);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        unsigned h0, h1, h2, h3;
-        asm("{ .reg .b8 b0, b1, b2, b3;\n"
-            "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-            "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-            "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-            "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-            "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-            : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3) : "r"(d[i]));
-        acc0 = __hfma2(*reinterpret_cast<const __half2 *>(&h0), x2[i * 4 + 0], acc0);
-        acc1 = __hfma2(*reinterpret_cast<const __half2 *>(&h1), x2[i * 4 + 1], acc1);
-        acc0 = __hfma2(*reinterpret_cast<const __half2 *>(&h2), x2[i * 4 + 2], acc0);
-        acc1 = __hfma2(*reinterpret_cast<const __half2 *>(&h3), x2[i * 4 + 3], acc1);
-    }
-    const float2 af = __half22float2(__hadd2(acc0, acc1));
-    return (af.x + af.y) * scale;
+    return strix::moe::cuda::pair_dot_ih2(d, scale, x2);
 #else
     (void)codes_ptr; (void)scale_ptr; (void)x2;
     return 0.f;
@@ -4676,6 +5080,158 @@ __global__ void moe_mxfp4_soa_down_sub16_ih2_kernel(const Byte *__restrict__ dn_
     if (lane == 0) d_slots[size_t(orig) * latent + r] = sum;
 }
 
+// Lossless skip-zero MXFP4_SOA W2 kernel (0 extra VRAM, untouched row-major weights/scales, 100% bit-exact).
+// Tracks 32-elem block non-zero mask during interleaved half2 staging via __ballot_sync (0 extra global loads/syncs)
+// and skips the MXFP4 weight load + scale load + unpack + FMA whenever all 32 activations in block b are zero.
+template <int RPB = 16>
+__global__ void moe_mxfp4_soa_down_sub16_ih2_skip_kernel(const Byte *__restrict__ dn_exps,
+                                                         const unsigned *__restrict__ d_ids,
+                                                         const float *__restrict__ d_act,
+                                                         float *__restrict__ d_slots,
+                                                         unsigned experts, unsigned inter, unsigned latent) {
+    __shared__ __half2 sa2[128 * 17];
+    __shared__ std::uint8_t blk_nz[128];
+    const unsigned orig = blockIdx.y;
+    const float *in = d_act + size_t(orig) * inter;
+    const unsigned sub = threadIdx.x >> 4, lane = threadIdx.x & 15U;
+    const unsigned half_shift = (threadIdx.x & 16U);
+#pragma unroll
+    for (unsigned iter = 0U; iter < 8U; ++iter) {
+        const unsigned b = iter * 16U + sub;
+        const __half2 h2 = __float22half2_rn(make_float2(__ldg(in + b * 32U + lane),
+                                                         __ldg(in + b * 32U + 16U + lane)));
+        sa2[b * 17U + lane] = h2;
+        const std::uint32_t bits = *reinterpret_cast<const std::uint32_t *>(&h2);
+        const unsigned wm = __ballot_sync(0xffffffffU, (bits & 0x7FFF7FFFU) != 0U);
+        if (lane == 0U) blk_nz[b] = (((wm >> half_shift) & 0xFFFFU) != 0U) ? 1U : 0U;
+    }
+    __syncthreads();
+    const unsigned r = blockIdx.x * RPB + sub;
+    if (r >= latent) return;
+    const size_t row_blk = (size_t(d_ids[orig]) * latent + r) * 128U;
+    const uint4 *codes = reinterpret_cast<const uint4 *>(dn_exps) + row_blk;
+    const Byte *scales = dn_exps + size_t(experts) * latent * 128U * 16U + row_blk;
+    float sum = 0.f;
+#pragma unroll
+    for (unsigned b = lane; b < 128U; b += 16U) {
+        if (blk_nz[b])
+            sum += mxfp4_soa_dot32_ih2(codes + b, scales + b, sa2 + b * 17U);
+    }
+    sum += __shfl_xor_sync(0xffffffffU, sum, 8);
+    sum += __shfl_xor_sync(0xffffffffU, sum, 4);
+    sum += __shfl_xor_sync(0xffffffffU, sum, 2);
+    sum += __shfl_xor_sync(0xffffffffU, sum, 1);
+    if (lane == 0) d_slots[size_t(orig) * latent + r] = sum;
+}
+
+// Diagnostic kernel (STRIX_NANO_W2_SPARSITY_STATS=1): exact post-W1 (ReLU^2) activation sparsity across granularities.
+// d_stats[0..8]: slots, nz_f32, nz_f16, nz_h2(2), nz_u32(8), nz_16, nz_32, nz_64, nz_slot(4096).
+__global__ void moe_w2_sparsity_stats_kernel(const float *__restrict__ d_act,
+                                             unsigned inter,
+                                             unsigned long long *__restrict__ d_stats) {
+    __shared__ std::uint8_t blk_nz[128];
+    const unsigned orig = blockIdx.x;
+    const float *in = d_act + size_t(orig) * inter;
+    const unsigned sub = threadIdx.x >> 4, lane = threadIdx.x & 15U;
+    const unsigned half_shift = (threadIdx.x & 16U);
+    unsigned c_f32 = 0U, c_f16 = 0U, c_h2 = 0U, c_u32 = 0U, c_16 = 0U, c_32 = 0U;
+#pragma unroll
+    for (unsigned iter = 0U; iter < 8U; ++iter) {
+        const unsigned b = iter * 16U + sub;
+        const float f0 = __ldg(in + b * 32U + lane);
+        const float f1 = __ldg(in + b * 32U + 16U + lane);
+        c_f32 += (f0 != 0.f) + (f1 != 0.f);
+        const __half2 h2 = __float22half2_rn(make_float2(f0, f1));
+        const std::uint32_t bits = *reinterpret_cast<const std::uint32_t *>(&h2);
+        c_f16 += ((bits & 0x7FFFU) != 0U) + (((bits >> 16) & 0x7FFFU) != 0U);
+        const unsigned nz = (bits & 0x7FFF7FFFU) != 0U;
+        c_h2 += nz;
+        const unsigned wm = __ballot_sync(0xffffffffU, nz);
+        if (lane == 0U) {
+            const unsigned hm = (wm >> half_shift) & 0xFFFFU;
+            c_u32 += ((hm & 0x000FU) != 0U) + ((hm & 0x00F0U) != 0U) +
+                     ((hm & 0x0F00U) != 0U) + ((hm & 0xF000U) != 0U);
+            c_16 += ((hm & 0x00FFU) != 0U) + ((hm & 0xFF00U) != 0U);
+            const unsigned bnz = (hm != 0U);
+            c_32 += bnz;
+            blk_nz[b] = static_cast<std::uint8_t>(bnz);
+        }
+    }
+    __syncthreads();
+    unsigned c_64 = 0U, c_slot = 0U;
+    if (threadIdx.x < 64U) {
+        c_64 = (blk_nz[threadIdx.x * 2U] | blk_nz[threadIdx.x * 2U + 1U]) != 0U;
+    }
+    if (threadIdx.x == 0U) {
+        unsigned any = 0U;
+        for (unsigned b = 0U; b < 128U; ++b) any |= blk_nz[b];
+        c_slot = (any != 0U);
+    }
+    // Warp reduce and accumulate into d_stats
+    auto red_add = [&](unsigned v, int idx) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffU, v, off);
+        if ((threadIdx.x & 31U) == 0U && v) atomicAdd(d_stats + idx, static_cast<unsigned long long>(v));
+    };
+    if (threadIdx.x == 0U) atomicAdd(d_stats + 0, 1ULL);
+    red_add(c_f32, 1);
+    red_add(c_f16, 2);
+    red_add(c_h2, 3);
+    red_add(c_u32, 4);
+    red_add(c_16, 5);
+    red_add(c_32, 6);
+    red_add(c_64, 7);
+    if (threadIdx.x == 0U && c_slot) atomicAdd(d_stats + 8, 1ULL);
+}
+
+// Joint sparsity across deduplicated tokens sharing an expert (for C=8 dedup128).
+// d_stats[9..12]: total_uniq_blk32, nz_uniq_blk32, total_uniq_blk64, nz_uniq_blk64.
+__global__ void moe_w2_dedup128_sparsity_stats_kernel(const std::uint64_t *__restrict__ d_uniq_mask,
+                                                      const unsigned *__restrict__ d_uniq_count,
+                                                      const float *__restrict__ d_act_orig,
+                                                      unsigned inter,
+                                                      unsigned long long *__restrict__ d_stats) {
+    const unsigned u = blockIdx.x;
+    if (u >= *d_uniq_count) return;
+    __shared__ std::uint8_t blk_nz[128];
+    unsigned slots[8];
+    int ns = 0;
+    for (int word = 0; word < 2; ++word) {
+        std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
+        while (mask && ns < 8) {
+            const int bit = __ffsll(static_cast<long long>(mask)) - 1;
+            slots[ns++] = unsigned(word * 64 + bit);
+            mask &= (mask - 1ULL);
+        }
+    }
+    if (threadIdx.x < 128U) blk_nz[threadIdx.x] = 0U;
+    __syncthreads();
+    const unsigned sub = threadIdx.x >> 4, lane = threadIdx.x & 15U;
+    const unsigned half_shift = (threadIdx.x & 16U);
+    for (int t = 0; t < ns; ++t) {
+        const float *in = d_act_orig + size_t(slots[t]) * inter;
+#pragma unroll
+        for (unsigned iter = 0U; iter < 8U; ++iter) {
+            const unsigned b = iter * 16U + sub;
+            const __half2 h2 = __float22half2_rn(make_float2(__ldg(in + b * 32U + lane),
+                                                             __ldg(in + b * 32U + 16U + lane)));
+            const std::uint32_t bits = *reinterpret_cast<const std::uint32_t *>(&h2);
+            const unsigned wm = __ballot_sync(0xffffffffU, (bits & 0x7FFF7FFFU) != 0U);
+            if (lane == 0U && (((wm >> half_shift) & 0xFFFFU) != 0U)) blk_nz[b] = 1U;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0U) {
+        unsigned nz32 = 0U, nz64 = 0U;
+        for (unsigned b = 0U; b < 128U; ++b) nz32 += blk_nz[b];
+        for (unsigned j = 0U; j < 64U; ++j) nz64 += (blk_nz[j * 2U] | blk_nz[j * 2U + 1U]);
+        atomicAdd(d_stats + 9, 128ULL);
+        atomicAdd(d_stats + 10, static_cast<unsigned long long>(nz32));
+        atomicAdd(d_stats + 11, 64ULL);
+        atomicAdd(d_stats + 12, static_cast<unsigned long long>(nz64));
+    }
+}
+
 // Active-expert deduplicated planar MXFP4_SOA UP for BM=2..4 (CUDA-Graph safe, static grid)
 template <int RPB = 64, int MAX_T = 4>
 __global__ void moe_mxfp4_soa_up_sub4_dedup_ih2_kernel(const Byte *__restrict__ up_exps,
@@ -4725,13 +5281,7 @@ __global__ void moe_mxfp4_soa_up_sub4_dedup_ih2_kernel(const Byte *__restrict__ 
         const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            asm("{ .reg .b8 b0, b1, b2, b3;\n"
-                "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-                "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-                "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-                "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-                "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-                : "=r"(h[i * 4 + 0]), "=r"(h[i * 4 + 1]), "=r"(h[i * 4 + 2]), "=r"(h[i * 4 + 3]) : "r"(d[i]));
+            strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
         }
         const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
 #pragma unroll
@@ -4810,13 +5360,7 @@ __global__ void moe_mxfp4_soa_down_sub16_dedup_ih2_kernel(const Byte *__restrict
         const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            asm("{ .reg .b8 b0, b1, b2, b3;\n"
-                "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-                "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-                "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-                "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-                "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-                : "=r"(h[i * 4 + 0]), "=r"(h[i * 4 + 1]), "=r"(h[i * 4 + 2]), "=r"(h[i * 4 + 3]) : "r"(d[i]));
+            strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
         }
         const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
         for (int t = 0; t < ns; ++t) {
@@ -4897,13 +5441,7 @@ __global__ void moe_mxfp4_soa_up_sub4_dedup128_ih2_kernel(const Byte *__restrict
         const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            asm("{ .reg .b8 b0, b1, b2, b3;\n"
-                "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-                "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-                "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-                "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-                "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-                : "=r"(h[i * 4 + 0]), "=r"(h[i * 4 + 1]), "=r"(h[i * 4 + 2]), "=r"(h[i * 4 + 3]) : "r"(d[i]));
+            strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
         }
         const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
 #pragma unroll
@@ -4986,13 +5524,7 @@ __global__ void moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel(const Byte *__restr
         const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            asm("{ .reg .b8 b0, b1, b2, b3;\n"
-                "  mov.b32 {b0, b1, b2, b3}, %4;\n"
-                "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-                "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-                "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-                "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
-                : "=r"(h[i * 4 + 0]), "=r"(h[i * 4 + 1]), "=r"(h[i * 4 + 2]), "=r"(h[i * 4 + 3]) : "r"(d[i]));
+            strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
         }
         const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
 #pragma unroll
@@ -5024,6 +5556,308 @@ __global__ void moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel(const Byte *__restr
             s += __shfl_xor_sync(0xffffffffU, s, 1);
             if (lane == 0) d_slots_orig[size_t(slots[t]) * latent + r] = s;
         }
+    }
+}
+
+// Lossless skip-zero 128-bit dedup MXFP4_SOA DOWN for C=8 (0 extra VRAM, untouched row-major weights/scales, 100% bit-exact).
+// Accumulates per-block active-token bitmask in registers during staging (0 extra global loads, 0 extra __syncthreads())
+// and skips weight load + unpack + FMA whenever all active tokens for this expert are zero in block b (and skips per-token FMA).
+template <int RPB = 64, int MAX_T = 8>
+__global__ void moe_mxfp4_soa_down_sub16_dedup128_ih2_skip_kernel(const Byte *__restrict__ dn_exps,
+                                                                  const unsigned *__restrict__ d_uniq_eid,
+                                                                  const std::uint64_t *__restrict__ d_uniq_mask,
+                                                                  const unsigned *__restrict__ d_uniq_count,
+                                                                  const float *__restrict__ d_act_orig,
+                                                                  float *__restrict__ d_slots_orig,
+                                                                  unsigned experts, unsigned inter, unsigned latent) {
+    const unsigned u = blockIdx.y;
+    if (u >= *d_uniq_count) return;
+    extern __shared__ __half2 sa2_dyn[];
+    __shared__ std::uint8_t blk_tmask[128];
+    constexpr unsigned kStride = 128U * 17U;
+    unsigned slots[MAX_T];
+    int ns = 0;
+    for (int word = 0; word < 2; ++word) {
+        std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
+        while (mask && ns < MAX_T) {
+            const int bit = __ffsll(static_cast<long long>(mask)) - 1;
+            slots[ns] = unsigned(word * 64 + bit);
+            ++ns;
+            mask &= (mask - 1ULL);
+        }
+    }
+    const unsigned sub = threadIdx.x >> 4, lane = threadIdx.x & 15U;
+    const unsigned half_shift = (threadIdx.x & 16U);
+    std::uint8_t tm0 = 0U, tm1 = 0U;
+    for (int t = 0; t < ns; ++t) {
+        const float *in = d_act_orig + size_t(slots[t]) * inter;
+        __half2 *dst = sa2_dyn + size_t(t) * kStride;
+        const std::uint8_t tbit = static_cast<std::uint8_t>(1U << t);
+        {
+            const unsigned b = sub;
+            const __half2 h2 = __float22half2_rn(make_float2(__ldg(in + b * 32U + lane),
+                                                             __ldg(in + b * 32U + 16U + lane)));
+            dst[b * 17U + lane] = h2;
+            const std::uint32_t bits = *reinterpret_cast<const std::uint32_t *>(&h2);
+            const unsigned wm = __ballot_sync(0xffffffffU, (bits & 0x7FFF7FFFU) != 0U);
+            if (((wm >> half_shift) & 0xFFFFU) != 0U) tm0 |= tbit;
+        }
+        {
+            const unsigned b = 64U + sub;
+            const __half2 h2 = __float22half2_rn(make_float2(__ldg(in + b * 32U + lane),
+                                                             __ldg(in + b * 32U + 16U + lane)));
+            dst[b * 17U + lane] = h2;
+            const std::uint32_t bits = *reinterpret_cast<const std::uint32_t *>(&h2);
+            const unsigned wm = __ballot_sync(0xffffffffU, (bits & 0x7FFF7FFFU) != 0U);
+            if (((wm >> half_shift) & 0xFFFFU) != 0U) tm1 |= tbit;
+        }
+    }
+    if (lane == 0U) {
+        blk_tmask[sub] = tm0;
+        blk_tmask[64U + sub] = tm1;
+    }
+    __syncthreads();
+    const unsigned r = blockIdx.x * RPB + sub;
+    if (r >= latent) return;
+    const size_t row_blk = (size_t(d_uniq_eid[u]) * latent + r) * 128U;
+    const uint4 *codes = reinterpret_cast<const uint4 *>(dn_exps) + row_blk;
+    const Byte *scales = dn_exps + size_t(experts) * latent * 128U * 16U + row_blk;
+    float sums[MAX_T]{};
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#pragma unroll
+    for (unsigned b = lane; b < 128U; b += 16U) {
+        const unsigned tm = blk_tmask[b];
+        if (!tm) continue;
+        const uint4 v = __ldg(codes + b);
+        const float scale = sf::e8m0(__ldg(scales + b));
+        unsigned h[16];
+        const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
+        }
+        const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (tm & (1U << t)) {
+                const __half2 *x2 = sa2_dyn + size_t(t) * kStride + b * 17U;
+                __half2 acc0 = __float2half2_rn(0.f);
+                __half2 acc1 = __float2half2_rn(0.f);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    acc0 = __hfma2(wh2[i * 4 + 0], x2[i * 4 + 0], acc0);
+                    acc1 = __hfma2(wh2[i * 4 + 1], x2[i * 4 + 1], acc1);
+                    acc0 = __hfma2(wh2[i * 4 + 2], x2[i * 4 + 2], acc0);
+                    acc1 = __hfma2(wh2[i * 4 + 3], x2[i * 4 + 3], acc1);
+                }
+                const float2 af = __half22float2(__hadd2(acc0, acc1));
+                sums[t] = fmaf(af.x + af.y, scale, sums[t]);
+            }
+        }
+    }
+#endif
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (t < ns) {
+            float s = sums[t];
+            s += __shfl_xor_sync(0xffffffffU, s, 8);
+            s += __shfl_xor_sync(0xffffffffU, s, 4);
+            s += __shfl_xor_sync(0xffffffffU, s, 2);
+            s += __shfl_xor_sync(0xffffffffU, s, 1);
+            if (lane == 0) d_slots_orig[size_t(slots[t]) * latent + r] = s;
+        }
+    }
+}
+
+// Multiword mask active-expert deduplicated planar MXFP4_SOA UP (chunked TILE_T=8, zero dropped tokens).
+template <int RPB = 64, int MAX_T = 8, int MASK_WORDS = 4>
+__global__ void moe_mxfp4_soa_up_sub4_dedup256_ih2_kernel(const Byte *__restrict__ up_exps,
+                                                          const unsigned *__restrict__ d_uniq_eid,
+                                                          const std::uint64_t *__restrict__ d_uniq_mask,
+                                                          const unsigned *__restrict__ d_uniq_count,
+                                                          const float *__restrict__ z_b,
+                                                          float *__restrict__ d_act_orig,
+                                                          unsigned experts, unsigned latent, unsigned inter,
+                                                          unsigned top_k, float clamp) {
+    const unsigned u = blockIdx.y;
+    if (u >= *d_uniq_count) return;
+    __shared__ __half2 sz2[MAX_T][24 * 17];
+    const unsigned sub = threadIdx.x >> 2, lane = threadIdx.x & 3U;
+    const unsigned r = blockIdx.x * RPB + sub;
+    const size_t row_blk = (size_t(d_uniq_eid[u]) * inter + r) * 24U;
+    const uint4 *codes = reinterpret_cast<const uint4 *>(up_exps) + row_blk;
+    const Byte *scales = up_exps + size_t(experts) * inter * 24U * 16U + row_blk;
+    int word = 0;
+    std::uint64_t cur_mask = d_uniq_mask[u * MASK_WORDS + 0U];
+    while (true) {
+        unsigned slots[MAX_T];
+        unsigned toks[MAX_T];
+        int ns = 0;
+        while (ns < MAX_T) {
+            while (cur_mask == 0ULL) {
+                ++word;
+                if (word >= MASK_WORDS) break;
+                cur_mask = d_uniq_mask[u * MASK_WORDS + unsigned(word)];
+            }
+            if (word >= MASK_WORDS) break;
+            const int bit = __ffsll(static_cast<long long>(cur_mask)) - 1;
+            const unsigned s = unsigned(word * 64 + bit);
+            slots[ns] = s;
+            toks[ns] = s / top_k;
+            ++ns;
+            cur_mask &= (cur_mask - 1ULL);
+        }
+        if (ns == 0) break;
+        for (int t = 0; t < ns; ++t) {
+            const float *in = z_b + size_t(toks[t]) * latent;
+            for (unsigned idx = threadIdx.x; idx < 24U * 16U; idx += blockDim.x) {
+                const unsigned b = idx >> 4U;
+                const unsigned i = idx & 15U;
+                sz2[t][b * 17U + i] = __float22half2_rn(make_float2(__ldg(in + b * 32U + i), __ldg(in + b * 32U + 16U + i)));
+            }
+        }
+        __syncthreads();
+        if (r < inter) {
+            float sums[MAX_T]{};
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#pragma unroll
+            for (unsigned b = lane; b < 24U; b += 4U) {
+                const uint4 v = __ldg(codes + b);
+                const float scale = sf::e8m0(__ldg(scales + b));
+                unsigned h[16];
+                const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
+                }
+                const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (t < ns) {
+                        const __half2 *x2 = sz2[t] + b * 17U;
+                        __half2 acc0 = __float2half2_rn(0.f);
+                        __half2 acc1 = __float2half2_rn(0.f);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            acc0 = __hfma2(wh2[i * 4 + 0], x2[i * 4 + 0], acc0);
+                            acc1 = __hfma2(wh2[i * 4 + 1], x2[i * 4 + 1], acc1);
+                            acc0 = __hfma2(wh2[i * 4 + 2], x2[i * 4 + 2], acc0);
+                            acc1 = __hfma2(wh2[i * 4 + 3], x2[i * 4 + 3], acc1);
+                        }
+                        const float2 af = __half22float2(__hadd2(acc0, acc1));
+                        sums[t] = fmaf(af.x + af.y, scale, sums[t]);
+                    }
+                }
+            }
+#endif
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (t < ns) {
+                    float s = sums[t];
+                    s += __shfl_xor_sync(0xffffffffU, s, 2);
+                    s += __shfl_xor_sync(0xffffffffU, s, 1);
+                    if (lane == 0) d_act_orig[size_t(slots[t]) * inter + r] = apply_sq_clamp(s, clamp);
+                }
+            }
+        }
+        if (word >= MASK_WORDS && cur_mask == 0ULL) break;
+        __syncthreads();
+    }
+}
+
+// Multiword mask active-expert deduplicated planar MXFP4_SOA DOWN (chunked TILE_T=8, dynamic smem 69,632 B).
+template <int RPB = 64, int MAX_T = 8, int MASK_WORDS = 4>
+__global__ void moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel(const Byte *__restrict__ dn_exps,
+                                                             const unsigned *__restrict__ d_uniq_eid,
+                                                             const std::uint64_t *__restrict__ d_uniq_mask,
+                                                             const unsigned *__restrict__ d_uniq_count,
+                                                             const float *__restrict__ d_act_orig,
+                                                             float *__restrict__ d_slots_orig,
+                                                             unsigned experts, unsigned inter, unsigned latent) {
+    const unsigned u = blockIdx.y;
+    if (u >= *d_uniq_count) return;
+    extern __shared__ __half2 sa2_dyn[];
+    constexpr unsigned kStride = 128U * 17U;
+    const unsigned sub = threadIdx.x >> 4, lane = threadIdx.x & 15U;
+    const unsigned r = blockIdx.x * RPB + sub;
+    const size_t row_blk = (size_t(d_uniq_eid[u]) * latent + r) * 128U;
+    const uint4 *codes = reinterpret_cast<const uint4 *>(dn_exps) + row_blk;
+    const Byte *scales = dn_exps + size_t(experts) * latent * 128U * 16U + row_blk;
+    int word = 0;
+    std::uint64_t cur_mask = d_uniq_mask[u * MASK_WORDS + 0U];
+    while (true) {
+        unsigned slots[MAX_T];
+        int ns = 0;
+        while (ns < MAX_T) {
+            while (cur_mask == 0ULL) {
+                ++word;
+                if (word >= MASK_WORDS) break;
+                cur_mask = d_uniq_mask[u * MASK_WORDS + unsigned(word)];
+            }
+            if (word >= MASK_WORDS) break;
+            const int bit = __ffsll(static_cast<long long>(cur_mask)) - 1;
+            slots[ns] = unsigned(word * 64 + bit);
+            ++ns;
+            cur_mask &= (cur_mask - 1ULL);
+        }
+        if (ns == 0) break;
+        for (int t = 0; t < ns; ++t) {
+            const float *in = d_act_orig + size_t(slots[t]) * inter;
+            __half2 *dst = sa2_dyn + size_t(t) * kStride;
+            for (unsigned idx = threadIdx.x; idx < 128U * 16U; idx += blockDim.x) {
+                const unsigned b = idx >> 4U;
+                const unsigned i = idx & 15U;
+                dst[b * 17U + i] = __float22half2_rn(make_float2(__ldg(in + b * 32U + i), __ldg(in + b * 32U + 16U + i)));
+            }
+        }
+        __syncthreads();
+        if (r < latent) {
+            float sums[MAX_T]{};
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#pragma unroll
+            for (unsigned b = lane; b < 128U; b += 16U) {
+                const uint4 v = __ldg(codes + b);
+                const float scale = sf::e8m0(__ldg(scales + b));
+                unsigned h[16];
+                const std::uint32_t d[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    strix::moe::cuda::unpack_e2m1x8(d[i], h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
+                }
+                const __half2 *wh2 = reinterpret_cast<const __half2 *>(h);
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (t < ns) {
+                        const __half2 *x2 = sa2_dyn + size_t(t) * kStride + b * 17U;
+                        __half2 acc0 = __float2half2_rn(0.f);
+                        __half2 acc1 = __float2half2_rn(0.f);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            acc0 = __hfma2(wh2[i * 4 + 0], x2[i * 4 + 0], acc0);
+                            acc1 = __hfma2(wh2[i * 4 + 1], x2[i * 4 + 1], acc1);
+                            acc0 = __hfma2(wh2[i * 4 + 2], x2[i * 4 + 2], acc0);
+                            acc1 = __hfma2(wh2[i * 4 + 3], x2[i * 4 + 3], acc1);
+                        }
+                        const float2 af = __half22float2(__hadd2(acc0, acc1));
+                        sums[t] = fmaf(af.x + af.y, scale, sums[t]);
+                    }
+                }
+            }
+#endif
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (t < ns) {
+                    float s = sums[t];
+                    s += __shfl_xor_sync(0xffffffffU, s, 8);
+                    s += __shfl_xor_sync(0xffffffffU, s, 4);
+                    s += __shfl_xor_sync(0xffffffffU, s, 2);
+                    s += __shfl_xor_sync(0xffffffffU, s, 1);
+                    if (lane == 0) d_slots_orig[size_t(slots[t]) * latent + r] = s;
+                }
+            }
+        }
+        if (word >= MASK_WORDS && cur_mask == 0ULL) break;
+        __syncthreads();
     }
 }
 #endif
@@ -5196,12 +6030,13 @@ __global__ void moe_b17_up_compact_kernel(const Byte *__restrict__ up_exps, cons
 template <int RPB = 4>
 __global__ void moe_b17_down_compact_kernel(const Byte *__restrict__ dn_exps, const unsigned *__restrict__ d_ids_b,
                                             const float *__restrict__ d_act_orig, float *__restrict__ d_slots_orig,
-                                            unsigned inter, unsigned latent) {
+                                            unsigned inter, unsigned latent, unsigned row_blocks = 0U) {
     const unsigned orig = blockIdx.y, wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
     const unsigned r = blockIdx.x * RPB + wid;
     if (r >= latent) return;
     const unsigned nblocks = inter >> 5;
-    const Byte *wrow = dn_exps + (size_t(d_ids_b[orig]) * latent + r) * nblocks * 17U;
+    const unsigned pitch_blocks = row_blocks ? row_blocks : nblocks;
+    const Byte *wrow = dn_exps + (size_t(d_ids_b[orig]) * latent + r) * pitch_blocks * 17U;
     const float *act_row = d_act_orig + size_t(orig) * inter;
     float sum = 0.f;
     for (unsigned b = lane; b < nblocks; b += 32U)
@@ -5211,6 +6046,45 @@ __global__ void moe_b17_down_compact_kernel(const Byte *__restrict__ dn_exps, co
 }
 
 #ifdef __HIPCC__
+inline bool gfx1151_wave32() {
+    int device = -1;
+    gpu::check(hipGetDevice(&device));
+    static thread_local int cached = -1;
+    static thread_local bool admitted = false;
+    if (cached != device) {
+        hipDeviceProp_t props{};
+        gpu::check(hipGetDeviceProperties(&props, device));
+        admitted = props.warpSize == 32 && std::strncmp(props.gcnArchName, "gfx1151", 7) == 0 &&
+                   (props.gcnArchName[7] == 0 || props.gcnArchName[7] == ':');
+        cached = device;
+    }
+    return admitted;
+}
+
+inline bool use_b17_wave32(unsigned latent, unsigned inter) {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_B17_WAVE32", false);
+    return enabled && latent == 768 && inter == 4096 && gfx1151_wave32();
+}
+
+inline void launch_b17_up_compact(STRIX_GN_API(Stream_t) stream, unsigned slots,
+                                  const Byte *w, const unsigned *ids, const float *x, float *out,
+                                  unsigned latent, unsigned inter, unsigned top_k, float clamp) {
+    if (use_b17_wave32(latent, inter)) {
+        strix::core::moe_wave32::compact_b17_kernel<768, true>
+            <<<dim3(inter / 16, slots), 128, 0, stream>>>(w, ids, x, out, inter, top_k, clamp);
+        return;
+    }
+    moe_b17_up_compact_kernel<4><<<dim3((inter + 3) / 4, slots), 128, 0, stream>>>(
+        w, ids, x, out, latent, inter, top_k, clamp);
+}
+
+inline void launch_b17_down_compact(STRIX_GN_API(Stream_t) stream, unsigned slots,
+                                    const Byte *w, const unsigned *ids, const float *x, float *out,
+                                    unsigned inter, unsigned latent, unsigned row_blocks = 0U) {
+    moe_b17_down_compact_kernel<4><<<dim3((latent + 3) / 4, slots), 128, 0, stream>>>(
+        w, ids, x, out, inter, latent, row_blocks);
+}
+
 template <int RPB = 4>
 __global__ void moe_mxfp4_soa_up_compact_kernel(const Byte *__restrict__ up_exps,
                                                 const unsigned *__restrict__ d_ids_b,
@@ -5384,6 +6258,104 @@ __global__ void moe_mxfp4_soa_down_compact_dedup_kernel(const Byte *__restrict__
 }
 #endif
 
+inline bool pair_device_admitted() {
+#ifdef __HIPCC__
+    if (!gfx1151_wave32()) return false;
+#else
+    int device = 0;
+    gpu::check(cudaGetDevice(&device));
+    static thread_local int cached = -1;
+    static thread_local bool admitted = false;
+    if (device != cached) {
+        cudaFuncAttributes attr{};
+        gpu::check(cudaFuncGetAttributes(&attr, strix::moe::cuda::w2_pair_sparse_kernel<1, true>));
+        admitted = attr.binaryVersion == 120 && attr.ptxVersion >= 120;
+        cached = device;
+    }
+    if (!admitted) return false;
+#endif
+    return true;
+}
+
+inline bool pair_down_shape(const ResidentTensor& t, unsigned experts) {
+    namespace pair = nano_w2_pair_sparse;
+    if (!t.info || t.dtype != GgmlType::MXFP4) return false;
+    const auto& dims = t.info->dims;
+    return (dims.size() == 3 || (dims.size() == 4 && dims[3] == 1)) &&
+           dims[0] == pair::H && dims[1] == pair::D && dims[2] == experts &&
+           t.info->nbytes == pair::memory_budget_bytes(1, experts);
+}
+
+#ifdef __HIPCC__
+// Validate the same routed blocks as forward before committing to deferred packing.
+inline bool pair_down_ready(const ResidentStore& store, unsigned layers) {
+    namespace pair = nano_w2_pair_sparse;
+    unsigned routed = 0;
+    for (unsigned l = 0; l < layers; ++l) {
+        const auto prefix = "blk." + std::to_string(l) + ".";
+        const auto up = store.map.find(prefix + "ffn_up_exps.weight");
+        if (up == store.map.end()) continue;
+        const auto down = store.map.find(prefix + "ffn_down_exps.weight");
+        if (up->second.dtype != GgmlType::MXFP4 || down == store.map.end() ||
+            !pair_down_shape(down->second, pair::E) || !down->second.dev ||
+            down->second.dev->n != pair::memory_budget_bytes(1) || down->second.pair_planes)
+            return false;
+        ++routed;
+    }
+    return routed == pair::moe_layers;
+}
+#endif
+
+inline void prepare_pair_down(ResidentStore& store, unsigned experts, STRIX_GN_API(Stream_t) stream,
+                              unsigned replace_layers = 0, ResidentStore* draft = nullptr) {
+    namespace pair = nano_w2_pair_sparse;
+    if (!pair::enabled() || !experts || experts > pair::E || !pair_device_admitted()) return;
+    const auto bytes = pair::memory_budget_bytes(1, experts);
+    const auto count = bytes / 17;
+    std::unique_ptr<gpu::Buffer<Byte>> dst;
+    const auto pack = [&](ResidentTensor& t, bool recycle) {
+        if (!t.dev || t.dev->n != bytes || t.pair_planes)
+            throw std::logic_error("unexpected W2 ownership");
+        if (!dst) dst = std::make_unique<gpu::Buffer<Byte>>(bytes);
+        moe::w2_pair_detail::pack_planes<<<unsigned((count + 255) / 256), 256, 0, stream>>>(
+            t.original_down(), dst->p, count, pair::H / 32, pair::D);
+        gpu::check(STRIX_GN_API(GetLastError)());
+        if (replace_layers) gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+        t.pair_planes = std::move(dst);
+        // After synchronization the previous source can be the next destination.
+        // Only the final source is freed. Each layer still owns exactly one buffer.
+        if (recycle) dst = std::move(t.dev);
+        else if (replace_layers) t.dev.reset();
+        else store.total_bytes += bytes;
+    };
+    if (replace_layers) {
+        if (draft) pack(draft->map.at("blk.40.ffn_down_exps.weight"), true);
+        unsigned remaining = pair::moe_layers;
+        for (unsigned l = 0; l < replace_layers; ++l) {
+            const auto prefix = "blk." + std::to_string(l) + ".";
+            if (store.map.count(prefix + "ffn_up_exps.weight"))
+                pack(store.map.at(prefix + "ffn_down_exps.weight"), --remaining != 0);
+        }
+        return;
+    }
+    for (auto& [name, t] : store.map)
+        if (name.ends_with("ffn_down_exps.weight") && pair_down_shape(t, experts)) pack(t, false);
+    gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+}
+
+inline bool launch_pair_down(STRIX_GN_API(Stream_t) stream, const ResidentTensor& down, unsigned rows,
+                             unsigned experts, unsigned latent, const unsigned* ids, unsigned slots,
+                             const float* act, float* out) {
+    namespace pair = nano_w2_pair_sparse;
+    if (!down.pair_planes || !pair::routed_slots(rows, slots, !down.dev) || latent != pair::D) return false;
+    STRIX_GN_API(Error_t) status{};
+    if (!pair::try_launch_routed(down.pair_planes->p, experts, ids, slots,
+                                 act, out, stream, status)) return false;
+    gpu::check(status);
+    return true;
+}
+
+
 __global__ void moe_combine_rmsnorm_kernel(const float *__restrict__ d_slots, const float *__restrict__ d_weights,
                                            const float *__restrict__ gain, float *__restrict__ out,
                                            unsigned latent, unsigned top_k, float scale, float eps) {
@@ -5468,10 +6440,21 @@ static constexpr unsigned kEpInvalidExpert = 0xFFFFFFFFU;
 
 __global__ void ep_remap_ids_kernel(const unsigned *__restrict__ global_ids,
                                     unsigned *__restrict__ local_ids,
-                                    unsigned n, unsigned ep_start, unsigned ep_count) {
+                                    unsigned n, unsigned ep_start, unsigned ep_count,
+                                    bool filter, unsigned scale = 1U, unsigned offset = 0U) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const unsigned id = global_ids[i];
+    if (scale > 1U) {
+        local_ids[i] = id * scale + offset;
+        return;
+    }
+    if (filter) {
+        // Preserve token-major slot order for the existing scatter and combine passes.
+        const unsigned slot[]{id};
+        local_ids[i] = strix::moe::ep2_route_filter(slot, 1, ep_start, ep_count).local_ids[0];
+        return;
+    }
     local_ids[i] = (id >= ep_start && id < ep_start + ep_count) ? (id - ep_start) : kEpInvalidExpert;
 }
 
@@ -5594,7 +6577,9 @@ __global__ void ep_add_offset_kernel(unsigned *__restrict__ ids, unsigned n, uns
 // Norms, HC, Embed, Routing
 // ---------------------------------------------------------------------------
 __global__ void rmsnorm_fast_kernel(const float *__restrict__ src, float *__restrict__ dst,
-                                    const float *__restrict__ gain, unsigned n, float eps) {
+                                    const float *__restrict__ gain, unsigned n, float eps,
+                                    float *__restrict__ dst1 = nullptr,
+                                    const float *__restrict__ gain1 = nullptr) {
     __shared__ float smem[32];
     float ss = 0.f;
     for (unsigned j = threadIdx.x; j < n; j += blockDim.x) {
@@ -5602,8 +6587,16 @@ __global__ void rmsnorm_fast_kernel(const float *__restrict__ src, float *__rest
         ss += v * v;
     }
     const float inv = rsqrtf(block_sum(ss, smem) / float(n) + eps);
-    for (unsigned j = threadIdx.x; j < n; j += blockDim.x)
-        dst[j] = src[j] * gain[j] * inv;
+    if (dst1 != nullptr) {
+        for (unsigned j = threadIdx.x; j < n; j += blockDim.x) {
+            const float v = src[j];
+            dst[j] = v * gain[j] * inv;
+            dst1[j] = v * gain1[j] * inv;
+        }
+    } else {
+        for (unsigned j = threadIdx.x; j < n; j += blockDim.x)
+            dst[j] = src[j] * gain[j] * inv;
+    }
 }
 
 __global__ void layernorm_fast_kernel(const float *__restrict__ src, float *__restrict__ dst,
@@ -5623,40 +6616,7 @@ __global__ void layernorm_fast_kernel(const float *__restrict__ src, float *__re
         dst[j] = (src[j] - mean) * gain[j] * inv + (bias ? bias[j] : 0.f);
 }
 
-__global__ void layernorm_batch_kernel(const float *__restrict__ src_b, float *__restrict__ dst_b,
-                                       const float *__restrict__ gain, const float *__restrict__ bias,
-                                       unsigned n, float eps) {
-    __shared__ float smem[32];
-    const unsigned t = blockIdx.x;
-    const float *src = src_b + size_t(t) * n;
-    float *dst = dst_b + size_t(t) * n;
-    float sum = 0.f;
-    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) sum += src[j];
-    const float mean = block_sum(sum, smem) / float(n);
-    float ss = 0.f;
-    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) {
-        const float a = src[j] - mean;
-        ss += a * a;
-    }
-    const float inv = rsqrtf(block_sum(ss, smem) / float(n) + eps);
-    for (unsigned j = threadIdx.x; j < n; j += blockDim.x)
-        dst[j] = (src[j] - mean) * gain[j] * inv + (bias ? bias[j] : 0.f);
-}
-
-__global__ void hc_read_rmsnorm_fused_kernel(const float *__restrict__ lanes, const float *__restrict__ w,
-                                             const float *__restrict__ gain, float *__restrict__ dst,
-                                             unsigned H, unsigned n_lanes, float eps) {
-    __shared__ float smem[32];
-    float ss = 0.f;
-    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
-        float s = 0.f;
-        for (unsigned i = 0; i < n_lanes; ++i) s += w[i] * lanes[size_t(i) * H + j];
-        dst[j] = s;
-        ss += s * s;
-    }
-    const float inv = rsqrtf(block_sum(ss, smem) / float(H) + eps);
-    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) dst[j] = dst[j] * gain[j] * inv;
-}
+using strix::core::layernorm_batch_kernel;
 
 __global__ void hc_read_rmsnorm_batch_kernel(const float *__restrict__ lanes_b, const float *__restrict__ w,
                                              const float *__restrict__ gain, float *__restrict__ dst_b,
@@ -5871,12 +6831,19 @@ __global__ void hc_read_rmsnorm_pair_batch_kernel(const float *__restrict__ lane
 // Fused FFN hc_write_add(a + optional b) -> optional hc_read_rmsnorm(dst0) + hc_read_rmsnorm(dst1).
 // Eliminates 39 tiny launches and 39 lanes[] HBM round-trips per decode token across l=0..n_layers-2.
 // Exact fast path for Nano-95B (H=3072 = 768 float4s = 3 float4s/thread, n_lanes=3, zero global readback).
+// Standalone paired reads apply gain before inverse RMS. Preserve that
+// rounding boundary when folding a mixer-only layer into the next read.
+template<bool GainFirst = false>
 __global__ void hc_write_add_read_rmsnorm_pair_batch_kernel(
     float *__restrict__ lanes_b, const float *__restrict__ mix, const float *__restrict__ w_write,
     const float *__restrict__ a_b, const float *__restrict__ b_b,
     const float *__restrict__ w_read0, const float *__restrict__ gain0, float *__restrict__ dst0_b,
     const float *__restrict__ w_read1, const float *__restrict__ gain1, float *__restrict__ dst1_b,
-    unsigned H, unsigned n_lanes, float eps) {
+    unsigned H, unsigned n_lanes, float eps, [[maybe_unused]] bool one_barrier = false
+#ifdef __HIPCC__
+    , _Float16 *__restrict__ fp16_dst1 = nullptr
+#endif
+    ) {
     __shared__ float smem0[32];
     __shared__ float smem1[32];
     const unsigned t = blockIdx.x;
@@ -5936,8 +6903,22 @@ __global__ void hc_write_add_read_rmsnorm_pair_batch_kernel(
                 ss1 = fmaf(v1[i].x, v1[i].x, fmaf(v1[i].y, v1[i].y, fmaf(v1[i].z, v1[i].z, fmaf(v1[i].w, v1[i].w, ss1))));
             }
         }
-        const float inv0 = rsqrtf(block_sum(ss0, smem0) / 3072.f + eps);
-        const float inv1 = w_read1 ? rsqrtf(block_sum(ss1, smem1) / 3072.f + eps) : 0.f;
+#ifdef __HIPCC__
+        if (one_barrier) {
+            if (w_read1)
+                strix::hip::core::hc::reduce_row256<true>(ss0, ss1, smem0, smem1);
+            else
+                strix::hip::core::hc::reduce_row256<false>(ss0, ss1, smem0, nullptr);
+        } else if (w_read1) {
+            strix::hip::core::hc::reduce_row256<true, false>(ss0, ss1, smem0, smem1);
+        } else
+#endif
+        {
+            ss0 = block_sum(ss0, smem0);
+            if (w_read1) ss1 = block_sum(ss1, smem1);
+        }
+        const float inv0 = rsqrtf(ss0 / 3072.f + eps);
+        const float inv1 = w_read1 ? rsqrtf(ss1 / 3072.f + eps) : 0.f;
         const float4 *g0 = reinterpret_cast<const float4 *>(gain0);
         const float4 *g1 = gain1 ? reinterpret_cast<const float4 *>(gain1) : nullptr;
         float4 *d0 = reinterpret_cast<float4 *>(dst0);
@@ -5946,12 +6927,34 @@ __global__ void hc_write_add_read_rmsnorm_pair_batch_kernel(
         for (int i = 0; i < 3; ++i) {
             const unsigned idx = threadIdx.x + unsigned(i) * 256U;
             const float4 gv0 = __ldg(g0 + idx);
-            d0[idx] = make_float4(v0[i].x * inv0 * gv0.x, v0[i].y * inv0 * gv0.y,
-                                  v0[i].z * inv0 * gv0.z, v0[i].w * inv0 * gv0.w);
+            if constexpr (GainFirst)
+                d0[idx] = make_float4(v0[i].x * gv0.x * inv0, v0[i].y * gv0.y * inv0,
+                                      v0[i].z * gv0.z * inv0, v0[i].w * gv0.w * inv0);
+            else
+                d0[idx] = make_float4(v0[i].x * inv0 * gv0.x, v0[i].y * inv0 * gv0.y,
+                                      v0[i].z * inv0 * gv0.z, v0[i].w * inv0 * gv0.w);
             if (w_read1) {
                 const float4 gv1 = __ldg(g1 + idx);
-                d1[idx] = make_float4(v1[i].x * inv1 * gv1.x, v1[i].y * inv1 * gv1.y,
+                float4 ov1;
+                if constexpr (GainFirst)
+                    ov1 = make_float4(v1[i].x * gv1.x * inv1, v1[i].y * gv1.y * inv1,
+                                      v1[i].z * gv1.z * inv1, v1[i].w * gv1.w * inv1);
+                else
+                    ov1 = make_float4(v1[i].x * inv1 * gv1.x, v1[i].y * inv1 * gv1.y,
                                       v1[i].z * inv1 * gv1.z, v1[i].w * inv1 * gv1.w);
+                d1[idx] = ov1;
+#ifdef __HIPCC__
+                if (fp16_dst1) {
+                    const unsigned g = idx >> 4U;
+                    const unsigned col = (idx & 15U) << 2U;
+                    _Float16 *xt = fp16_dst1 + (size_t(g) * gridDim.x + t) * 64U + col;
+                    asm volatile("" : "+v"(ov1.x), "+v"(ov1.y), "+v"(ov1.z), "+v"(ov1.w));
+                    xt[0] = static_cast<_Float16>(ov1.x);
+                    xt[1] = static_cast<_Float16>(ov1.y);
+                    xt[2] = static_cast<_Float16>(ov1.z);
+                    xt[3] = static_cast<_Float16>(ov1.w);
+                }
+#endif
             }
         }
         return;
@@ -5996,7 +6999,8 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
                                                        float *__restrict__ dst_b,
                                                        unsigned H, unsigned n_lanes, float eps
 #ifdef __HIPCC__
-                                                       , _Float16 *__restrict__ fp16_out = nullptr
+                                                       , _Float16 *__restrict__ fp16_out = nullptr,
+                                                       bool one_barrier = false
 #endif
                                                        ) {
     __shared__ float smem[32];
@@ -6043,7 +7047,14 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
                                wr0 * n0.w + wr1 * n1.w + wr2 * n2.w);
             ss = fmaf(v[i].x, v[i].x, fmaf(v[i].y, v[i].y, fmaf(v[i].z, v[i].z, fmaf(v[i].w, v[i].w, ss))));
         }
-        const float inv = rsqrtf(block_sum(ss, smem) / 3072.f + eps);
+#ifdef __HIPCC__
+        if (one_barrier) {
+            float unused = 0.f;
+            strix::hip::core::hc::reduce_row256<false>(ss, unused, smem, nullptr);
+        } else
+#endif
+            ss = block_sum(ss, smem);
+        const float inv = rsqrtf(ss / 3072.f + eps);
 #pragma unroll
         for (int i = 0; i < 3; ++i) {
             const unsigned idx = threadIdx.x + unsigned(i) * 256U;
@@ -6160,85 +7171,22 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
 }
 
 __global__ void hc_read_batch_kernel(const float *__restrict__ lanes_b, const float *__restrict__ w,
-                                     float *__restrict__ out_b, unsigned H, unsigned n_lanes) {
+                                     float *__restrict__ out_b, unsigned H, unsigned n_lanes,
+                                     unsigned out_stride = 0, bool capture_half = false) {
     const unsigned t = blockIdx.y;
     const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= H) return;
     const float *lanes = lanes_b + size_t(t) * n_lanes * H;
     float s = 0.f;
     for (unsigned i = 0; i < n_lanes; ++i) s += w[i] * lanes[size_t(i) * H + j];
-    out_b[size_t(t) * H + j] = s;
+    // Training stores the collapsed taps as binary16 before FP32 fusion.
+    out_b[size_t(t) * (out_stride ? out_stride : H) + j] =
+        capture_half ? __half2float(__float2half_rn(s)) : s;
 }
 
-__global__ void hc_write_add_fused_kernel(float *__restrict__ lanes, const float *__restrict__ mix,
-                                          const float *__restrict__ w, const float *__restrict__ a,
-                                          const float *__restrict__ b, unsigned H, unsigned n_lanes) {
-    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= H) return;
-    const float y = a[j] + (b ? b[j] : 0.f);
-    float old[8];
-    for (unsigned i = 0; i < n_lanes; ++i) old[i] = lanes[size_t(i) * H + j];
-    for (unsigned i = 0; i < n_lanes; ++i) {
-        float acc = w[i] * y;
-        for (unsigned k = 0; k < n_lanes; ++k) acc += mix[i * n_lanes + k] * old[k];
-        lanes[size_t(i) * H + j] = acc;
-    }
-}
-
-inline unsigned hc_write_blocks(unsigned H, unsigned n_lanes) {
-    if (n_lanes == 3U && (H & 3U) == 0U) return ((H >> 2U) + 255U) / 256U;
-    return (H + 255U) / 256U;
-}
-
-__global__ void hc_write_add_batch_kernel(float *__restrict__ lanes_b, const float *__restrict__ mix,
-                                          const float *__restrict__ w, const float *__restrict__ a_b,
-                                          const float *__restrict__ b_b, unsigned H, unsigned n_lanes) {
-    const unsigned t = blockIdx.y;
-    if (n_lanes == 3U && (H & 3U) == 0U) {
-        const unsigned h4 = H >> 2U;
-        const unsigned j4 = blockIdx.x * blockDim.x + threadIdx.x;
-        if (j4 >= h4) return;
-        float4 *l0 = reinterpret_cast<float4 *>(lanes_b + size_t(t) * 3U * H);
-        float4 *l1 = l0 + h4;
-        float4 *l2 = l1 + h4;
-        const float4 *a4 = reinterpret_cast<const float4 *>(a_b + size_t(t) * H);
-        const float4 a = __ldg(a4 + j4);
-        float4 y = a;
-        if (b_b) {
-            const float4 b = __ldg(reinterpret_cast<const float4 *>(b_b + size_t(t) * H) + j4);
-            y.x += b.x; y.y += b.y; y.z += b.z; y.w += b.w;
-        }
-        const float4 o0 = l0[j4], o1 = l1[j4], o2 = l2[j4];
-        const float w0 = __ldg(w + 0), w1 = __ldg(w + 1), w2 = __ldg(w + 2);
-        const float m00 = __ldg(mix + 0), m01 = __ldg(mix + 1), m02 = __ldg(mix + 2);
-        const float m10 = __ldg(mix + 3), m11 = __ldg(mix + 4), m12 = __ldg(mix + 5);
-        const float m20 = __ldg(mix + 6), m21 = __ldg(mix + 7), m22 = __ldg(mix + 8);
-        l0[j4] = make_float4(w0 * y.x + m00 * o0.x + m01 * o1.x + m02 * o2.x,
-                             w0 * y.y + m00 * o0.y + m01 * o1.y + m02 * o2.y,
-                             w0 * y.z + m00 * o0.z + m01 * o1.z + m02 * o2.z,
-                             w0 * y.w + m00 * o0.w + m01 * o1.w + m02 * o2.w);
-        l1[j4] = make_float4(w1 * y.x + m10 * o0.x + m11 * o1.x + m12 * o2.x,
-                             w1 * y.y + m10 * o0.y + m11 * o1.y + m12 * o2.y,
-                             w1 * y.z + m10 * o0.z + m11 * o1.z + m12 * o2.z,
-                             w1 * y.w + m10 * o0.w + m11 * o1.w + m12 * o2.w);
-        l2[j4] = make_float4(w2 * y.x + m20 * o0.x + m21 * o1.x + m22 * o2.x,
-                             w2 * y.y + m20 * o0.y + m21 * o1.y + m22 * o2.y,
-                             w2 * y.z + m20 * o0.z + m21 * o1.z + m22 * o2.z,
-                             w2 * y.w + m20 * o0.w + m21 * o1.w + m22 * o2.w);
-        return;
-    }
-    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= H) return;
-    float *lanes = lanes_b + size_t(t) * n_lanes * H;
-    const float y = a_b[size_t(t) * H + j] + (b_b ? b_b[size_t(t) * H + j] : 0.f);
-    float old[8];
-    for (unsigned i = 0; i < n_lanes; ++i) old[i] = lanes[size_t(i) * H + j];
-    for (unsigned i = 0; i < n_lanes; ++i) {
-        float acc = w[i] * y;
-        for (unsigned k = 0; k < n_lanes; ++k) acc += mix[i * n_lanes + k] * old[k];
-        lanes[size_t(i) * H + j] = acc;
-    }
-}
+using strix::core::hc_write_blocks;
+using strix::core::hc_write_checked_blocks;
+using strix::core::hc_write_add_batch_kernel;
 
 __global__ void embed_replicate_device_kernel(const std::uint16_t *__restrict__ emb,
                                               const unsigned *__restrict__ d_token_id,
@@ -6256,11 +7204,11 @@ __global__ void embed_replicate_device_kernel(const std::uint16_t *__restrict__ 
 __global__ void embed_replicate_batch_kernel(const std::uint16_t *__restrict__ emb,
                                              const unsigned *__restrict__ d_token_ids,
                                              float *__restrict__ lanes_b, unsigned T, unsigned H,
-                                             unsigned n_lanes) {
+                                             unsigned n_lanes, unsigned local_pos = 0U) {
     const unsigned t = blockIdx.x;
     if (t >= T) return;
-    const unsigned tid = d_token_ids[t];
-    float *lbase = lanes_b + size_t(t) * n_lanes * H;
+    const unsigned tid = d_token_ids ? d_token_ids[t] : t;
+    float *lbase = lanes_b + size_t(local_pos + t) * n_lanes * H;
     for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
         const float v = bf16_to_f32(emb[size_t(tid) * H + j]);
         for (unsigned i = 0; i < n_lanes; ++i) lbase[size_t(i) * H + j] = v;
@@ -6349,6 +7297,7 @@ __global__ void mtp_build_verify_ids_kernel(const unsigned *__restrict__ cur_tok
 }
 
 // Register-cached top-K routing: loads all n <= 512 logits + biases into registers ONCE (zero global reloads!)
+template<bool ScoreBias>
 __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const float *__restrict__ bias,
                                         unsigned n, unsigned k, unsigned *__restrict__ ids_b,
                                         float *__restrict__ weights_b) {
@@ -6359,29 +7308,25 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
     float peak = -sf::u2f(0x7f800000U);
 
     if (n <= 512U) {
-        float lv[16], sv[16];
+        float lv[16];
+        strix::moe::RouteLane16 list;
+        const float neg_inf = peak;
 #pragma unroll
         for (int t = 0; t < 16; ++t) {
             const unsigned i = lane + unsigned(t) * 32U;
             if (i < n) {
                 lv[t] = logits[i];
-                sv[t] = lv[t] + bias[i];
+                list.scores[t] = strix::moe::route512::ranking_key<ScoreBias>(lv[t], bias[i]);
             } else {
-                lv[t] = -sf::u2f(0x7f800000U);
-                sv[t] = -sf::u2f(0x7f800000U);
+                lv[t] = neg_inf;
+                list.scores[t] = neg_inf;
             }
         }
+        auto head = list.maximum(lane, neg_inf);
         for (unsigned j = 0; j < k; ++j) {
-            float best_val = -sf::u2f(0x7f800000U);
-            unsigned best_idx = 0;
-#pragma unroll
-            for (int t = 0; t < 16; ++t) {
-                const unsigned i = lane + unsigned(t) * 32U;
-                if (sv[t] > best_val || (sv[t] == best_val && i < best_idx)) {
-                    best_val = sv[t];
-                    best_idx = i;
-                }
-            }
+            // Shuffle copies only. Other lanes retain their local maxima.
+            float best_val = head.score;
+            unsigned best_idx = head.id;
 #ifdef __HIPCC__
             for (int d = 16; d > 0; d >>= 1) {
                 const float ov = __shfl_down(best_val, d, 32);
@@ -6402,7 +7347,6 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
             for (int t = 0; t < 16; ++t) {
                 if (lane + unsigned(t) * 32U == best_idx) {
                     a_lane = lv[t];
-                    sv[t] = -sf::u2f(0x7f800000U);
                 }
             }
 #ifdef __HIPCC__
@@ -6416,6 +7360,7 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
                 weights[j] = a;
                 peak = fmaxf(peak, a);
             }
+            if (j + 1U < k) list.refresh(head, lane, best_idx, neg_inf);
         }
         if (lane == 0) {
             float sum = 0.f;
@@ -6429,7 +7374,7 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
         float best_val = -sf::u2f(0x7f800000U);
         unsigned best_idx = 0;
         for (unsigned i = lane; i < n; i += 32U) {
-            const float s = logits[i] + bias[i];
+            const float s = strix::moe::route512::ranking_key<ScoreBias>(logits[i], bias[i]);
             if (s > best_val || (s == best_val && i < best_idx)) { best_val = s; best_idx = i; }
         }
 #ifdef __HIPCC__
@@ -6468,19 +7413,25 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
 // In-router fused warp-ballot active-expert deduplication for BM=2..4 (total_slots <= 64).
 // 1 CTA with T warps runs top-k in parallel, then warp 0 runs __ballot_sync dedup in registers
 // (zero extra kernel launch, 100% CUDA-Graph safe).
+// Note: Keeping 1 CTA intentionally avoids unsafe cross-CTA spin barriers or adding a second
+// dedup launch; multi-CTA top-k (2-4 blocks) would require either a PDL-chained dedup kernel
+// or an atomic last-CTA barrier validated on GPU for CUDA-Graph safety and bit-exactness.
+template<bool ScoreBias>
 __global__ void route_dedup_fast_batch_kernel(float *__restrict__ logits_b, const float *__restrict__ bias,
                                               unsigned n, unsigned k, unsigned T,
                                               unsigned *__restrict__ ids_b, float *__restrict__ weights_b,
                                               unsigned *__restrict__ d_uniq_eid,
                                               std::uint64_t *__restrict__ d_uniq_mask,
                                               unsigned *__restrict__ d_uniq_count) {
+    // Both callers bound T * k to 64. Each warp owns its lane-zero scratch slice.
     __shared__ unsigned s_ids[64];
+    __shared__ float s_weights[64];
     const unsigned wid = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31U;
     if (wid < T) {
         float *logits = logits_b + size_t(wid) * n;
         unsigned *ids = ids_b + size_t(wid) * k;
-        float *weights = weights_b + size_t(wid) * k;
+        float *weights = s_weights + wid * k;
         float peak = -sf::u2f(0x7f800000U);
         float lv[16], sv[16];
 #pragma unroll
@@ -6488,7 +7439,7 @@ __global__ void route_dedup_fast_batch_kernel(float *__restrict__ logits_b, cons
             const unsigned i = lane + unsigned(t) * 32U;
             if (i < n) {
                 lv[t] = logits[i];
-                sv[t] = lv[t] + bias[i];
+                sv[t] = strix::moe::route512::ranking_key<ScoreBias>(lv[t], bias[i]);
             } else {
                 lv[t] = -sf::u2f(0x7f800000U);
                 sv[t] = -sf::u2f(0x7f800000U);
@@ -6523,23 +7474,39 @@ __global__ void route_dedup_fast_batch_kernel(float *__restrict__ logits_b, cons
             if (lane == 0) {
                 ids[j] = best_idx;
                 s_ids[wid * k + j] = best_idx;
-                a = fminf(a, 0.f) - log1pf(expf(-fabsf(a)));
+                a = fminf(a, 0.f) - __logf(1.f + __expf(-fabsf(a)));
                 weights[j] = a;
                 peak = fmaxf(peak, a);
             }
         }
         if (lane == 0) {
             float sum = 0.f;
-            for (unsigned j = 0; j < k; ++j) { const float e = expf(weights[j] - peak); weights[j] = e; sum += e; }
-            for (unsigned j = 0; j < k; ++j) weights[j] /= sum;
+            for (unsigned j = 0; j < k; ++j) { const float e = __expf(weights[j] - peak); weights[j] = e; sum += e; }
+            const float inv_sum = 1.f / sum;
+            for (unsigned j = 0; j < k; ++j) weights_b[wid * k + j] = weights[j] * inv_sum;
         }
     }
     __syncthreads();
     if (wid != 0U) return;
     const unsigned total_slots = T * k;
+    const unsigned e_lo = (lane < total_slots) ? s_ids[lane] : 0xffffffffU;
+    if (total_slots <= 32U) {
+        if (lane < total_slots) {
+            const unsigned active = (total_slots == 32U) ? 0xffffffffU : ((1U << total_slots) - 1U);
+            const unsigned m = __match_any_sync(active, e_lo);
+            const bool is_head = (__ffs(m) - 1 == int(lane));
+            const unsigned head_mask = __ballot_sync(active, is_head);
+            if (is_head) {
+                const unsigned out_idx = unsigned(__popc(head_mask & ((1U << lane) - 1U)));
+                d_uniq_eid[out_idx] = e_lo;
+                d_uniq_mask[out_idx] = std::uint64_t(m);
+            }
+            if (lane == 0U) *d_uniq_count = unsigned(__popc(head_mask));
+        }
+        return;
+    }
     unsigned done_lo = 0U, done_hi = 0U;
     unsigned ucount = 0U;
-    const unsigned e_lo = (lane < total_slots) ? s_ids[lane] : 0xffffffffU;
     const unsigned e_hi = (lane + 32U < total_slots) ? s_ids[lane + 32U] : 0xffffffffU;
     for (unsigned s0 = 0U; s0 < total_slots; ++s0) {
         const bool already = (s0 < 32U) ? (((done_lo >> s0) & 1U) != 0U)
@@ -6559,8 +7526,68 @@ __global__ void route_dedup_fast_batch_kernel(float *__restrict__ logits_b, cons
     if (lane == 0U) *d_uniq_count = ucount;
 }
 
-// 128-bit mask active-expert deduplication for C<=8 (total_slots <= 128, experts <= 512).
-// 1 CTA with T warps runs top-k in parallel, then warp 0 runs __ballot_sync dedup across 4x32-bit lanes.
+// One CTA, at most 512 experts. Each slot sets exactly one bit, so the
+// histogram key is the mask popcount even across multiple MAX_T drains.
+template <int MASK_WORDS>
+__device__ __forceinline__ void moe_emit_uniq_lpt(const unsigned *ids, unsigned total_slots,
+                                                  unsigned *eid, std::uint64_t *mask, unsigned *count) {
+    constexpr unsigned capacity = 64U * MASK_WORDS;
+    __shared__ unsigned bits[2 * MASK_WORDS][512];
+    __shared__ unsigned offsets[capacity];
+    const unsigned tid = threadIdx.x;
+    for (unsigned e = tid; e < 512U; e += blockDim.x) {
+#pragma unroll
+        for (int w = 0; w < 2 * MASK_WORDS; ++w) bits[w][e] = 0U;
+    }
+    for (unsigned i = tid; i < capacity; i += blockDim.x) offsets[i] = 0U;
+    __syncthreads();
+    for (unsigned s = tid; s < total_slots; s += blockDim.x)
+        atomicOr(&bits[s >> 5U][ids[s]], 1U << (s & 31U));
+    __syncthreads();
+
+    // Two experts per thread in the 256-thread route and builder CTAs.
+    unsigned loads[2] = {};
+#pragma unroll
+    for (unsigned i = 0; i < 2U; ++i) {
+        const unsigned e = tid + i * 256U;
+#pragma unroll
+        for (int w = 0; w < 2 * MASK_WORDS; ++w) loads[i] += unsigned(__popc(bits[w][e]));
+        if (loads[i]) atomicAdd(&offsets[loads[i] - 1U], 1U);
+    }
+    __syncthreads();
+    // Warp zero computes exclusive bucket starts from heaviest to lightest.
+    if (tid < 32U) {
+        unsigned base = 0U;
+        for (unsigned end = capacity; end; end -= 32U) {
+            const unsigned key = end - 1U - tid;
+            const unsigned n = offsets[key];
+            unsigned sum = n;
+#pragma unroll
+            for (int d = 1; d < 32; d *= 2) {
+                const unsigned prev = __shfl_up_sync(0xffffffffU, sum, d);
+                if (tid >= unsigned(d)) sum += prev;
+            }
+            offsets[key] = base + sum - n;
+            base += __shfl_sync(0xffffffffU, sum, 31);
+        }
+        if (!tid) *count = base;
+    }
+    __syncthreads();
+    // Ties may issue in any order. Both consumers scatter to original slots.
+#pragma unroll
+    for (unsigned i = 0; i < 2U; ++i) {
+        if (!loads[i]) continue;
+        const unsigned e = tid + i * 256U;
+        const unsigned u = atomicAdd(&offsets[loads[i] - 1U], 1U);
+        eid[u] = e;
+#pragma unroll
+        for (int w = 0; w < MASK_WORDS; ++w)
+            mask[u * MASK_WORDS + unsigned(w)] = std::uint64_t(bits[2 * w][e]) |
+                                                (std::uint64_t(bits[2 * w + 1][e]) << 32U);
+    }
+}
+
+template<bool ScoreBias>
 __global__ void route_dedup_fast_batch128_kernel(float *__restrict__ logits_b, const float *__restrict__ bias,
                                                  unsigned n, unsigned k, unsigned T,
                                                  unsigned *__restrict__ ids_b, float *__restrict__ weights_b,
@@ -6581,7 +7608,7 @@ __global__ void route_dedup_fast_batch128_kernel(float *__restrict__ logits_b, c
             const unsigned i = lane + unsigned(t) * 32U;
             if (i < n) {
                 lv[t] = logits[i];
-                sv[t] = lv[t] + bias[i];
+                sv[t] = strix::moe::route512::ranking_key<ScoreBias>(lv[t], bias[i]);
             } else {
                 lv[t] = -sf::u2f(0x7f800000U);
                 sv[t] = -sf::u2f(0x7f800000U);
@@ -6628,41 +7655,22 @@ __global__ void route_dedup_fast_batch128_kernel(float *__restrict__ logits_b, c
         }
     }
     __syncthreads();
-    if (wid != 0U) return;
-    const unsigned total_slots = T * k;
-    unsigned done0 = 0U, done1 = 0U, done2 = 0U, done3 = 0U;
-    unsigned ucount = 0U;
-    const unsigned e0 = (lane < total_slots) ? s_ids[lane] : 0xffffffffU;
-    const unsigned e1 = (lane + 32U < total_slots) ? s_ids[lane + 32U] : 0xffffffffU;
-    const unsigned e2 = (lane + 64U < total_slots) ? s_ids[lane + 64U] : 0xffffffffU;
-    const unsigned e3 = (lane + 96U < total_slots) ? s_ids[lane + 96U] : 0xffffffffU;
-    for (unsigned s0 = 0U; s0 < total_slots; ++s0) {
-        bool already = false;
-        if (s0 < 32U) already = ((done0 >> s0) & 1U) != 0U;
-        else if (s0 < 64U) already = ((done1 >> (s0 - 32U)) & 1U) != 0U;
-        else if (s0 < 96U) already = ((done2 >> (s0 - 64U)) & 1U) != 0U;
-        else already = ((done3 >> (s0 - 96U)) & 1U) != 0U;
-        if (already) continue;
-        const unsigned e = s_ids[s0];
-        const unsigned m0 = __ballot_sync(0xffffffffU, e0 == e);
-        const unsigned m1 = (total_slots > 32U) ? __ballot_sync(0xffffffffU, e1 == e) : 0U;
-        const unsigned m2 = (total_slots > 64U) ? __ballot_sync(0xffffffffU, e2 == e) : 0U;
-        const unsigned m3 = (total_slots > 96U) ? __ballot_sync(0xffffffffU, e3 == e) : 0U;
-        done0 |= m0; done1 |= m1; done2 |= m2; done3 |= m3;
-        if (lane == 0U) {
-            d_uniq_eid[ucount] = e;
-            d_uniq_mask[ucount * 2U + 0U] = std::uint64_t(m0) | (std::uint64_t(m1) << 32U);
-            d_uniq_mask[ucount * 2U + 1U] = std::uint64_t(m2) | (std::uint64_t(m3) << 32U);
-        }
-        ++ucount;
-    }
-    if (lane == 0U) *d_uniq_count = ucount;
+    moe_emit_uniq_lpt<2>(s_ids, T * k, d_uniq_eid, d_uniq_mask, d_uniq_count);
+}
+
+template <int MASK_WORDS>
+__global__ void moe_build_uniq_kernel(const unsigned *__restrict__ d_ids, unsigned total_slots,
+                                      unsigned *__restrict__ d_uniq_eid,
+                                      std::uint64_t *__restrict__ d_uniq_mask,
+                                      unsigned *__restrict__ d_uniq_count) {
+    moe_emit_uniq_lpt<MASK_WORDS>(d_ids, total_slots, d_uniq_eid, d_uniq_mask, d_uniq_count);
 }
 #endif // !__HIPCC__
 
 // ---------------------------------------------------------------------------
 // 3-Stage Register-Resident Parallel GDP Prefill (1536 CTAs on 188 SMs!)
 // ---------------------------------------------------------------------------
+template <unsigned Width>
 __global__ void pack_gdp_qkv_batch_kernel(const float *__restrict__ q_b, const float *__restrict__ k_b,
                                           const float *__restrict__ v_b, const float *__restrict__ tc,
                                           const float *__restrict__ beta_rh_b, float *__restrict__ out_qkv_b,
@@ -6678,167 +7686,28 @@ __global__ void pack_gdp_qkv_batch_kernel(const float *__restrict__ q_b, const f
     float *out_qkv = out_qkv_b + size_t(tok) * heads * W;
     float *out_beta = out_beta_b + size_t(tok) * heads * R;
     if (threadIdx.x < R) out_beta[h * R + threadIdx.x] = beta_rh[threadIdx.x * heads + h];
-    for (unsigned i = threadIdx.x; i < W; i += blockDim.x) {
+    // Each reflection and token pitch is a multiple of four floats.
+    static_assert((Width == 1 || Width == 4) && KD % Width == 0 && VD % Width == 0 && QW % Width == 0);
+    for (unsigned i = threadIdx.x * Width; i < W; i += blockDim.x * Width) {
         const unsigned dst = h * W + i;
-        float val;
+        const float *in;
         unsigned src;
-        if (i < QW) { src = h * QW + i; val = q[src]; }
+        if (i < QW) { src = h * QW + i; in = q + src; }
         else if (i < QW + KW) {
             const unsigned ki = i - QW, r = ki / KD, d = ki % KD;
             const unsigned koff = (r * heads + h) * KD + d;
-            src = heads * QW + koff; val = k[koff];
+            src = heads * QW + koff; in = k + koff;
         } else {
             const unsigned vi = i - QW - KW, r = vi / VD, d = vi % VD;
             const unsigned voff = (r * heads + h) * VD + d;
-            src = heads * (QW + KW) + voff; val = v[voff];
+            src = heads * (QW + KW) + voff; in = v + voff;
         }
-        out_qkv[dst] = val;
+        if constexpr (Width == 4)
+            *reinterpret_cast<float4 *>(out_qkv + dst) = *reinterpret_cast<const float4 *>(in);
+        else
+            out_qkv[dst] = *in;
         if (tok == 0) {
-            for (unsigned t = 0; t < TCONV; ++t) out_taps[dst * TCONV + t] = tc[src * TCONV + t];
-        }
-    }
-}
-
-// Fused prefill GDP pack + conv1d+SiLU + Q/K L2 norm + gate precompute (CUDA, !save_snaps, T > 8).
-// Eliminates gdp_qkv intermediate write/read (~35 GB HBM @ PF 8K), gdp_taps copy, and xconv L2-norm round-trip (~27 GB HBM).
-// Zero shared memory, zero __syncthreads(): warps 0..3 own Q,K0..K2 (4 ch/lane), warps 4..6 own V0..V2 (2 ch/lane),
-// warp 7 computes retain/beta for all BT tokens in parallel. Each thread slides a 4-tap window in registers.
-template <int K, int V, int R, int TCONV, int BT = 16>
-__global__ void __launch_bounds__(256)
-gdp_pack_conv_l2_gates_prefill_kernel(
-    const float *__restrict__ q_in, const float *__restrict__ k_in, const float *__restrict__ v_in,
-    const float *__restrict__ tc, const float *__restrict__ beta_rh, float *__restrict__ decay_io,
-    const float *__restrict__ log_a, const float *__restrict__ dt_bias,
-    const float *__restrict__ prev_hist, float *__restrict__ out_hist,
-    float *__restrict__ out_xconv, float *__restrict__ out_beta,
-    unsigned heads, unsigned n_tok, float qk_eps, float floor_val) {
-    constexpr int QW = K, KW = K * R, W = K + (K + V) * R;
-    const unsigned h = blockIdx.x;
-    const unsigned tok0 = blockIdx.y * BT;
-    if (h >= heads || tok0 >= n_tok) return;
-    const unsigned t_end = min(tok0 + unsigned(BT), n_tok);
-    const unsigned wid = threadIdx.x >> 5;
-    const unsigned lane = threadIdx.x & 31U;
-
-    // Warp 7: precompute retain[tok, h] and beta[tok, h, 0..R-1] for the BT tokens in parallel.
-    if (wid == 7U) {
-        const float la_exp = expf(__ldg(log_a + h));
-        const float bias_h = __ldg(dt_bias + h);
-        for (unsigned ti = lane; ti < (t_end - tok0); ti += 32U) {
-            const unsigned tok = tok0 + ti;
-            const float dt = __ldg(decay_io + size_t(tok) * heads + h) + bias_h;
-            decay_io[size_t(tok) * heads + h] =
-                expf(fmaxf(floor_val, -la_exp * (fmaxf(dt, 0.f) + log1pf(expf(-fabsf(dt))))));
-            const float *bin = beta_rh + size_t(tok) * (size_t(R) * heads) + h;
-            float *bout = out_beta + (size_t(tok) * heads + h) * R;
-#pragma unroll
-            for (int r = 0; r < R; ++r)
-                bout[r] = 1.f / (1.f + expf(-__ldg(bin + size_t(r) * heads)));
-        }
-        return;
-    }
-
-    const bool is_qk = (wid <= unsigned(R));
-    const unsigned n_per_lane = is_qk ? (K / 32) : (V / 32);  // 4 for Q/K, 2 for V
-    const unsigned ch_base_in_head = is_qk ? (wid * K) : (QW + KW + (wid - unsigned(R + 1)) * V);
-
-    // Input base pointer and token stride for this warp's segment (Q, K_r, or V_r).
-    const float *in_base;
-    size_t in_tok_stride;
-    unsigned src_base;
-    if (wid == 0U) {
-        in_base = q_in + h * QW;
-        in_tok_stride = size_t(heads) * QW;
-        src_base = h * QW;
-    } else if (is_qk) {
-        const unsigned r = wid - 1U;
-        const unsigned koff = (r * heads + h) * K;
-        in_base = k_in + koff;
-        in_tok_stride = size_t(heads) * KW;
-        src_base = heads * QW + koff;
-    } else {
-        const unsigned r = wid - unsigned(R + 1);
-        const unsigned voff = (r * heads + h) * V;
-        in_base = v_in + voff;
-        in_tok_stride = size_t(heads) * (size_t(R) * V);
-        src_base = heads * (QW + KW) + voff;
-    }
-
-    // Load 4-tap conv weights and seed sliding window [tok0-3 .. tok0-1] once per tile.
-    float w[4][TCONV];
-    float p[4][TCONV - 1];
-    const unsigned hc_base = h * W + ch_base_in_head;
-#pragma unroll
-    for (unsigned j = 0; j < 4U; ++j) {
-        if (j < n_per_lane) {
-            const unsigned d = lane + 32U * j;
-            const unsigned src = src_base + d;
-            const unsigned c = hc_base + d;
-#pragma unroll
-            for (int t = 0; t < TCONV; ++t) w[j][t] = __ldg(tc + size_t(src) * TCONV + t);
-#pragma unroll
-            for (int t = 0; t < TCONV - 1; ++t) {
-                const int st = int(tok0) + t - (TCONV - 1);
-                p[j][t] = (st < 0) ? __ldg(prev_hist + size_t(c) * TCONV + (st + TCONV))
-                                   : __ldg(in_base + size_t(st) * in_tok_stride + d);
-            }
-        }
-    }
-
-    const size_t out_tok_stride = size_t(heads) * W;
-    for (unsigned tok = tok0; tok < t_end; ++tok) {
-        float y[4];
-        float ss = 0.f;
-#pragma unroll
-        for (unsigned j = 0; j < 4U; ++j) {
-            if (j < n_per_lane) {
-                const unsigned d = lane + 32U * j;
-                const float cur = __ldg(in_base + size_t(tok) * in_tok_stride + d);
-                float a = 0.f;
-#pragma unroll
-                for (int t = 0; t < TCONV - 1; ++t) a = fmaf(p[j][t], w[j][t], a);
-                a = fmaf(cur, w[j][TCONV - 1], a);
-                // Shift sliding window in registers.
-#pragma unroll
-                for (int t = 0; t < TCONV - 2; ++t) p[j][t] = p[j][t + 1];
-                p[j][TCONV - 2] = cur;
-                const float v = a / (1.f + __expf(-a));
-                y[j] = v;
-                if (is_qk) ss = fmaf(v, v, ss);
-            }
-        }
-        float *out_ptr = out_xconv + size_t(tok) * out_tok_stride + hc_base;
-        if (is_qk) {
-            ss = warp_bcast32(warp_sum32(ss), 0) + qk_eps;
-            const float inv = rsqrtf(ss);
-#pragma unroll
-            for (unsigned j = 0; j < 4U; ++j) {
-                if (j < n_per_lane) out_ptr[lane + 32U * j] = y[j] * inv;
-            }
-        } else {
-#pragma unroll
-            for (unsigned j = 0; j < 4U; ++j) {
-                if (j < n_per_lane) out_ptr[lane + 32U * j] = y[j];
-            }
-        }
-    }
-
-    // Last tile saves final 4-tap history window directly (eliminates gdp_hist_tmp copy!).
-    if (t_end == n_tok) {
-#pragma unroll
-        for (unsigned j = 0; j < 4U; ++j) {
-            if (j < n_per_lane) {
-                const unsigned d = lane + 32U * j;
-                const unsigned c = hc_base + d;
-                // p[j][0..2] holds tokens [n_tok-3 .. n_tok-1]; slot 0 holds n_tok-4 (matches gdp_conv_silu_parallel_kernel).
-                const int st0 = int(n_tok) - TCONV;
-                out_hist[size_t(c) * TCONV + 0] = (st0 < 0)
-                    ? __ldg(prev_hist + size_t(c) * TCONV + (st0 + TCONV))
-                    : __ldg(in_base + size_t(st0) * in_tok_stride + d);
-#pragma unroll
-                for (int t = 1; t < TCONV; ++t)
-                    out_hist[size_t(c) * TCONV + t] = p[j][t - 1];
-            }
+            for (unsigned t = 0; t < Width * TCONV; ++t) out_taps[dst * TCONV + t] = tc[src * TCONV + t];
         }
     }
 }
@@ -6965,35 +7834,60 @@ __global__ void gdp_conv_silu_parallel_kernel(const float *__restrict__ prev_his
 }
 
 // Stage 1a (serial snapshot path for small T / MTP verify)
-template <int K, int V, int R, int TCONV>
+// Packed CTAs own one lane for the entire scan. The third grid dimension
+// partitions channels (conv) or values (recurrence), never time.
+struct PackedGdpView {
+    const strix::serve::PackedSegment *segments;
+    const strix::serve::TileEntry *tiles;
+    size_t lane_stride;
+};
+
+template <int K, int V, int R, int TCONV, bool Packed = false>
 __global__ void gdp_conv_silu_batch_kernel(float *__restrict__ history, const float *__restrict__ input_b,
                                            const float *__restrict__ taps, float *__restrict__ x_conv_b,
                                            unsigned heads, unsigned n_tok, float *__restrict__ snap_hist,
-                                           unsigned snap_stride_hist) {
+                                           unsigned snap_stride_hist, PackedGdpView view = {}) {
     constexpr int W = K + (K + V) * R;
     const unsigned h = blockIdx.x;
-    const unsigned i = blockIdx.y * blockDim.x + threadIdx.x;
+    const unsigned i = (Packed ? blockIdx.z : blockIdx.y) * blockDim.x + threadIdx.x;
     if (i >= W) return;
     const unsigned c = h * W + i;
+    if constexpr (Packed) {
+        const auto &seg = view.segments[blockIdx.y];
+        history += size_t(seg.lane) * view.lane_stride;
+        n_tok = seg.rows;
+    }
     float p[TCONV], w[TCONV];
 #pragma unroll
     for (int t = 0; t < TCONV; ++t) {
         p[t] = history[c * TCONV + t];
         w[t] = taps[c * TCONV + t];
     }
-    for (unsigned tok = 0; tok < n_tok; ++tok) {
-        const float inp = input_b[size_t(tok) * heads * W + c];
-        float a = 0.f;
+    const unsigned count = Packed ? view.segments[blockIdx.y].tile_count : 1U;
+    for (unsigned tile = 0; tile < count; ++tile) {
+        unsigned first = 0, local = 0, rows = n_tok;
+        if constexpr (Packed) {
+            const auto &entry = view.tiles[view.segments[blockIdx.y].first_tile + tile];
+            first = entry.first_row;
+            local = entry.local_row;
+            rows = entry.rows;
+        }
+        for (unsigned trow = 0; trow < rows; ++trow) {
+            const unsigned tok = local + trow;
+            const float inp = input_b[size_t(first + trow) * heads * W + c];
+            float a = 0.f;
 #pragma unroll
-        for (int t = 0; t < TCONV - 1; ++t) p[t] = p[t + 1];
-        p[TCONV - 1] = inp;
+            for (int t = 0; t < TCONV - 1; ++t) p[t] = p[t + 1];
+            p[TCONV - 1] = inp;
 #pragma unroll
-        for (int t = 0; t < TCONV; ++t) a = fmaf(p[t], w[t], a);
-        x_conv_b[size_t(tok) * heads * W + c] = a / (1.f + expf(-a));
-        if (snap_hist) {
-            float *dh = snap_hist + size_t(tok) * snap_stride_hist + c * TCONV;
+            for (int t = 0; t < TCONV; ++t) a = fmaf(p[t], w[t], a);
+            x_conv_b[size_t(first + trow) * heads * W + c] = a / (1.f + __expf(-a));
+            // Full acceptance keeps live history. Only partial prefixes roll back.
+            if (snap_hist && tok + 1U < n_tok) {
+                float *dh = snap_hist + size_t(tok) * snap_stride_hist + c * TCONV;
 #pragma unroll
-            for (int t = 0; t < TCONV; ++t) dh[t] = p[t];
+                for (int t = 0; t < TCONV; ++t) dh[t] = p[t];
+            }
         }
     }
 #pragma unroll
@@ -7041,23 +7935,167 @@ __global__ void gdp_precompute_gates_kernel(float *__restrict__ decay_b, float *
 // ZERO __syncthreads(), ZERO shared memory, ZERO expf/log1pf/div in inner loop!
 // WARPS_PER_BLK=8 puts 8 v-rows of the same head h in one CTA (high L1 hit rate on q/k!).
 // grid = (gdp_heads, V/8) = 24 * 8 = 192 CTAs (1.02 waves on 188 SMs!).
-template <int K, int V, int R, int WARPS_PER_BLK = 8>
-__global__ void gdp_state_recur_reg_kernel(float *__restrict__ memory, const float *__restrict__ x_b,
+inline bool gdp_fp16_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_GDP_FP16", false);
+    return enabled;
+}
+
+#ifdef __HIPCC__
+inline bool &gdp_xconv_fp16_turbo_default() {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline bool &gdp_qkv_fp16_turbo_default() {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline bool gdp_xconv_fp16_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_XCONV_FP16");
+        if (!v || !*v) return -1;
+        const bool on = strix::envcfg::parse_flag(v, false);
+        strix::envcfg::record("STRIX_NANO_GDP_XCONV_FP16", v, on ? "1" : "0");
+        return int(on);
+    }();
+    return env_override >= 0 ? (env_override != 0) : gdp_xconv_fp16_turbo_default();
+}
+
+inline bool gdp_qkv_fp16_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_QKV_FP16");
+        if (!v || !*v) return -1;
+        const bool on = strix::envcfg::parse_flag(v, false);
+        strix::envcfg::record("STRIX_NANO_GDP_QKV_FP16", v, on ? "1" : "0");
+        return int(on);
+    }();
+    return env_override >= 0 ? (env_override != 0) : gdp_qkv_fp16_turbo_default();
+}
+
+inline bool &gdp_direct_pf_turbo_default() {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline bool &gdp6_epilogue_turbo_default() {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline bool gdp_direct_pf_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_DIRECT_PF");
+        if (!v || !*v) return -1;
+        const bool on = strix::envcfg::parse_flag(v, false);
+        strix::envcfg::record("STRIX_NANO_GDP_DIRECT_PF", v, on ? "1" : "0");
+        return int(on);
+    }();
+    return env_override >= 0 ? (env_override != 0) : gdp_direct_pf_turbo_default();
+}
+
+inline bool gdp6_epilogue_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP6_EPILOGUE");
+        if (!v || !*v) return -1;
+        const bool on = strix::envcfg::parse_flag(v, false);
+        strix::envcfg::record("STRIX_NANO_GDP6_EPILOGUE", v, on ? "1" : "0");
+        return int(on);
+    }();
+    return env_override >= 0 ? (env_override != 0) : gdp6_epilogue_turbo_default();
+}
+
+// Opt-in P1-5: fuse GDP6 conv1d + SiLU (+ L2 norm for Q/K) into the Q/K/V IU4A4
+// GEMM epilogue, eliminating intermediate Q/K/V writes/reads and the standalone
+// packed_panel pass. V is bitwise identical when QKV_FP16 == XCONV_FP16; Q/K L2
+// reduction sums (p0+p1) per wave then (w0+w1) across waves (~1 ULP vs packed_panel).
+// Un-normalized Q/K SiLU outputs stay in FP32 registers across the sync (single
+// conversion/write to X). Default off pending GPU gate.
+inline bool gdp_panel_epi_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_GDP_PANEL_EPI", false);
+    return enabled;
+}
+#endif
+
+inline void validate_exact_gdp() {
+#ifdef __HIPCC__
+    if (gdp_xconv_fp16_enabled())
+        throw std::invalid_argument("STRIX_NANO_GDP_XCONV_FP16=1 is incompatible with --profile exact");
+    if (gdp6_epilogue_enabled())
+        throw std::invalid_argument("STRIX_NANO_GDP6_EPILOGUE=1 is incompatible with --profile exact");
+    if (gdp_panel_epi_enabled())
+        throw std::invalid_argument("STRIX_NANO_GDP_PANEL_EPI=1 is incompatible with --profile exact");
+    if (gdp_direct_pf_enabled())
+        throw std::invalid_argument("STRIX_NANO_GDP_DIRECT_PF=1 is incompatible with --profile exact");
+#endif
+    if (strix::envcfg::flag("STRIX_NANO_GDP_SERIAL", false))
+        throw std::invalid_argument("STRIX_NANO_GDP_SERIAL=1 is incompatible with --profile exact");
+    if (gdp_fp16_enabled())
+        throw std::invalid_argument("STRIX_NANO_GDP_FP16=1 is incompatible with --profile exact");
+}
+
+inline size_t gdp_mem_elem_bytes() { return gdp_fp16_enabled() ? 2U : sizeof(float); }
+
+#ifdef __HIPCC__
+using GdpHalf = _Float16;
+using strix::hip::core::nano_slot::GdpStateLane;
+#else
+using GdpHalf = __half;
+template <typename StateT> struct GdpStateLane;
+template <> struct GdpStateLane<float> {
+    using Pack = float4;
+    __device__ static __forceinline__ Pack pack(float4 s) { return s; }
+    __device__ static __forceinline__ float4 unpack(Pack s) { return s; }
+};
+template <> struct GdpStateLane<__half> {
+    using Pack = uint2;
+    __device__ static __forceinline__ Pack pack(float4 s) {
+        const __half2 pairs[2] = {__floats2half2_rn(s.x, s.y), __floats2half2_rn(s.z, s.w)};
+        Pack bits;
+        memcpy(&bits, pairs, sizeof(bits));
+        return bits;
+    }
+    __device__ static __forceinline__ float4 unpack(Pack bits) {
+        __half2 pairs[2];
+        memcpy(pairs, &bits, sizeof(bits));
+        const float2 lo = __half22float2(pairs[0]);
+        const float2 hi = __half22float2(pairs[1]);
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    }
+};
+#endif
+
+template <typename Launch>
+inline void dispatch_gdp_state(Launch launch) {
+    if (gdp_fp16_enabled()) launch(static_cast<GdpHalf *>(nullptr));
+    else launch(static_cast<float *>(nullptr));
+}
+
+template <int K, int V, int R, int WARPS_PER_BLK = 8, bool Packed = false, typename StateT = float>
+__global__ void gdp_state_recur_reg_kernel(StateT *__restrict__ memory, const float *__restrict__ x_b,
                                            const float *__restrict__ inv_beta_b, const float *__restrict__ retain_b,
                                            const float *__restrict__ gate_b, float *__restrict__ y_raw_b,
-                                           unsigned heads, unsigned n_tok, float *__restrict__ snap_mem,
-                                           unsigned snap_stride_mem) {
+                                           unsigned heads, unsigned n_tok, StateT *__restrict__ snap_mem,
+                                           unsigned snap_stride_mem, PackedGdpView view = {}) {
     constexpr int W = K + (K + V) * R;
     static_assert(K == 128, "specialized for K=128 (float4 per lane)");
     const unsigned h = blockIdx.x;
     const unsigned wid = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31U;
-    const unsigned v = blockIdx.y * WARPS_PER_BLK + wid;
+    const unsigned v = (Packed ? blockIdx.z : blockIdx.y) * WARPS_PER_BLK + wid;
     if (v >= V) return;
 
+    if constexpr (Packed) {
+        const auto &seg = view.segments[blockIdx.y];
+        memory += size_t(seg.lane) * view.lane_stride;
+        n_tok = seg.rows;
+    }
     const float inv_sqrt_k = 1.f / sqrtf(float(K));
     const size_t s_row_off = (size_t(h) * V + v) * K;
-    float4 s = reinterpret_cast<const float4 *>(memory + s_row_off)[lane];
+    using Lane = GdpStateLane<StateT>;
+    using Pack = typename Lane::Pack;
+    auto *row = reinterpret_cast<Pack *>(memory + s_row_off);
+    float4 s = Lane::unpack(row[lane]);
 
     const size_t x_tok_stride = size_t(heads) * W;
     const size_t b_tok_stride = size_t(heads) * R;
@@ -7068,36 +8106,56 @@ __global__ void gdp_state_recur_reg_kernel(float *__restrict__ memory, const flo
     const float *gate_p = gate_b + h * V + v;
     float *y_p = y_raw_b + h * V + v;
 
-    for (unsigned tok = 0; tok < n_tok; ++tok) {
-        const float retain = __ldg(ret_p);
-        s.x *= retain; s.y *= retain; s.z *= retain; s.w *= retain;
-        const float4 q4 = __ldg(reinterpret_cast<const float4 *>(x) + lane);
+    const unsigned count = Packed ? view.segments[blockIdx.y].tile_count : 1U;
+    for (unsigned tile = 0; tile < count; ++tile) {
+        unsigned first = 0, local = 0, rows = n_tok;
+        if constexpr (Packed) {
+            const auto &entry = view.tiles[view.segments[blockIdx.y].first_tile + tile];
+            first = entry.first_row;
+            local = entry.local_row;
+            rows = entry.rows;
+            x = x_b + size_t(first) * x_tok_stride + h * W;
+            ib = inv_beta_b + size_t(first) * b_tok_stride + h * R;
+            ret_p = retain_b + size_t(first) * heads + h;
+            gate_p = gate_b + size_t(first) * g_tok_stride + h * V + v;
+            y_p = y_raw_b + size_t(first) * g_tok_stride + h * V + v;
+        }
+        for (unsigned trow = 0; trow < rows; ++trow) {
+            const unsigned tok = local + trow;
+            const float retain = __ldg(ret_p);
+            s.x *= retain; s.y *= retain; s.z *= retain; s.w *= retain;
+            const float4 q4 = __ldg(reinterpret_cast<const float4 *>(x) + lane);
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const float4 k4 = __ldg(reinterpret_cast<const float4 *>(x + (r + 1) * K) + lane);
-            float dot = fmaf(k4.x, s.x, fmaf(k4.y, s.y, fmaf(k4.z, s.z, k4.w * s.w)));
-            dot = warp_allreduce_sum32(dot);
-            const float d = (__ldg(x + (1 + R) * K + r * V + v) - dot) * __ldg(ib + r);
-            s.x = fmaf(k4.x, d, s.x);
-            s.y = fmaf(k4.y, d, s.y);
-            s.z = fmaf(k4.z, d, s.z);
-            s.w = fmaf(k4.w, d, s.w);
+            for (int r = 0; r < R; ++r) {
+                const float4 k4 = __ldg(reinterpret_cast<const float4 *>(x + (r + 1) * K) + lane);
+                float dot = fmaf(k4.x, s.x, fmaf(k4.y, s.y, fmaf(k4.z, s.z, k4.w * s.w)));
+                dot = warp_allreduce_sum32(dot);
+                const float d = (__ldg(x + (1 + R) * K + r * V + v) - dot) * __ldg(ib + r);
+                s.x = fmaf(k4.x, d, s.x);
+                s.y = fmaf(k4.y, d, s.y);
+                s.z = fmaf(k4.z, d, s.z);
+                s.w = fmaf(k4.w, d, s.w);
+            }
+            float a = fmaf(q4.x, s.x, fmaf(q4.y, s.y, fmaf(q4.z, s.z, q4.w * s.w)));
+            a = warp_sum32(a);
+            if (lane == 0) {
+                const float g = __ldg(gate_p);
+                *y_p = a * inv_sqrt_k * (g / (1.f + __expf(-g)));
+            }
+            if (tok + 1U < n_tok) {
+                const Pack packed = Lane::pack(s);
+                if (snap_mem)
+                    reinterpret_cast<Pack *>(snap_mem + size_t(tok) * snap_stride_mem + s_row_off)[lane] = packed;
+                s = Lane::unpack(packed);
+            }
+            x += x_tok_stride;
+            ib += b_tok_stride;
+            ret_p += heads;
+            gate_p += g_tok_stride;
+            y_p += g_tok_stride;
         }
-        float a = fmaf(q4.x, s.x, fmaf(q4.y, s.y, fmaf(q4.z, s.z, q4.w * s.w)));
-        a = warp_sum32(a);
-        if (lane == 0) {
-            const float g = __ldg(gate_p);
-            *y_p = a * inv_sqrt_k * (g / (1.f + __expf(-g)));
-        }
-        if (snap_mem && tok + 1U < n_tok)
-            reinterpret_cast<float4 *>(snap_mem + size_t(tok) * snap_stride_mem + s_row_off)[lane] = s;
-        x += x_tok_stride;
-        ib += b_tok_stride;
-        ret_p += heads;
-        gate_p += g_tok_stride;
-        y_p += g_tok_stride;
     }
-    reinterpret_cast<float4 *>(memory + s_row_off)[lane] = s;
+    row[lane] = Lane::pack(s);
 }
 
 #ifndef __HIPCC__
@@ -7136,8 +8194,8 @@ __global__ void gdp_conv_silu_multislot_kernel(float *__restrict__ hist_slots,
 
 // Multi-slot (T = C, 1 token per slot) GDP register-resident state recurrence!
 // Slot c owns memory + c * mem_stride. Grid: (heads, V/WARPS_PER_BLK, C), Block: 256.
-template <int K, int V, int R, int WARPS_PER_BLK = 8>
-__global__ void gdp_state_recur_multislot_reg_kernel(float *__restrict__ mem_slots,
+template <int K, int V, int R, int WARPS_PER_BLK = 8, typename StateT = float>
+__global__ void gdp_state_recur_multislot_reg_kernel(StateT *__restrict__ mem_slots,
                                                      const float *__restrict__ x_b,
                                                      const float *__restrict__ inv_beta_b,
                                                      const float *__restrict__ retain_b,
@@ -7155,8 +8213,11 @@ __global__ void gdp_state_recur_multislot_reg_kernel(float *__restrict__ mem_slo
 
     const float inv_sqrt_k = 1.f / sqrtf(float(K));
     const size_t s_row_off = (size_t(h) * V + v) * K;
-    float *memory = mem_slots + size_t(slot) * mem_stride;
-    float4 s = reinterpret_cast<const float4 *>(memory + s_row_off)[lane];
+    StateT *memory = mem_slots + size_t(slot) * mem_stride;
+    using Lane = GdpStateLane<StateT>;
+    using Pack = typename Lane::Pack;
+    auto *row = reinterpret_cast<Pack *>(memory + s_row_off);
+    float4 s = Lane::unpack(row[lane]);
 
     const float *x = x_b + size_t(slot) * heads * W + h * W;
     const float *ib = inv_beta_b + (size_t(slot) * heads + h) * R;
@@ -7183,7 +8244,7 @@ __global__ void gdp_state_recur_multislot_reg_kernel(float *__restrict__ mem_slo
         const float g = __ldg(gate_p);
         *y_p = a * inv_sqrt_k * (g / (1.f + __expf(-g)));
     }
-    reinterpret_cast<float4 *>(memory + s_row_off)[lane] = s;
+    row[lane] = Lane::pack(s);
 }
 
 // Multi-slot MTP K=1 (T = 2*C, interleaved [slot*2+0, slot*2+1]) GDP conv1d+SiLU with post-t0 snapshot.
@@ -7230,9 +8291,9 @@ __global__ void gdp_conv_silu_multislot_verify2_kernel(float *__restrict__ hist_
 }
 
 // Multi-slot MTP K=1 (T = 2*C, interleaved [slot*2+0, slot*2+1]) GDP recurrence with post-t0 snapshot.
-template <int K, int V, int R, int WARPS_PER_BLK = 8>
-__global__ void gdp_state_recur_multislot_verify2_reg_kernel(float *__restrict__ mem_slots,
-                                                             float *__restrict__ mem_snap_slots,
+template <int K, int V, int R, int WARPS_PER_BLK = 8, typename StateT = float>
+__global__ void gdp_state_recur_multislot_verify2_reg_kernel(StateT *__restrict__ mem_slots,
+                                                             StateT *__restrict__ mem_snap_slots,
                                                              const float *__restrict__ x_b,
                                                              const float *__restrict__ inv_beta_b,
                                                              const float *__restrict__ retain_b,
@@ -7250,9 +8311,12 @@ __global__ void gdp_state_recur_multislot_verify2_reg_kernel(float *__restrict__
 
     const float inv_sqrt_k = 1.f / sqrtf(float(K));
     const size_t s_row_off = (size_t(h) * V + v) * K;
-    float *memory = mem_slots + size_t(slot) * mem_stride;
-    float *snap = mem_snap_slots + size_t(slot) * mem_stride;
-    float4 s = reinterpret_cast<const float4 *>(memory + s_row_off)[lane];
+    StateT *memory = mem_slots + size_t(slot) * mem_stride;
+    StateT *snap = mem_snap_slots + size_t(slot) * mem_stride;
+    using Lane = GdpStateLane<StateT>;
+    using Pack = typename Lane::Pack;
+    auto *row = reinterpret_cast<Pack *>(memory + s_row_off);
+    float4 s = Lane::unpack(row[lane]);
 
 #pragma unroll
     for (int sub = 0; sub < 2; ++sub) {
@@ -7283,10 +8347,12 @@ __global__ void gdp_state_recur_multislot_verify2_reg_kernel(float *__restrict__
             *y_p = a * inv_sqrt_k * (g / (1.f + __expf(-g)));
         }
         if (sub == 0) {
-            reinterpret_cast<float4 *>(snap + s_row_off)[lane] = s;
+            const Pack packed = Lane::pack(s);
+            reinterpret_cast<Pack *>(snap + s_row_off)[lane] = packed;
+            s = Lane::unpack(packed);
         }
     }
-    reinterpret_cast<float4 *>(memory + s_row_off)[lane] = s;
+    row[lane] = Lane::pack(s);
 }
 
 __global__ void gdp_restore_slot_snap_kernel(float *__restrict__ state_slots,
@@ -7356,28 +8422,6 @@ __global__ void mtp_concat_norm_batch_kernel(const float *__restrict__ emb_b,
     }
 }
 
-__global__ void rmsnorm_rows_kernel(const float *__restrict__ src_b, float *__restrict__ dst_b,
-                                    const float *__restrict__ gain, unsigned n, float eps) {
-    __shared__ float smem[32];
-    const unsigned tok = blockIdx.x;
-    const float *src = src_b + size_t(tok) * n;
-    float *dst = dst_b + size_t(tok) * n;
-    float ss = 0.f;
-    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) {
-        const float v = src[j];
-        ss += v * v;
-    }
-    const float inv = rsqrtf(block_sum(ss, smem) / float(n) + eps);
-    for (unsigned j = threadIdx.x; j < n; j += blockDim.x)
-        dst[j] = src[j] * gain[j] * inv;
-}
-
-__global__ void mtp_add2_batch_kernel(float *__restrict__ h_b, const float *__restrict__ a_b,
-                                      const float *__restrict__ b_b, unsigned n_total) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_total) h_b[i] += a_b[i] + (b_b ? b_b[i] : 0.f);
-}
-
 __global__ void map_shortlist_ids_batch_kernel(unsigned *__restrict__ ids,
                                                const unsigned *__restrict__ to_vocab,
                                                unsigned n) {
@@ -7399,20 +8443,7 @@ __global__ void mtp_copy_prev_h_slots_kernel(float *__restrict__ prev_h_slots,
 #endif
 
 // Stage 3: Per-(head, tok) RMSNorm over V=64
-template <int V>
-__global__ void gdp_out_rmsnorm_batch_kernel(const float *__restrict__ y_raw_b,
-                                             const float *__restrict__ gain, float *__restrict__ out_b,
-                                             unsigned heads, float eps) {
-    __shared__ float smem[4];
-    const unsigned h = blockIdx.x, tok = blockIdx.y, j = threadIdx.x;
-    const unsigned b = h * V + j;
-    const float yj = y_raw_b[size_t(tok) * heads * V + b];
-    float ss = warp_sum32(yj * yj);
-    if ((j & 31U) == 0U) smem[j >> 5] = ss;
-    __syncthreads();
-    const float tot = smem[0] + smem[1];
-    out_b[size_t(tok) * heads * V + b] = yj * gain[b] / sqrtf(tot / float(V) + eps);
-}
+using strix::core::gdp_out_rmsnorm_batch_kernel;
 
 #ifndef __HIPCC__
 // ---------------------------------------------------------------------------
@@ -7748,7 +8779,8 @@ struct ScanStage {
     __half s_U[16][kM];
 };
 
-__global__ void gdp_wy_scan_kernel(float *__restrict__ memory,
+template <typename StateT = float>
+__global__ void gdp_wy_scan_kernel(StateT *__restrict__ memory,
                                    const __half *__restrict__ wy_W,
                                    const __half *__restrict__ wy_K,
                                    const __half *__restrict__ wy_U,
@@ -7971,18 +9003,19 @@ __global__ void gdp_wy_scan_kernel(float *__restrict__ memory,
     }
 }
 
-inline void launch_wy_scan(float *memory, const __half *wy_W, const __half *wy_K, const __half *wy_U,
+template <typename StateT = float>
+inline void launch_wy_scan(StateT *memory, const __half *wy_W, const __half *wy_K, const __half *wy_U,
                            const __half *wy_Q, const __half *wy_P, const float *wy_eL,
                            const float *gate_b, float *y_raw_b,
                            unsigned heads, unsigned n_tok, unsigned num_chunks, cudaStream_t stream) {
     constexpr size_t SmemBytes = 2ULL * sizeof(ScanStage) + 16ULL * kM * sizeof(__half) + 4ULL * 16ULL * kM * sizeof(float);
     static bool attr_set = false;
     if (!attr_set) {
-        gpu::check(cudaFuncSetAttribute(gdp_wy_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        gpu::check(cudaFuncSetAttribute(gdp_wy_scan_kernel<StateT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(SmemBytes)));
         attr_set = true;
     }
-    gdp_wy_scan_kernel<<<dim3(heads, 64 / 16), 128, SmemBytes, stream>>>(
+    gdp_wy_scan_kernel<StateT><<<dim3(heads, 64 / 16), 128, SmemBytes, stream>>>(
         memory, wy_W, wy_K, wy_U, wy_Q, wy_P, wy_eL, gate_b, y_raw_b, heads, n_tok, num_chunks);
 }
 
@@ -8480,6 +9513,7 @@ inline void launch_mqa_fa_sm120(const Byte *kv, const float *kv_scales, const fl
 // Warp-parallel online-softmax attention: 8 warps process 8 KV tokens simultaneously with ZERO
 // inner-loop __syncthreads(), then merge (m, l, o) across warps ONCE at the end!
 // Specialized fast path for d == 256 (8 floats per lane).
+template<bool AlphaSkip>
 __global__ void attn_prefill_dense_batch_dev_kernel(const Byte *__restrict__ kv, const float *__restrict__ kv_scales,
                                                     const float *__restrict__ q_b, float *__restrict__ out_b,
                                                     const unsigned *__restrict__ d_pos0, unsigned attn_heads,
@@ -8493,7 +9527,7 @@ __global__ void attn_prefill_dense_batch_dev_kernel(const Byte *__restrict__ kv,
     float *out = out_b + size_t(tok) * attn_heads * d + h * d;
 
     if (d == 256U) {
-        strix::attn_core::split_decode::online_e4m3_256<false>(kv, kv_scales, q, out, 0U, n, inv_sqrt_d);
+        strix::attn_core::split_decode::online_e4m3_256<false, AlphaSkip>(kv, kv_scales, q, out, 0U, n, inv_sqrt_d);
         return;
     }
 
@@ -8534,7 +9568,12 @@ __global__ void attn_prefill_dense_batch_dev_kernel(const Byte *__restrict__ kv,
     if (tid < d) out[tid] = o_acc / l_sum;
 }
 
+struct SplitScratch {
+    float *m, *l, *o;
+};
+
 struct DeviceAttnCache {
+    bool adaptive_splits = false;
     unsigned capacity, d, m, top;
     gpu::Buffer<Byte> kv, index;
     gpu::Buffer<float> kv_scales, index_scales;
@@ -8543,14 +9582,49 @@ struct DeviceAttnCache {
           kv(size_t(cap) * 2 * dim), index(idx_dim ? size_t(cap) * idx_dim : 1),
           kv_scales(size_t(cap) * 2 * ((dim + 127U) >> 7)),
           index_scales(idx_dim ? size_t(cap) * ((idx_dim + 127U) >> 7) : 1) {}
+    void launch_split(const float *q, float *out, const unsigned *pos, unsigned AH, unsigned T,
+                      STRIX_GN_API(Stream_t) stream, SplitScratch scratch) const {
+#ifdef __HIPCC__
+        namespace sk = strix::hip::core::attn_splitkv;
+#else
+        namespace sk = strix::cuda::core::attn_splitkv;
+#endif
+        // Only the shared launcher honors explicit attention overrides, including zero.
+        static const bool shared_override =
+            strix::envcfg::lookup_unrecorded("STRIX_ATTN_ALPHA_SKIP") != nullptr ||
+            strix::envcfg::lookup_unrecorded("STRIX_ATTN_SPLIT_MERGE_SHARE") != nullptr;
+        if (shared_override) {
+            strix::attn_core::split_decode::launch_splitkv_d256(
+                kv.p, kv_scales.p, q, out,
+                scratch.m, scratch.l, scratch.o,
+                pos, AH, T, strix::attn_core::split_decode::kDefaultSplits, stream);
+        } else {
+            sk::launch_splitkv_d256(
+                kv.p, kv_scales.p, q, out,
+                scratch.m, scratch.l, scratch.o,
+                pos, AH, T, sk::kDefaultSplits, stream
+#ifdef __HIPCC__
+                , adaptive_splits
+#endif
+            );
+        }
+    }
+
     void step_device(const float *q, const float *k, const float *v, const float *idx_k, float *out,
                      unsigned attn_heads, const unsigned *d_pos, STRIX_GN_API(Stream_t) stream,
-                     unsigned idx_m = 0xffffffffU) {
+                     unsigned idx_m = 0xffffffffU, SplitScratch scratch = {}) {
         const unsigned eff_m = (idx_m == 0xffffffffU) ? m : idx_m;
-        attn_cache_append_batch_dev_kernel<<<1, 96, 0, stream>>>(kv.p, kv_scales.p, index.p, index_scales.p,
+        attn_cache_append_batch_dev_kernel<<<1, strix::attn::append_threads(eff_m), 0, stream>>>(kv.p, kv_scales.p, index.p, index_scales.p,
                                                                  k, v, idx_k, d_pos, d, eff_m);
-        attn_prefill_dense_batch_dev_kernel<<<dim3(attn_heads, 1), 256, d * sizeof(float), stream>>>(
-            kv.p, kv_scales.p, q, out, d_pos, attn_heads, d);
+        if (scratch.m) {
+            launch_split(q, out, d_pos, attn_heads, 1U, stream, scratch);
+        } else if (strix::envcfg::attn_alpha_skip()) {
+            attn_prefill_dense_batch_dev_kernel<true><<<dim3(attn_heads, 1), 256, d * sizeof(float), stream>>>(
+                kv.p, kv_scales.p, q, out, d_pos, attn_heads, d);
+        } else {
+            attn_prefill_dense_batch_dev_kernel<false><<<dim3(attn_heads, 1), 256, d * sizeof(float), stream>>>(
+                kv.p, kv_scales.p, q, out, d_pos, attn_heads, d);
+        }
     }
 };
 
@@ -8682,7 +9756,9 @@ __global__ void attn_cache_append_multislot_dev_kernel(Byte *__restrict__ kv_all
                                                        const unsigned *__restrict__ d_pos_slots,
                                                        unsigned d, unsigned m,
                                                        size_t kv_stride, size_t kv_sc_stride,
-                                                       size_t idx_stride, size_t idx_sc_stride) {
+                                                       size_t idx_stride, size_t idx_sc_stride,
+                                                       const unsigned *accept = nullptr) {
+    if (accept && !accept[blockIdx.x]) return;
     const unsigned slot = blockIdx.x, pos = d_pos_slots[slot];
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
     const unsigned d_groups = (d + 127U) >> 7, m_groups = (m + 127U) >> 7;
@@ -8842,7 +9918,7 @@ struct MultiSlotAttnCache {
 // ---------------------------------------------------------------------------
 // Fused BF16 vocab projection + partial/final argmax (single & batched M<=4)
 // ---------------------------------------------------------------------------
-template <int RPB = 8, int BM = 4>
+template <int RPB = 8, int BM = 4, bool Raw = false>
 __global__ void argmax_bf16_batch_partial_kernel(const std::uint16_t *__restrict__ W,
                                                  const float *__restrict__ X,
                                                  float *__restrict__ part_val, unsigned *__restrict__ part_id,
@@ -8880,10 +9956,12 @@ __global__ void argmax_bf16_batch_partial_kernel(const std::uint16_t *__restrict
         for (unsigned m = 0; m < BM; ++m) {
             if (m < M) {
                 v[m] = warp_sum32(sum[m]);
+                if constexpr (Raw) { if (lane == 0) part_val[size_t(m) * vocab + r] = v[m]; }
                 if (lane == 0 && !isfinite(v[m])) atomicExch(bad_flag, 1U);
             }
         }
     }
+    if constexpr (Raw) return;
     if (lane == 0) {
         s_id[wid] = r;
 #pragma unroll
@@ -8908,21 +9986,20 @@ __global__ void argmax_bf16_batch_partial_kernel(const std::uint16_t *__restrict
 // Fast Wave32 NT SoA IU4 g64 fused vocab projection + partial argmax (BM in {1, 2, 3, 4, 6, 8}).
 // Reads 32 int4 weights per uint4 NT load (408 MiB total for 262144 x 3072!).
 // Streams one uint32_t (8 nibbles = 2 float4s) at a time for minimal VGPR pressure.
-// 100% HIP Graph capturable, zero screening, zero fallback!
-template <int RPB = 8, int BM = 1>
+template <int RPB = 8, int BM = 1, bool Screen = false>
 __global__ void argmax_iu4_g64_soa_batch_partial_kernel(const std::uint8_t *__restrict__ W,
                                                         const float *__restrict__ X,
                                                         float *__restrict__ part_val,
                                                         unsigned *__restrict__ part_id,
                                                         unsigned *__restrict__ bad_flag,
-                                                        unsigned k, unsigned vocab) {
+                                                        unsigned k, unsigned vocab, const unsigned *mask = nullptr) {
     __shared__ float s_val[BM][RPB];
     __shared__ unsigned s_id[RPB];
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
     float v[BM];
 #pragma unroll
     for (int m = 0; m < BM; ++m) v[m] = -sf::u2f(0x7f800000U);
-    if (r < vocab) {
+    if (r < vocab && (!Screen || iu4_screen::score_row(mask, r, vocab / 4U))) {
         const unsigned n_groups = k >> 6;
         const unsigned n32 = k >> 5;
         const size_t packed_total = size_t(vocab) * (k >> 1U);
@@ -8957,6 +10034,83 @@ __global__ void argmax_iu4_g64_soa_batch_partial_kernel(const std::uint8_t *__re
             v[m] = warp_sum32(sum[m]);
             if (lane == 0 && !isfinite(v[m])) atomicExch(bad_flag, 1U);
         }
+    }
+    if (lane == 0) {
+        s_id[wid] = r;
+#pragma unroll
+        for (int m = 0; m < BM; ++m) s_val[m][wid] = v[m];
+    }
+    __syncthreads();
+    if (threadIdx.x < unsigned(BM)) {
+        const unsigned m = threadIdx.x;
+        float bv = -sf::u2f(0x7f800000U);
+        unsigned bi = 0;
+        for (int i = 0; i < RPB; ++i)
+            if (s_id[i] < vocab && (s_val[m][i] > bv || (s_val[m][i] == bv && s_id[i] < bi))) {
+                bv = s_val[m][i];
+                bi = s_id[i];
+            }
+        part_val[size_t(m) * gridDim.x + blockIdx.x] = bv;
+        part_id[size_t(m) * gridDim.x + blockIdx.x] = bi;
+    }
+}
+
+template <int RPB = 8, int BM = 8>
+__global__ void argmax_iu4_g64_soa_batch_q8_1_partial_kernel(const std::uint8_t *__restrict__ W,
+                                                             const std::int8_t *__restrict__ QX,
+                                                             const float *__restrict__ SX,
+                                                             float *__restrict__ part_val,
+                                                             unsigned *__restrict__ part_id,
+                                                             unsigned *__restrict__ bad_flag,
+                                                             unsigned k, unsigned vocab) {
+    __shared__ float s_val[BM][RPB];
+    __shared__ unsigned s_id[RPB];
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    float v[BM];
+    if (r < vocab) {
+        const unsigned n_groups = k >> 6;
+        const unsigned n32 = k >> 5;
+        const size_t packed_total = size_t(vocab) * (k >> 1U);
+        const uint4 *w4 = reinterpret_cast<const uint4 *>(W + size_t(r) * (k >> 1U));
+        const std::uint16_t *sc = reinterpret_cast<const std::uint16_t *>(W + packed_total) + size_t(r) * n_groups;
+        float sum[BM]{};
+        for (unsigned jj = lane; jj < n32; jj += 32U) {
+            const uint4 wv = strix::core::act_q8_1::load_nt_u4(w4 + jj);
+            const unsigned grp = jj >> 1U;
+            const float d_w = strix::core::act_q8_1::f16_bits_to_f32(__ldg(sc + grp));
+
+            std::int32_t wq0, wq1, wq2, wq3, wq4, wq5, wq6, wq7;
+            strix::core::act_q8_1::unpack_i4x8_to_i8x4_pair(wv.x, wq0, wq1);
+            strix::core::act_q8_1::unpack_i4x8_to_i8x4_pair(wv.y, wq2, wq3);
+            strix::core::act_q8_1::unpack_i4x8_to_i8x4_pair(wv.z, wq4, wq5);
+            strix::core::act_q8_1::unpack_i4x8_to_i8x4_pair(wv.w, wq6, wq7);
+
+            const unsigned x4_off = jj << 1U;
+#pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                const uint4 *x4 = reinterpret_cast<const uint4 *>(QX + size_t(m) * k);
+                const uint4 x0 = __ldg(x4 + x4_off);
+                const uint4 x1 = __ldg(x4 + x4_off + 1U);
+                std::int32_t a0 = strix::core::act_q8_1::dot4_i8(wq0, static_cast<std::int32_t>(x0.x), 0);
+                std::int32_t a1 = strix::core::act_q8_1::dot4_i8(wq1, static_cast<std::int32_t>(x0.y), 0);
+                a0 = strix::core::act_q8_1::dot4_i8(wq2, static_cast<std::int32_t>(x0.z), a0);
+                a1 = strix::core::act_q8_1::dot4_i8(wq3, static_cast<std::int32_t>(x0.w), a1);
+                a0 = strix::core::act_q8_1::dot4_i8(wq4, static_cast<std::int32_t>(x1.x), a0);
+                a1 = strix::core::act_q8_1::dot4_i8(wq5, static_cast<std::int32_t>(x1.y), a1);
+                a0 = strix::core::act_q8_1::dot4_i8(wq6, static_cast<std::int32_t>(x1.z), a0);
+                a1 = strix::core::act_q8_1::dot4_i8(wq7, static_cast<std::int32_t>(x1.w), a1);
+                const float d_x = __ldg(SX + size_t(m) * n_groups + grp);
+                sum[m] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sum[m]);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            v[m] = warp_sum32(sum[m]);
+            if (lane == 0 && !isfinite(v[m])) atomicExch(bad_flag, 1U);
+        }
+    } else {
+#pragma unroll
+        for (int m = 0; m < BM; ++m) v[m] = -sf::u2f(0x7f800000U);
     }
     if (lane == 0) {
         s_id[wid] = r;
@@ -9399,15 +10553,61 @@ struct ExactScreenedHead {
 };
 
 // ---------------------------------------------------------------------------
+// Single-row expert dispatch shared by the drafter and the shortcut side stream.
+inline void single_row_experts(const ResidentStore &store, const ModelConfig &cfg, const std::string &p,
+                               STRIX_GN_API(Stream_t) stream, unsigned *moe_ids, float *moe_z,
+                               float *moe_act, float *moe_slots) {
+    const auto &up_exps = store.req(p + "ffn_up_exps.weight");
+    const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
+#ifdef __HIPCC__
+    if (up_exps.dtype == GgmlType::MXFP4_SOA) {
+        moe_mxfp4_soa_up_compact_kernel<4><<<dim3((4096 + 3) / 4, cfg.top_k), 128, 0, stream>>>(
+            up_exps.dev->p, moe_ids, moe_z, moe_act, cfg.experts, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
+    } else {
+        launch_b17_up_compact(stream, cfg.top_k,
+            up_exps.dev->p, moe_ids, moe_z, moe_act, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
+    }
+    if (!launch_pair_down(stream, dn_exps, 1, cfg.experts, cfg.latent,
+                          moe_ids, cfg.top_k, moe_act, moe_slots)) {
+        if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+            moe_mxfp4_soa_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
+                dn_exps.original_down(), moe_ids, moe_act, moe_slots, cfg.experts, 4096, cfg.latent);
+        } else {
+            launch_b17_down_compact(stream, cfg.top_k,
+                dn_exps.original_down(), moe_ids, moe_act, moe_slots, 4096, cfg.latent);
+        }
+    }
+#else
+    if (up_exps.dtype == GgmlType::MXFP4_SOA && cfg.latent == 768U) {
+        moe_mxfp4_soa_up_sub4_ih2_kernel<64><<<dim3((4096 + 63) / 64, cfg.top_k), 256, 0, stream>>>(
+            up_exps.dev->p, moe_ids, moe_z, moe_act, cfg.experts, cfg.latent, 4096, cfg.expert_clamp, 0U);
+    } else if (cfg.latent == 768U) {
+        moe_b17_up_sub4_ih2_kernel<64><<<dim3((4096 + 63) / 64, cfg.top_k), 256, 0, stream>>>(
+            up_exps.dev->p, moe_ids, moe_z, moe_act, cfg.latent, 4096, cfg.expert_clamp, 0U);
+    } else {
+        moe_b17_up_fast_kernel<8><<<dim3((4096 + 7) / 8, cfg.top_k), 256, 0, stream>>>(
+            up_exps.dev->p, moe_ids, moe_z, moe_act, cfg.latent, 4096, cfg.expert_clamp, 0U);
+    }
+    if (!launch_pair_down(stream, dn_exps, 1, cfg.experts, cfg.latent,
+                          moe_ids, cfg.top_k, moe_act, moe_slots)) {
+        if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+            moe_mxfp4_soa_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, cfg.top_k), 256, 0, stream>>>(
+                dn_exps.original_down(), moe_ids, moe_act, moe_slots, cfg.experts, 4096, cfg.latent);
+        } else {
+            moe_b17_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, cfg.top_k), 256, 0, stream>>>(
+                dn_exps.original_down(), moe_ids, moe_act, moe_slots, 4096, cfg.latent);
+        }
+    }
+#endif
+}
+
 // MTP BF16 Drafter (blk.40.*, reuses main token_embd/output)
 // ---------------------------------------------------------------------------
 struct MtpDrafter {
     GgufSet mtp_set;
     ResidentStore store;
     std::unique_ptr<DeviceAttnCache> attn_cache;
-#ifndef __HIPCC__
     std::unique_ptr<MultiSlotAttnCache> attn_cache_slots;
-#endif
     ModelConfig cfg;
     unsigned layer_idx = 40;
     bool loaded = false;
@@ -9419,6 +10619,7 @@ struct MtpDrafter {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     gpu::Buffer<unsigned> ep_local_ids;
 #endif
+    bool ep_route_filter = false;
     unsigned ep_rank = 0U, ep_world = 1U, ep_exp_start = 0U, ep_exp_count = 0U;
     bool tp2_moe = false;
     unsigned local_moe_inter = 4096U;
@@ -9444,6 +10645,7 @@ struct MtpDrafter {
         tp2_moe = (tp_split_moe && world == 2U);
         local_moe_inter = tp2_moe ? 2048U : 4096U;
         ep_exp_count = tp2_moe ? cfg.experts : (cfg.experts / world);
+        ep_route_filter = !tp2_moe && world == 2U && strix::envcfg::nano_ep2_route_filter();
         ep_exp_start = tp2_moe ? 0U : (rank * ep_exp_count);
         mtp_set = GgufSet{};
         mtp_set.parse_shard(path, false, true);
@@ -9605,8 +10807,7 @@ struct MtpDrafter {
             matmat_q8_0_soa_hip_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
                 static_cast<const std::uint8_t *>(w), x, y, k, rows, clamp);
         else if (t == GgmlType::IU4_G64_SOA)
-            matmat_iu4_g64_soa_hip_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
-                static_cast<const std::uint8_t *>(w), x, y, k, rows, clamp);
+            dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(w), x, y, 1, k, rows, clamp, stream);
 #else
         else if (t == GgmlType::Q8_0_SOA)
             matmat_q8_0_soa_cuda_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
@@ -9614,7 +10815,10 @@ struct MtpDrafter {
         else if (t == GgmlType::IU4_G64_SOA) {
             static const bool mtp_rpb16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MTP_RPB16") != nullptr);
             const unsigned smem = iu4_h2_smem_bytes(1U, k);
-            if (rows > 4096U || (mtp_rpb16 && rows >= 3072U))
+            if (use_iu4_retile(1, k))
+                strix::core::iu4_retile::launch<1>(stream, x, k,
+                    {static_cast<const std::uint8_t *>(w), y, rows}, {}, clamp);
+            else if (rows > 4096U || (mtp_rpb16 && rows >= 3072U))
                 matmat_iu4_g64_soa_cuda_kernel<16, 1><<<(rows + 15) / 16, 512, smem, stream>>>(
                     static_cast<const std::uint8_t *>(w), x, y, k, rows, clamp);
             else
@@ -9632,7 +10836,7 @@ struct MtpDrafter {
 #ifdef __HIPCC__
     void draft_step_ep2_pre(const float *emb, const float *prev_hidden, const unsigned *d_pos,
                             STRIX_GN_API(Stream_t) stream, bool h_first = false,
-                            bool skip_indexer = false) {
+                            bool skip_indexer = false, SplitScratch scratch = {}) {
 #if defined(STRIX_ROW_EP2)
         const std::string p = "blk." + std::to_string(layer_idx) + ".";
         const unsigned H = cfg.hidden;
@@ -9652,15 +10856,14 @@ struct MtpDrafter {
                                                          cfg.ln_eps);
         }
         attn_cache->step_device(attn_q.p, attn_k.p, attn_v.p, idx_k.p, attn_out.p, cfg.attn_heads, d_pos,
-                                stream, skip_indexer ? 0U : cfg.idx_dim);
+                                stream, skip_indexer ? 0U : cfg.idx_dim, scratch);
         matvec(p + "attn_output.weight", attn_out.p, y_buf.p, cfg.attn_heads * cfg.head_dim, H, -1.f, stream);
         mtp_add2_kernel<<<(H + 255) / 256, 256, 0, stream>>>(h_buf.p, y_buf.p, nullptr, H);
         rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, shortcut_buf.p,
-                                                   store.f32(p + "ffn_pre_exp_norm.weight"), H, cfg.rms_eps);
-        rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, x_buf.p, store.f32(p + "ffn_norm.weight"), H,
-                                                   cfg.rms_eps);
+                                                   store.f32(p + "ffn_pre_exp_norm.weight"), H, cfg.rms_eps,
+                                                   x_buf.p, store.f32(p + "ffn_norm.weight"));
         matvec(p + "ffn_gate_inp.weight", shortcut_buf.p, moe_logits.p, H, cfg.experts, -1.f, stream);
-        route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+        route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                       cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
         matvec(p + "ffn_latent_down.weight", shortcut_buf.p, moe_z.p, H, cfg.latent, -1.f, stream);
 
@@ -9668,26 +10871,26 @@ struct MtpDrafter {
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
         if (tp2_moe) {
             const unsigned MINTER = local_moe_inter;
-            moe_b17_up_compact_kernel<4><<<dim3((MINTER + 3) / 4, cfg.top_k), 128, 0, stream>>>(
+            launch_b17_up_compact(stream, cfg.top_k,
                 up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, MINTER, cfg.top_k, cfg.expert_clamp);
-            moe_b17_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
-                dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, MINTER, cfg.latent);
+            launch_b17_down_compact(stream, cfg.top_k,
+                dn_exps.original_down(), moe_ids.p, moe_act.p, moe_slots.p, MINTER, cfg.latent);
             moe_combine_partial_batch_kernel<<<1, 256, 0, stream>>>(
                 moe_slots.p, nullptr, moe_ids.p, moe_weights.p, moe_mixed.p,
                 cfg.latent, cfg.top_k, cfg.expert_scale);
         } else {
             ep_remap_ids_kernel<<<(cfg.top_k + 255) / 256, 256, 0, stream>>>(
-                moe_ids.p, ep_local_ids.p, cfg.top_k, ep_exp_start, ep_exp_count);
+                moe_ids.p, ep_local_ids.p, cfg.top_k, ep_exp_start, ep_exp_count, ep_route_filter);
             moe_b17_up_compact_ep_kernel<4><<<dim3((4096 + 3) / 4, cfg.top_k), 128, 0, stream>>>(
                 up_exps.dev->p, ep_local_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
             moe_b17_down_compact_ep_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
-                dn_exps.dev->p, ep_local_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
+                dn_exps.original_down(), ep_local_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
             moe_combine_partial_batch_kernel<<<1, 256, 0, stream>>>(
                 moe_slots.p, nullptr, ep_local_ids.p, moe_weights.p, moe_mixed.p,
                 cfg.latent, cfg.top_k, cfg.expert_scale);
         }
 #else
-        (void)emb; (void)prev_hidden; (void)d_pos; (void)stream; (void)h_first; (void)skip_indexer;
+        (void)emb; (void)prev_hidden; (void)d_pos; (void)stream; (void)h_first; (void)skip_indexer; (void)scratch;
 #endif
     }
 
@@ -9715,7 +10918,7 @@ struct MtpDrafter {
                     const std::function<void()> &mark_dense = {},
                     const std::function<void()> &mark_moe = {},
                     const std::function<void()> &mark_other = {},
-                    bool skip_indexer = false) {
+                    bool skip_indexer = false, SplitScratch scratch = {}) {
         const std::string p = "blk." + std::to_string(layer_idx) + ".";
         const unsigned H = cfg.hidden;
         mtp_concat_norm_kernel<<<1, 256, 0, stream>>>(emb, prev_hidden, store.f32(p + "nextn.enorm.weight"),
@@ -9786,16 +10989,15 @@ struct MtpDrafter {
                                                          store.f32(p + "indexer.k_norm.bias"), cfg.idx_dim,
                                                          cfg.ln_eps);
         attn_cache->step_device(attn_q.p, attn_k.p, attn_v.p, idx_k.p, attn_out.p, cfg.attn_heads, d_pos,
-                                stream, skip_indexer ? 0U : cfg.idx_dim);
+                                stream, skip_indexer ? 0U : cfg.idx_dim, scratch);
         if (mark_other) mark_other();
         matvec(p + "attn_output.weight", attn_out.p, y_buf.p, cfg.attn_heads * cfg.head_dim, H, -1.f, stream);
         if (mark_dense) mark_dense();
         mtp_add2_kernel<<<(H + 255) / 256, 256, 0, stream>>>(h_buf.p, y_buf.p, nullptr, H);
 
         rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, shortcut_buf.p,
-                                                   store.f32(p + "ffn_pre_exp_norm.weight"), H, cfg.rms_eps);
-        rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, x_buf.p, store.f32(p + "ffn_norm.weight"), H,
-                                                   cfg.rms_eps);
+                                                   store.f32(p + "ffn_pre_exp_norm.weight"), H, cfg.rms_eps,
+                                                   x_buf.p, store.f32(p + "ffn_norm.weight"));
         if (mark_other) mark_other();
 #ifndef __HIPCC__
         {
@@ -9803,12 +11005,18 @@ struct MtpDrafter {
             const auto &tg = store.req(p + "ffn_gate_inp.weight");
             if (!no_mtp_fuse && tg.dtype == GgmlType::IU4_G64_SOA) {
                 const unsigned h2_smem = iu4_h2_smem_bytes(1U, H);
-                matmat_soa_pair_cuda_kernel<true, 8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, h2_smem, stream>>>(
-                    tg.dev->p, moe_logits.p, cfg.experts,
-                    store.req(p + "ffn_latent_down.weight").dev->p, moe_z.p, cfg.latent,
-                    shortcut_buf.p, H);
+                if (use_iu4_retile(1, H)) {
+                    strix::core::iu4_retile::launch<1>(stream, shortcut_buf.p, H,
+                        {tg.dev->p, moe_logits.p, cfg.experts},
+                        {store.req(p + "ffn_latent_down.weight").dev->p, moe_z.p, cfg.latent});
+                } else {
+                    matmat_soa_pair_cuda_kernel<true, 8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, h2_smem, stream>>>(
+                        tg.dev->p, moe_logits.p, cfg.experts,
+                        store.req(p + "ffn_latent_down.weight").dev->p, moe_z.p, cfg.latent,
+                        shortcut_buf.p, H);
+                }
                 if (mark_dense) mark_dense();
-                route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                               cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
                 if (mark_other) mark_other();
             } else if (!no_mtp_fuse && tg.dtype == GgmlType::Q8_0_SOA) {
@@ -9817,7 +11025,7 @@ struct MtpDrafter {
                     store.req(p + "ffn_latent_down.weight").dev->p, moe_z.p, cfg.latent,
                     shortcut_buf.p, H);
                 if (mark_dense) mark_dense();
-                route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                               cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
                 if (mark_other) mark_other();
             } else if (!no_mtp_fuse && tg.dtype == GgmlType::BF16) {
@@ -9826,13 +11034,13 @@ struct MtpDrafter {
                     reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
                     moe_z.p, cfg.latent, shortcut_buf.p, H);
                 if (mark_dense) mark_dense();
-                route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                               cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
                 if (mark_other) mark_other();
             } else {
                 matvec(p + "ffn_gate_inp.weight", shortcut_buf.p, moe_logits.p, H, cfg.experts, -1.f, stream);
                 if (mark_dense) mark_dense();
-                route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                               cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
                 if (mark_other) mark_other();
                 matvec(p + "ffn_latent_down.weight", shortcut_buf.p, moe_z.p, H, cfg.latent, -1.f, stream);
@@ -9842,49 +11050,14 @@ struct MtpDrafter {
 #else
         matvec(p + "ffn_gate_inp.weight", shortcut_buf.p, moe_logits.p, H, cfg.experts, -1.f, stream);
         if (mark_dense) mark_dense();
-        route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+        route_fast_batch_kernel<kScoreBias><<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                       cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
         if (mark_other) mark_other();
         matvec(p + "ffn_latent_down.weight", shortcut_buf.p, moe_z.p, H, cfg.latent, -1.f, stream);
         if (mark_dense) mark_dense();
 #endif
 
-        const auto &up_exps = store.req(p + "ffn_up_exps.weight");
-        const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
-#ifdef __HIPCC__
-        if (up_exps.dtype == GgmlType::MXFP4_SOA) {
-            moe_mxfp4_soa_up_compact_kernel<4><<<dim3((4096 + 3) / 4, cfg.top_k), 128, 0, stream>>>(
-                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.experts, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
-        } else {
-            moe_b17_up_compact_kernel<4><<<dim3((4096 + 3) / 4, cfg.top_k), 128, 0, stream>>>(
-                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
-        }
-        if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-            moe_mxfp4_soa_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
-                dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, cfg.experts, 4096, cfg.latent);
-        } else {
-            moe_b17_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
-                dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
-        }
-#else
-        if (up_exps.dtype == GgmlType::MXFP4_SOA && cfg.latent == 768U) {
-            moe_mxfp4_soa_up_sub4_ih2_kernel<64><<<dim3((4096 + 63) / 64, cfg.top_k), 256, 0, stream>>>(
-                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.experts, cfg.latent, 4096, cfg.expert_clamp, 0U);
-        } else if (cfg.latent == 768U) {
-            moe_b17_up_sub4_ih2_kernel<64><<<dim3((4096 + 63) / 64, cfg.top_k), 256, 0, stream>>>(
-                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.expert_clamp, 0U);
-        } else {
-            moe_b17_up_fast_kernel<8><<<dim3((4096 + 7) / 8, cfg.top_k), 256, 0, stream>>>(
-                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.expert_clamp, 0U);
-        }
-        if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-            moe_mxfp4_soa_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, cfg.top_k), 256, 0, stream>>>(
-                dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, cfg.experts, 4096, cfg.latent);
-        } else {
-            moe_b17_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, cfg.top_k), 256, 0, stream>>>(
-                dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
-        }
-#endif
+        single_row_experts(store, cfg, p, stream, moe_ids.p, moe_z.p, moe_act.p, moe_slots.p);
         if (mark_moe) mark_moe();
         moe_combine_rmsnorm_kernel<<<1, 256, 0, stream>>>(moe_slots.p, moe_weights.p,
                                                           store.f32(p + "ffn_routed_norm.weight"), moe_mixed.p,
@@ -9912,7 +11085,7 @@ inline constexpr std::size_t kDirectMinBytes = 65536U;
 
 namespace wire = strix::pair::int8_g256_wire;
 namespace join = strix::hip::core::nano_mapped_join;
-using EpPolicy = std::array<std::uint32_t, 11>;
+using EpPolicy = std::array<std::uint32_t, 14>;
 
 struct Ep2Hooks {
     std::function<void(const EpPolicy&)> agree;
@@ -9954,35 +11127,429 @@ inline bool bf16_band128_enabled() {
     return enabled;
 }
 
-inline bool dense_iu4a4_enabled() {
-    static const bool enabled = []() -> bool {
-        const char *raw = strix::envcfg::text("STRIX_NANO_DENSE_IU4A4");
-        if (raw == nullptr || raw[0] == '\0') {
-            strix::envcfg::record("STRIX_NANO_DENSE_IU4A4", raw, "0");
-            return false;
-        }
-        bool on = false;
-        if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 || std::strcmp(raw, "on") == 0) {
-            on = true;
-        } else if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 || std::strcmp(raw, "off") == 0) {
-            on = false;
-        } else {
-            throw std::invalid_argument(std::string("STRIX_NANO_DENSE_IU4A4=") + raw + ": expected 0|1|false|true|off|on");
-        }
-        strix::envcfg::record("STRIX_NANO_DENSE_IU4A4", raw, on ? "1" : "0");
-        return on;
-    }();
+inline bool &t8_q8_1_turbo_default() {
+    static bool enabled = false;
     return enabled;
+}
+
+inline bool &t16_fp8_turbo_default() {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline bool t16_fp8_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_T16_FP8");
+        return !v || !*v ? -1 : int(nano_launch::strict_flag("STRIX_NANO_T16_FP8", v, false));
+    }();
+    if (env_override >= 0) return env_override != 0;
+#ifndef __HIPCC__
+    return t16_fp8_turbo_default();
+#else
+    return false;
+#endif
+}
+
+inline bool t8_q8_1_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_T8_Q8_1");
+        return !v || !*v ? -1 : int(nano_launch::strict_flag("STRIX_NANO_T8_Q8_1", v, false));
+    }();
+    if (env_override >= 0) return env_override != 0;
+#ifdef __HIPCC__
+    return t8_q8_1_turbo_default();
+#else
+    return false;
+#endif
+}
+
+inline bool &moe_q8_1_turbo_default() {
+    static bool enabled = false;
+    return enabled;
+}
+
+#ifdef __HIPCC__
+inline bool q8_fast_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_Q8_FAST", false);
+    return enabled;
+}
+
+inline bool masked_t16_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_MASKED_T16", false);
+    return enabled;
+}
+
+inline unsigned masked_width(unsigned rows) {
+    if (rows < 5U || rows == 8U || rows >= 16U || !masked_t16_enabled()) return 0U;
+    return rows < 8U ? 8U : 16U;
+}
+#endif
+
+inline bool moe_q8_1_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_Q8_1");
+        return !v || !*v ? -1 : int(nano_launch::strict_flag("STRIX_NANO_MOE_Q8_1", v, false));
+    }();
+    if (env_override >= 0) return env_override != 0;
+#ifdef __HIPCC__
+    return moe_q8_1_turbo_default();
+#else
+    return false;
+#endif
+}
+
+inline bool &dense_iu4a4_turbo_default() {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline bool dense_iu4a4_enabled() {
+    static const int env_override = []() {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_IU4A4");
+        return !v || !*v ? -1 : int(nano_launch::strict_flag("STRIX_NANO_DENSE_IU4A4", v, false));
+    }();
+    if (env_override >= 0) return env_override != 0;
+#ifdef __HIPCC__
+    return dense_iu4a4_turbo_default();
+#else
+    return false;
+#endif
 }
 
 // ---------------------------------------------------------------------------
 // Unified Resident Nano Runner (Blackwell BF16 TC MoE + reg GDP + MTP Graphs)
 // ---------------------------------------------------------------------------
+namespace gru = strix::spec::eagle3_gru;
+
+struct LegacyGru {
+    gpu::Buffer<char> file{gru::bundle_bytes};
+    gpu::Buffer<gru::Workspace> workspace{1};
+    gru::Weights weights{};
+
+    explicit LegacyGru(std::filesystem::path path) {
+        std::ifstream bin(path, std::ios::binary);
+        std::vector<char> bytes(gru::bundle_bytes);
+        if (!bin.read(bytes.data(), bytes.size()) || bin.peek() != EOF ||
+            !gru::bind(weights, bytes.data(), file.p, bytes.size()))
+            throw std::runtime_error("invalid EAGLE-3 FP16 bundle or header");
+        // bind validates the entire v1 header. Match the adjacent manifest
+        // against its length-prefixed JSON before uploading the payload.
+        std::uint32_t len{};
+        std::memcpy(&len, bytes.data() + 12, sizeof(len));
+        std::ifstream json(path.replace_extension(".json"), std::ios::binary);
+        std::string manifest((std::istreambuf_iterator<char>(json)), {});
+        if (!json || len > 4096 - 16 || manifest != std::string_view(bytes.data() + 16, len))
+            throw std::runtime_error("missing or mismatched EAGLE-3 JSON manifest");
+        file.put(bytes);
+    }
+};
+
+namespace v2 = strix::models::nemochonk::nano_draft_v2;
+struct FactorizedGru {
+    using Kernel = gru::Factorized<v2::Header::width, v2::Header::rank>;
+    std::unique_ptr<gpu::Buffer<char>> file;
+    gpu::Buffer<Kernel::State> state{1};
+    Kernel::View weights{};
+
+    explicit FactorizedGru(const std::filesystem::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        std::vector<char> bytes(std::filesystem::file_size(path));
+        if (!in.read(bytes.data(), std::streamsize(bytes.size())))
+            throw std::runtime_error("short GRU V2 bundle");
+        auto h = v2::load(bytes);
+#ifdef __HIPCC__
+        if (h.teacher_dim == gru::taps / 3 && h.vocab == gru::vocab && h.format == v2::Format::mxfp4) {
+            v2::expand_device_matrices(h, bytes);
+        }
+#endif
+        if (h.teacher_dim != gru::taps / 3 || h.vocab != gru::vocab || h.format != v2::Format::fp16)
+            throw std::invalid_argument("expected Nano FP16 GRU V2 bundle");
+        file = std::make_unique<gpu::Buffer<char>>(std::span<const char>(bytes));
+        auto matrix = [&](const std::string& name) {
+            return reinterpret_cast<const __half*>(file->p + h.tensors.at(name).offset);
+        };
+        auto scale = [&](const std::string& name) {
+            return reinterpret_cast<const float*>(file->p + h.tensors.at(name).offset);
+        };
+        for (unsigned j = 0; j < 3; ++j) weights.gain[j] = float(h.tap_mix[j]);
+        weights.pre = scale("fuse.0.weight");
+        weights.post = scale("fuse.2.weight");
+        weights.norm = scale("norm.weight");
+        weights.fusion = matrix("fuse.1.weight");
+        weights.embedding = matrix("embedding.weight");
+        weights.projection = matrix("project.weight");
+        for (unsigned j = 0; j < 2; ++j) {
+            const auto suffix = std::to_string(j);
+            weights.layers[j] = {matrix("decoder.weight_ih_l" + suffix), matrix("decoder.weight_hh_l" + suffix),
+                                 scale("decoder.bias_ih_l" + suffix), scale("decoder.bias_hh_l" + suffix)};
+        }
+    }
+};
+
+namespace df = strix::models::nemochonk::nano_dflash;
+struct EagleDraft {
+    std::unique_ptr<FactorizedGru> factorized;
+    gpu::Buffer<int> d_prev_token{1};
+    gpu::Buffer<float> seed{gru::taps}, rows{5 * gru::taps};
+    std::unique_ptr<LegacyGru> legacy;
+#ifdef __HIPCC__
+    std::unique_ptr<strix::models::nemochonk::nano_dflash::ResidentK4<gpu::Buffer>> device_block;
+#else
+    std::unique_ptr<df::cuda_block::Draft> flash;
+    std::unique_ptr<strix::models::nemochonk::NanoHostDraft> host;
+    std::vector<float> taps;
+#endif
+    const df::DFlashView& block_view() const {
+#ifdef __HIPCC__
+        return device_block->v;
+#else
+        return flash->v;
+#endif
+    }
+    bool needs_anchor() const { return block && block_view().needs_anchor(); }
+    const float* proposal_taps() const { return block_view().proposal_taps(seed.p, rows.p); }
+
+    bool block = false;
+    bool verifying_block = false;
+    DecodeGraph anchor_graph;
+
+    EagleDraft(const std::filesystem::path& path, bool dflash) : block(dflash) {
+#ifdef __HIPCC__
+        namespace df = strix::models::nemochonk::nano_dflash;
+        if (dflash) {
+            device_block = std::make_unique<df::ResidentK4<gpu::Buffer>>(df::DFlashRuntime::open(path));
+            return;
+        }
+        char prefix[12]{};
+        std::ifstream in(path, std::ios::binary);
+        if (in.read(prefix, sizeof(prefix)) && std::memcmp(prefix, "NANODRFT\x02\0\0\0", 12) == 0) {
+            factorized = std::make_unique<FactorizedGru>(path);
+            return;
+        }
+#else
+        using Host = strix::models::nemochonk::NanoHostDraft;
+        if (dflash) {
+            flash = std::make_unique<df::cuda_block::Draft>(df::DFlashRuntime::open(path));
+            return;
+        }
+        const bool version2 = Host::is_v2(path);
+        if (version2) {
+            std::ifstream in(path, std::ios::binary);
+            std::array<char, v2::header_bytes> header{};
+            if (!in.read(header.data(), header.size())) throw std::runtime_error("short GRU V2 header");
+            if (v2::parse_header(header, std::filesystem::file_size(path)).format == v2::Format::fp16) {
+                factorized = std::make_unique<FactorizedGru>(path);
+                return;
+            }
+        }
+        if (version2) {
+            taps.resize(gru::taps);
+            host = std::make_unique<Host>(path, dflash, gru::taps / 3, gru::vocab);
+            return;
+        }
+#endif
+        legacy = std::make_unique<LegacyGru>(path);
+    }
+};
+
+#ifndef __HIPCC__
+struct SpecTiming {
+    cudaEvent_t events[4]{};
+    double draft_ms = 0, verify_ms = 0;
+    ~SpecTiming() { for (auto e : events) if (e) cudaEventDestroy(e); }
+    void mark(unsigned i, cudaStream_t stream) {
+        // Only captured marks need an external event node for replay.
+        cudaStreamCaptureStatus status{};
+        gpu::check(cudaStreamIsCapturing(stream, &status));
+        if (status == cudaStreamCaptureStatusActive)
+            gpu::check(cudaEventRecordWithFlags(events[i], stream, cudaEventRecordExternal));
+        else
+            gpu::check(cudaEventRecord(events[i], stream));
+    }
+    void collect(bool block) {
+        float d{}, v{};
+        gpu::check(cudaEventElapsedTime(&d, events[0], events[1]));
+        gpu::check(cudaEventElapsedTime(&v, events[1], events[2]));
+        draft_ms += d;
+        verify_ms += v;
+        if (block) {
+            gpu::check(cudaEventElapsedTime(&v, events[3], events[0]));
+            verify_ms += v;
+        }
+    }
+};
+#endif
+
+namespace iu4_device = strix::core::screen_head_iu4::device;
+
+namespace rot = strix::core::screen_head_rot;
+template<unsigned VocabRows = rot::rows>
+struct NanoRotHeadT {
+    const std::uint8_t *w;
+    __device__ float weight(unsigned r, unsigned i) const {
+        const auto *sc = reinterpret_cast<const std::uint16_t *>(w + size_t(VocabRows) * (rot::width / 2));
+        unsigned pos = r * rot::width + i;
+        unsigned nibble = (w[pos / 2] >> (4 * (i % 2))) & 15U;
+#ifdef __HIPCC__
+        const float scale = strix::core::onfly::f16_bits_to_f32(sc[pos / 64]);
+#else
+        const float scale = cuda_f16_bits_to_f32(sc[pos / 64]);
+#endif
+        return float(int(nibble ^ 8U) - 8) * scale;
+    }
+    __device__ float score(const float *x, unsigned r, unsigned *bad) const {
+        const unsigned lane = threadIdx.x % 32;
+        float sum[1]{};
+#ifdef __HIPCC__
+        iu4_g64_soa_row_dot_hip<1>(w, x, r, VocabRows, rot::width, lane, sum);
+#else
+        iu4_g64_soa_row_dot<1>(w, x, r, VocabRows, rot::width, lane, sum);
+#endif
+        const float v = warp_sum32(sum[0]);
+        if (!lane && !isfinite(v)) atomicExch(bad, 1U);
+        return v;
+    }
+};
+using NanoRotHead = NanoRotHeadT<rot::rows>;
+
 struct NanoRunner {
+#ifdef __HIPCC__
+    bool route_combine_fast = false;
+    struct CombineSum {
+        __device__ __forceinline__ float operator()(float ss, float *scratch) const {
+            return block_sum(ss, scratch);
+        }
+    };
+#endif
+
+    void launch_route(unsigned rows, STRIX_GN_API(Stream_t) queue, float *logits, const float *bias,
+                      unsigned *ids, float *weights) const {
+#ifdef __HIPCC__
+        if (route_combine_fast && rows >= 1 && rows <= 4) {
+            strix::moe::route512::top10_kernel<kScoreBias><<<rows, 512, 0, queue>>>(logits, bias, ids, weights);
+            return;
+        }
+#endif
+        route_fast_batch_kernel<kScoreBias><<<rows, 32, 0, queue>>>(logits, bias, cfg.experts, cfg.top_k, ids, weights);
+    }
+
+    void launch_combine(unsigned rows, STRIX_GN_API(Stream_t) queue, const float *slots, const unsigned *map,
+                        const float *weights, const float *gain, float *out) const {
+#ifdef __HIPCC__
+        if (route_combine_fast && rows >= 1 && rows <= 4) {
+            strix::moe::route512::combine768_kernel<<<rows, 256, 0, queue>>>(
+                slots, map, weights, gain, out, cfg.expert_scale, cfg.rms_eps, CombineSum{});
+            return;
+        }
+#endif
+        moe_combine_rmsnorm_batch_kernel<<<rows, 256, 0, queue>>>(
+            slots, map, weights, gain, out, cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+    }
+
+    // One workspace per runner, serialized on its decode stream.
+    struct Iu4GreedyHead {
+        gpu::Buffer<iu4_device::Index<3072>> index{1};
+        gpu::Buffer<iu4_device::Workspace<3072>> scratch{1};
+    };
+    std::unique_ptr<Iu4GreedyHead> iu4_greedy;
+    struct RotatedHead {
+        float sigma = rot::configured_sigma();
+        gpu::Buffer<rot::Index> index{1};
+        gpu::Buffer<rot::Workspace> scratch{1};
+        NanoRotHead head{};
+    };
+    std::unique_ptr<RotatedHead> rotated;
+    using RotHalfCfg = rot::Config<rot::width, rot::rows / 2U, rot::default_prefix>;
+    struct RotatedHalfHead {
+        float sigma = rot::configured_sigma();
+        gpu::Buffer<rot::IndexFor<RotHalfCfg>> index{1};
+        gpu::Buffer<rot::WorkspaceFor<RotHalfCfg>> scratch{1};
+        NanoRotHeadT<rot::rows / 2U> head{};
+    };
+    std::unique_ptr<RotatedHalfHead> rotated_half;
+    static bool rot_device_supported() {
+#ifdef __HIPCC__
+        return is_gfx1151_wave32();
+#else
+        int device = 0;
+        cudaDeviceProp prop{};
+        gpu::check(cudaGetDevice(&device));
+        gpu::check(cudaGetDeviceProperties(&prop, device));
+        return prop.major == 12 && prop.minor == 0 && prop.warpSize == 32;
+#endif
+    }
+    void init_rotated() {
+        const auto &head = store.req("output.weight");
+        const bool supported = rot_device_supported();
+        if (!supported || cfg.hidden != rot::width || cfg.vocab != rot::rows ||
+            head.dtype != GgmlType::IU4_G64_SOA || head.dev->n != rot::rows * (rot::width / 2 + rot::width / 32))
+            throw std::invalid_argument("Rotated head requires gfx1151 wave32 or SM120 and 262144x3072 IU4 G64 SoA");
+        rotated = std::make_unique<RotatedHead>();
+        rotated->head.w = head.dev->p;
+        gpu::check(rot::build(rotated->index.p, rotated->head, stream));
+        std::cerr << "Nano head: rotated-sign-v1 TURBO statistical " << rotated->sigma
+                  << " sigma, fallback above " << rot::limit << " rows\n";
+    }
+    void init_rotated_half() {
+        const bool use_overlay = !active_vocab_half() && hybrid_ring_tp2() && overlay_built && !store.overlay_active;
+        const size_t vocab_rows = use_overlay ? decode_geom.vocab_count : ep_vocab_count;
+        const auto head_it = use_overlay ? store.overlay_map.find("output.weight")
+                                         : store.map.find("output.weight");
+        const auto head_end = use_overlay ? store.overlay_map.end() : store.map.end();
+        constexpr size_t want_bytes = size_t(RotHalfCfg::size) * (rot::width / 2U + rot::width / 32U);
+        if (!rot_device_supported() || (!active_vocab_half() && !use_overlay) ||
+            cfg.hidden != rot::width || vocab_rows != RotHalfCfg::size ||
+            head_it == head_end || head_it->second.dtype != GgmlType::IU4_G64_SOA ||
+            !head_it->second.dev || head_it->second.dev->n != want_bytes) {
+            throw std::invalid_argument(
+                "STRIX_NANO_TP2_ROT_HEAD=1 requires gfx1151 wave32 TP2 half-vocab 131072x3072 IU4 G64 SoA");
+        }
+        rotated_half = std::make_unique<RotatedHalfHead>();
+        rotated_half->head.w = head_it->second.dev->p;
+        gpu::check(rot::build(rotated_half->index.p, rotated_half->head, stream));
+        std::cerr << "Nano TP2 head: rotated-sign-v1 half-vocab (" << RotHalfCfg::size
+                  << " rows/rank, 32 MiB prefix scan) TURBO statistical "
+                  << rotated_half->sigma << " sigma\n";
+    }
+
+    void init_iu4_greedy(std::string_view profile, unsigned concurrency) {
+#ifdef __HIPCC__
+        constexpr bool hip_backend = true;
+#else
+        constexpr bool hip_backend = false;
+#endif
+        if (!NanoScreenHead::admits_mask(concurrency, hip_backend)) return;
+        if (profile == "exact" || ep_world != 1U || cfg.hidden != 3072U ||
+            cfg.vocab != iu4_device::vocab || !strix::envcfg::flag("STRIX_NANO_SCREEN_HEAD_IU4", false))
+            return;
+        const auto &head = store.req("output.weight");
+        if (head.dtype != GgmlType::IU4_G64_SOA) return;
+        constexpr size_t codes = size_t(iu4_device::vocab) * (3072U / 2U);
+        constexpr size_t scales = size_t(iu4_device::vocab) * (3072U / 64U);
+        if (head.dev->n != codes + scales * sizeof(std::uint16_t)) return;
+        iu4_greedy = std::make_unique<Iu4GreedyHead>();
+        iu4_mask = std::make_unique<gpu::Buffer<unsigned>>(size_t(cfg.vocab) + 2U);
+        const auto *w = head.dev->p;
+        gpu::check(iu4_device::build_index<3072>(iu4_greedy->index.p,
+            {w, reinterpret_cast<const std::uint16_t *>(w + codes)}, codes, scales, stream));
+    }
+
+    std::unique_ptr<EagleDraft> eagle;
+#ifndef __HIPCC__
+    std::unique_ptr<SpecTiming> spec_timing;
+#endif
     ModelConfig cfg;
     ResidentStore store;
+    struct EmbedOverride {
+        unsigned prompt_pos = 0U;
+        unsigned count = 0U;
+        const std::uint16_t *d_bf16_rows = nullptr;  // device pointer to [count][hidden] BF16 rows
+    };
+    std::vector<EmbedOverride> embed_overrides;
+    bool override_active = false;
+    unsigned active_override_pos0 = 0U;
     unsigned capacity = 4096;
-    unsigned prefill_chunk = 2048;
+    unsigned prefill_chunk = nano_launch::base_chunk;
     bool use_graph = true;
     bool profile_prefill = false;
     bool profile_decode = false;
@@ -9999,12 +11566,165 @@ struct NanoRunner {
     bool tp2_gdp = false;
     bool tp2_attn = false;
     bool tp2_moe = false;
-    bool window_ring_mode = false;
+    bool hc_one_barrier = false;
+    enum class PrefillMode : std::uint8_t { solo, tp2, ring };
+    enum class DecodeMode : std::uint8_t { solo, tp2 };
+    struct PhaseGeometry {
+        unsigned gdp_heads = 24U;
+        unsigned attn_heads = 16U;
+        unsigned dense_inter = 12288U;
+        unsigned shexp_inter = 4096U;
+        unsigned moe_inter = 4096U;
+        unsigned vocab_start = 0U;
+        unsigned vocab_count = 0U;
+        unsigned argmax_blocks = 0U;
+        bool tp2_shexp = false;
+        bool tp2_dense = false;
+        bool tp2_gdp = false;
+        bool tp2_attn = false;
+        bool tp2_moe = false;
+        [[nodiscard]] bool is_full_width(unsigned full_gdp_heads, unsigned full_attn_heads) const noexcept {
+            return !tp2_shexp && !tp2_dense && !tp2_gdp && !tp2_attn && !tp2_moe &&
+                   gdp_heads == full_gdp_heads && attn_heads == full_attn_heads &&
+                   shexp_inter == 4096U && dense_inter == 12288U && moe_inter == 4096U;
+        }
+    };
+    PrefillMode prefill_mode = PrefillMode::solo;
+    DecodeMode decode_mode = DecodeMode::solo;
+    PhaseGeometry prefill_geom{};
+    PhaseGeometry decode_geom{};
+    bool active_phase_is_decode = false;
+    bool store_full_width = true;
+    bool prefill_skip_indexer = false;
+    bool decode_skip_indexer = false;
+    bool drafter_skip_indexer = false;
+    bool overlay_built = false;
+
+    [[nodiscard]] bool hybrid_ring_tp2() const noexcept {
+        return prefill_mode == PrefillMode::ring && decode_mode == DecodeMode::tp2;
+    }
+
+    [[nodiscard]] bool shared_expert_view_active() const noexcept {
+        return hybrid_ring_tp2() && active_phase_is_decode;
+    }
+
+    void activate_phase(const PhaseGeometry &g, bool is_decode) noexcept {
+        local_gdp_heads = g.gdp_heads;
+        local_attn_heads = g.attn_heads;
+        local_dinter = g.dense_inter;
+        local_shexp_inter = g.shexp_inter;
+        local_moe_inter = g.moe_inter;
+        ep_vocab_start = g.vocab_start;
+        ep_vocab_count = g.vocab_count;
+        ep_argmax_blocks = g.argmax_blocks;
+        tp2_shexp = g.tp2_shexp;
+        tp2_dense = g.tp2_dense;
+        tp2_gdp = g.tp2_gdp;
+        tp2_attn = g.tp2_attn;
+        tp2_moe = g.tp2_moe;
+        active_phase_is_decode = is_decode;
+    }
+
+    [[nodiscard]] const PhaseGeometry &active_geom() const noexcept {
+        return active_phase_is_decode ? decode_geom : prefill_geom;
+    }
+
+    [[nodiscard]] bool active_full_width() const noexcept {
+        return active_geom().is_full_width(cfg.gdp_heads, cfg.attn_heads);
+    }
+
+    [[nodiscard]] bool active_vocab_half() const noexcept {
+        return ep_world > 1U && ep_vocab_count < cfg.vocab;
+    }
+
+    [[nodiscard]] static const char *prefill_mode_name(PrefillMode m) noexcept {
+        switch (m) {
+        case PrefillMode::solo: return "solo";
+        case PrefillMode::tp2: return "tp2";
+        case PrefillMode::ring: return "ring";
+        }
+        return "unknown";
+    }
+
+    [[nodiscard]] static const char *decode_mode_name(DecodeMode m) noexcept {
+        switch (m) {
+        case DecodeMode::solo: return "solo";
+        case DecodeMode::tp2: return "tp2";
+        }
+        return "unknown";
+    }
+
     unsigned local_gdp_heads = 24U;
     unsigned local_attn_heads = 16U;
     unsigned local_dinter = 12288U;
     unsigned local_shexp_inter = 4096U;
     unsigned local_moe_inter = 4096U;
+#ifndef __HIPCC__
+    struct RotLutLayer {
+        std::unique_ptr<gpu::Buffer<std::uint8_t>> up_dev;
+        std::unique_ptr<gpu::Buffer<std::uint8_t>> dn_dev;
+        std::size_t up_stride = 0U;
+        std::size_t dn_stride = 0U;
+        bool ready = false;
+    };
+    struct RotLutLinearEpilogue {
+        static constexpr unsigned kMatrices = 1U;
+        __device__ __forceinline__ static float value(float a, float) { return a; }
+    };
+    std::vector<RotLutLayer> rot_lut_layers;
+    bool rot_lut_loaded = false;
+
+    void load_rot_lut_dir(const std::string &dir) {
+        if (dir.empty()) return;
+        namespace fs = std::filesystem;
+        rot_lut_layers.clear();
+        rot_lut_layers.resize(cfg.n_layers);
+        unsigned loaded = 0U;
+        for (unsigned l = 0U; l < cfg.n_layers; ++l) {
+            char fname[32];
+            std::snprintf(fname, sizeof(fname), "moe-%02u.rotlut", l);
+            const fs::path p = fs::path(dir) / fname;
+            if (!fs::exists(p)) continue;
+            std::ifstream f(p, std::ios::binary | std::ios::ate);
+            if (!f) throw std::runtime_error("rot-lut: cannot open " + p.string());
+            const auto file_bytes = static_cast<std::size_t>(f.tellg());
+            if (file_bytes < 64U) throw std::runtime_error("rot-lut: truncated header in " + p.string());
+            f.seekg(0);
+            std::uint8_t hdr[64]{};
+            f.read(reinterpret_cast<char *>(hdr), 64);
+            if (std::memcmp(hdr, "NCRTLT01", 8) != 0)
+                throw std::runtime_error("rot-lut: bad magic (expected NCRTLT01) in " + p.string());
+            std::uint32_t version = 0U;
+            std::uint16_t bits = 0U, flags = 0U;
+            std::memcpy(&version, hdr + 8, 4);
+            std::memcpy(&bits, hdr + 12, 2);
+            std::memcpy(&flags, hdr + 14, 2);
+            if (version != 1U || bits != 275U || flags != 0U)
+                throw std::runtime_error("rot-lut: unsupported layer header in " + p.string() +
+                                         " (this loader requires NCRTLT01 v1, 275-bit, flags=0)");
+            std::uint64_t up_bytes = 0U, dn_bytes = 0U;
+            std::memcpy(&up_bytes, hdr + 16, 8);
+            std::memcpy(&dn_bytes, hdr + 24, 8);
+            if (64U + up_bytes + dn_bytes > file_bytes || cfg.experts == 0U || up_bytes == 0U || dn_bytes == 0U)
+                throw std::runtime_error("rot-lut: invalid section sizes in " + p.string());
+            auto &slot = rot_lut_layers[l];
+            slot.up_stride = static_cast<std::size_t>(up_bytes / cfg.experts);
+            slot.dn_stride = static_cast<std::size_t>(dn_bytes / cfg.experts);
+            std::vector<std::uint8_t> buf(static_cast<std::size_t>(up_bytes));
+            f.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(up_bytes));
+            slot.up_dev = std::make_unique<gpu::Buffer<std::uint8_t>>(buf.size());
+            gpu::check(cudaMemcpy(slot.up_dev->p, buf.data(), buf.size(), cudaMemcpyHostToDevice));
+            buf.resize(static_cast<std::size_t>(dn_bytes));
+            f.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(dn_bytes));
+            slot.dn_dev = std::make_unique<gpu::Buffer<std::uint8_t>>(buf.size());
+            gpu::check(cudaMemcpy(slot.dn_dev->p, buf.data(), buf.size(), cudaMemcpyHostToDevice));
+            slot.ready = true;
+            ++loaded;
+        }
+        rot_lut_loaded = (loaded > 0U);
+        std::cout << "[rot-lut] loaded " << loaded << "/" << cfg.n_layers << " layers from " << dir << "\n";
+    }
+#endif
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     Ep2Hooks ep_hooks;
     strix::hip::core::nano_mapped_join::PinnedHostBuffer<unsigned> ep_h_ids;
@@ -10014,29 +11734,76 @@ struct NanoRunner {
     join::StreamJoin ep_mapped_join;
     wire::WireFormat decode_wire = wire::WireFormat::fp32;
 
-    void agree_ep_policy(unsigned draft, std::string_view tier, unsigned batch) {
+    bool negotiate_ep_chunk() const {
+        return prefill_mode == PrefillMode::tp2 && (prefill_chunk == 4096U || prefill_chunk == 8192U);
+    }
+
+    void plan_ep_prefill() {
+        if (!negotiate_ep_chunk()) return;
+        size_t free_bytes = 0, total_bytes = 0;
+        gpu::check(STRIX_GN_API(MemGetInfo)(&free_bytes, &total_bytes));
+        std::uint64_t budgets[2]{};
+        budgets[ep_rank] = free_bytes;
+        const auto tx = std::as_bytes(std::span(budgets + ep_rank, 1));
+        auto rx = std::as_writable_bytes(std::span(budgets + (ep_rank ^ 1U), 1));
+        if (ep_rank == 0U) ep_hooks.host_send(tx);
+        ep_hooks.host_receive(rx);
+        if (ep_rank == 1U) ep_hooks.host_send(tx);
+
+        // Use the HIP startup estimate (4 GiB per 4096 rows), reserving
+        // the additional 4 GiB of the 8192-row startup threshold.
+        using Route = strix::core::PrefillRoute;
+        const unsigned rows = strix::core::pair_prefill_tier(
+            tp2_moe ? Route::halo_tp2 : Route::halo_ep2, prefill_chunk,
+            budgets[0], budgets[1], 1ULL << 20, 4ULL << 30);
+        if (!rows) throw std::runtime_error("insufficient EP2 prefill scratch budget");
+        prefill_chunk = rows;
+    }
+
+    void agree_ep_policy(unsigned draft, unsigned copy_max, std::string_view tier, unsigned batch,
+                         bool mtp_adaptive, bool mtp_h_first, bool mtp_pre_norm) {
         const auto requested = wire::decode_compact_wire_mode(wire::WireFormat::bf16);
-        const bool mapped = join::mapped_decode_join_enabled() && !window_ring_mode;
+        const bool mapped = join::mapped_decode_join_enabled() && decode_mode == DecodeMode::tp2;
+        if (hybrid_ring_tp2() && mapped && requested == wire::WireFormat::int8_g256)
+            throw std::invalid_argument("hybrid ring->TP2 decode requires BF16 wire (INT8 is ruled out by W13-219)");
         decode_wire = mapped ? requested : wire::WireFormat::fp32;
         const unsigned layout = unsigned(tp2_shexp) | (unsigned(tp2_dense) << 1U) |
             (unsigned(tp2_gdp) << 2U) | (unsigned(tp2_attn) << 3U) | (unsigned(tp2_moe) << 4U) |
-            (unsigned(window_ring_mode) << 5U);
+            (unsigned(prefill_mode == PrefillMode::ring) << 5U) | (unsigned(ep_graph_t8) << 6U) |
+            (unsigned(ep_route_filter) << 7U) | (unsigned(negotiate_ep_chunk()) << 8U);
         const unsigned overlap = unsigned(pf_mixer_overlap_enabled()) | (unsigned(pf_ffn_overlap_enabled()) << 1U);
-        ep_hooks.agree({0x45503201U, ep_rank, layout, wire::encode_decode_compact_wire(decode_wire),
+        const unsigned phase_modes = unsigned(prefill_mode) | (unsigned(decode_mode) << 8U);
+        // Slot 13: bit 0 = shared_view (hybrid ring->TP2), bit 1 = drafter_ring (PR-4),
+        // bit 2 = decode_skip_indexer, bits 3..4 = iu4a4_group_mode (0=32, 1=64, 2=s1).
+        const bool drafter_ring = hybrid_ring_tp2() && (mtp_drafter != nullptr);
+        const unsigned hybrid_flags = unsigned(hybrid_ring_tp2()) |
+                                      (unsigned(drafter_ring) << 1U) |
+                                      (unsigned(decode_skip_indexer) << 2U) |
+                                      ((unsigned(iu4a4_group_mode()) & 3U) << 3U) |
+                                      (unsigned(mtp_adaptive) << 5U) |
+                                      (unsigned(mtp_h_first) << 6U) |
+                                      (unsigned(mtp_pre_norm) << 7U);
+        ep_hooks.agree({0x45503202U, ep_rank, layout, wire::encode_decode_compact_wire(decode_wire),
                         unsigned(ep_hooks.has_direct), overlap, prefill_chunk, draft, batch,
                         tier == "exact" ? 0U : (tier == "fast" ? 1U : 2U),
-                        unsigned(draft_shortlist_enabled) | (unsigned(draft_shortlist_replicated) << 1U)});
+                        unsigned(draft_shortlist_enabled) | (unsigned(draft_shortlist_replicated) << 1U),
+                        copy_max, phase_modes, hybrid_flags});
         if (tier == "exact" && decode_wire == wire::WireFormat::int8_g256)
             throw std::invalid_argument("INT8 decode wire requires fast or turbo");
         std::cout << "EP2 decode wire=" << wire::wire_format_name(decode_wire)
                   << " direct_decode=" << (direct_decode() ? "on" : "off")
-                  << " shared_inter=" << local_shexp_inter << "\n";
+                  << " copy_max=" << copy_max
+                  << " shared_inter=" << local_shexp_inter
+                  << " iu4a4_group=" << iu4a4_group_mode_name(iu4a4_group_mode()) << "\n";
     }
 
     bool direct_decode() const {
         return decode_wire == wire::WireFormat::int8_g256 && ep_hooks.has_direct;
     }
-    static constexpr unsigned kEpMaxGraphT = 4U;
+    static constexpr unsigned kEpMaxGraphT = strix::core::kEpMaxGraphT;
+    bool ep_graph_t8 = false;
+    bool ep_route_filter = false;
+    std::uint64_t ep_buffer_epoch = 0;
     struct EpExchangePt {
         float *d_mixed = nullptr;
         unsigned *d_ids = nullptr;
@@ -10054,14 +11821,14 @@ struct NanoRunner {
     struct EpFwdGraphSeq {
         DecodeGraph pre_graph;
         std::vector<std::unique_ptr<EpExchangePt>> exchanges;
-        const unsigned *d_pos0 = nullptr;
+        strix::core::Ep2GraphCacheKey key{};
         bool captured = false;
         bool capturing = false;
         DecodeGraph *cur_graph = nullptr;
         void reset() {
             pre_graph.reset();
             exchanges.clear();
-            d_pos0 = nullptr;
+            key = {};
             captured = false;
             capturing = false;
             cur_graph = nullptr;
@@ -10075,11 +11842,38 @@ struct NanoRunner {
         bool captured = false;
         void reset() { pre_graph.reset(); post_graph.reset(); captured = false; }
     };
-    EpMtpGraphPair ep_mtp_graphs[4];
+    EpMtpGraphPair ep_mtp_graphs[5];
 #endif
 
-    std::map<unsigned, std::unique_ptr<gpu::Recurrent<128, 64, 3, 4>>> gdp_state;
+    // Buffer counts are physical float words throughout copies, snapshots and cohort
+    // storage. Only recurrence kernels address logical StateT elements.
+    struct GdpStorage {
+        gpu::Buffer<float> memory, history;
+        std::unique_ptr<gpu::Buffer<unsigned>> phase;
+        void canonicalize(STRIX_GN_API(Stream_t) stream) const {
+            if (phase)
+                strix::core::gdp::canonical_history<128, 64, 3><<<unsigned(phase->n / 7), 224, 0, stream>>>(
+                    history.p, phase->p);
+        }
+        void reset_phase(STRIX_GN_API(Stream_t) stream) const {
+            if (phase)
+                gpu::check(STRIX_GN_API(MemsetAsync)(phase->p, 0, phase->n * sizeof(unsigned), stream));
+        }
+        explicit GdpStorage(unsigned heads)
+            : memory(size_t(heads) * 128 * 64 * gdp_mem_elem_bytes() / sizeof(float)),
+              history(size_t(heads) * gpu::Recurrent<128, 64, 3, 4>::W * 4) {
+            memory.zero();
+            history.zero();
+            if (strix::envcfg::nano_gdp_decode_ring()) {
+                phase = std::make_unique<gpu::Buffer<unsigned>>(heads * 7U);
+                phase->zero();
+            }
+        }
+    };
+    std::map<unsigned, std::unique_ptr<GdpStorage>> gdp_state;
+    std::map<unsigned, std::unique_ptr<GdpStorage>> gdp_state_decode;
     std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_log_a;
+    std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_log_a_decode;
     std::map<unsigned, std::unique_ptr<DeviceAttnCache>> attn_cache;
     unsigned concurrency = 1U;
     std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_mem_slots;
@@ -10089,7 +11883,6 @@ struct NanoRunner {
     std::map<unsigned, std::unique_ptr<MultiSlotAttnCache>> attn_cache_slots;
     std::unique_ptr<gpu::Buffer<unsigned>> d_pos_slots;
     DecodeGraph multislot_decode_graph;
-#ifndef __HIPCC__
     std::unique_ptr<gpu::Buffer<unsigned>> d_mtp_pos_slots;
     std::unique_ptr<gpu::Buffer<unsigned>> d_slot_tok_ids;
     std::unique_ptr<gpu::Buffer<unsigned>> d_slot_draft_ids;
@@ -10099,17 +11892,20 @@ struct NanoRunner {
     std::unique_ptr<gpu::Buffer<float>> mtp_eh_cat_slots;
     std::unique_ptr<gpu::Buffer<float>> mtp_h_out_slots;
     DecodeGraph multislot_mtp_graph;
-#endif
     struct GdpSnap {
         std::unique_ptr<gpu::Buffer<float>> mem, hist;
         unsigned stride_mem = 0, stride_hist = 0, cap = 0;
     };
     std::map<unsigned, GdpSnap> gdp_snaps;
+    std::map<unsigned, GdpSnap> gdp_snaps_decode;
 
     STRIX_GN_API(Stream_t) stream = nullptr;
     CublasCtx cublas;
     DecodeGraph decode_graph;
-    DecodeGraph mtp_graphs[5]; // indexed by K in 1..4
+    DecodeGraph mtp_ar_graph;
+    // [neural depth][copied prefix], with row zero reserved for verify-only copies.
+    DecodeGraph mtp_copy_graphs[6][strix::lookup::max_draft + 1];
+    DecodeGraph mtp_graphs[6]; // 1..5: learned draft depth
     std::unique_ptr<MtpDrafter> mtp_drafter;
 #ifdef __HIPCC__
     struct NanoScreenedHead {
@@ -10119,15 +11915,65 @@ struct NanoRunner {
         static constexpr unsigned kCapacity = core::screened_head_plan::kCapacity;
         std::unique_ptr<gpu::Buffer<std::uint8_t>> data, scratch;
         std::unique_ptr<gpu::Buffer<float>> residual, amplitude;
+        std::unique_ptr<gpu::Buffer<float>> sh4_upper, sh4_value;
+        std::unique_ptr<gpu::Buffer<unsigned>> sh4_ids, sh4_fallback;
+        std::unique_ptr<gpu::Buffer<strix::hip::core::screen_head_4bit::State>> sh4_state;
+        strix::hip::core::screen_head_4bit::PlaneView sh4_view{};
+        strix::hip::core::screen_head_4bit::Bound sh4_bound{};
         PlaneView view{};
         core::screened_head::Bound bound{};
         HeadSpec head{};
         size_t total_bytes = 0, shared_limit = 0;
         unsigned max_lanes = 0;
+        bool is_4bit = false;
         bool ok = false;
 
         NanoScreenedHead(const void *dev_w, GgmlType w_type, unsigned rows, unsigned width, unsigned bits,
                          unsigned lanes, hipStream_t stream) {
+            if (bits == 4U) {
+                namespace sh4 = strix::hip::core::screen_head_4bit;
+                if (!sh4::width_supported(width) || rows == 0U) return;
+                sh4::Plane plane;
+                if (w_type == GgmlType::Q8_0) {
+                    const std::size_t q8_rb = std::size_t(width / 32U) * 34U;
+                    const auto *dev_q8 = reinterpret_cast<const std::uint8_t *>(dev_w);
+                    std::vector<std::uint8_t> host(std::size_t(rows) * q8_rb);
+                    gpu::check(hipMemcpyAsync(host.data(), dev_q8, host.size(), hipMemcpyDeviceToHost, stream));
+                    gpu::check(hipStreamSynchronize(stream));
+                    plane = sh4::build_plane_from_q8_0(host.data(), q8_rb, rows, width);
+                    head = HeadSpec{nullptr, rows, width, 0.0F, {}, dev_q8, q8_rb};
+                } else if (w_type == GgmlType::BF16) {
+                    const auto *dev_bf16 = reinterpret_cast<const std::uint16_t *>(dev_w);
+                    std::vector<std::uint16_t> host(std::size_t(rows) * width);
+                    gpu::check(hipMemcpyAsync(host.data(), dev_bf16, host.size() * sizeof(std::uint16_t),
+                                              hipMemcpyDeviceToHost, stream));
+                    gpu::check(hipStreamSynchronize(stream));
+                    plane = sh4::build_plane_from_bf16(host.data(), rows, width);
+                    head = HeadSpec{dev_bf16, rows, width, 0.0F};
+                } else {
+                    return;
+                }
+                if (!plane.usable) return;
+                data = std::make_unique<gpu::Buffer<std::uint8_t>>(plane.data.size());
+                data->put(plane.data);
+                residual = std::make_unique<gpu::Buffer<float>>(plane.residual.size());
+                residual->put(plane.residual);
+                amplitude = std::make_unique<gpu::Buffer<float>>(plane.amplitude.size());
+                amplitude->put(plane.amplitude);
+                sh4_upper = std::make_unique<gpu::Buffer<float>>(std::size_t(rows));
+                sh4_value = std::make_unique<gpu::Buffer<float>>(1U);
+                sh4_ids = std::make_unique<gpu::Buffer<unsigned>>(std::size_t(kCapacity));
+                sh4_fallback = std::make_unique<gpu::Buffer<unsigned>>(1U);
+                sh4_state = std::make_unique<gpu::Buffer<sh4::State>>(1U);
+                sh4_view = plane.view(data->p, residual->p, amplitude->p);
+                sh4_bound = sh4::make_bound(width);
+                total_bytes = plane.bytes() + std::size_t(rows) * sizeof(float)
+                    + std::size_t(kCapacity) * sizeof(unsigned) + sizeof(sh4::State);
+                max_lanes = lanes;
+                is_4bit = true;
+                ok = true;
+                return;
+            }
             if (w_type == GgmlType::Q8_0) {
                 const std::size_t q8_rb = std::size_t(width / 32U) * 34U;
                 const auto *dev_q8 = reinterpret_cast<const std::uint8_t *>(dev_w);
@@ -10193,11 +12039,28 @@ struct NanoRunner {
         bool usable() const noexcept { return ok; }
         size_t device_bytes() const noexcept { return total_bytes; }
         hipError_t enqueue(const float *x, HipGreedyRowsReply *reply, hipStream_t s) const {
+            if (is_4bit) {
+                namespace sh4 = strix::hip::core::screen_head_4bit;
+                const hipError_t err = sh4::enqueue_screen_4bit_pass1_and_compact(
+                    sh4_view, sh4_bound, x, sh4_state->p, sh4_upper->p, sh4_ids->p, kCapacity, s);
+                if (err != hipSuccess) return err;
+                return sh4::enqueue_screen_4bit_pass2_argmax(
+                    sh4_state->p, sh4_ids->p, head.rows, head.width,
+                    head.q8_data, head.q8_row_bytes, head.weights, x,
+                    &reply->token, sh4_value->p, &reply->status, sh4_fallback->p, s);
+            }
             return core::hip_screened_head::enqueue_screened_greedy(
                 view, bound, head, x, scratch->p, kCapacity, reply, s);
         }
         hipError_t enqueue_lanes(const float *x, unsigned lanes, unsigned x_stride,
                                  HipGreedyRowsReply *replies, hipStream_t s) const {
+            if (is_4bit) {
+                for (unsigned i = 0U; i < lanes; ++i) {
+                    const hipError_t err = enqueue(x + std::size_t(i) * x_stride, replies + i, s);
+                    if (err != hipSuccess) return err;
+                }
+                return hipSuccess;
+            }
             const unsigned per = core::screened_head_plan::pass1_lanes(head.width, lanes, shared_limit);
             const core::screened_head_plan::Launch launch{
                 view, bound, head, x, scratch->p, kCapacity, lanes, x_stride, {}, per == 0U ? 1U : per};
@@ -10221,7 +12084,7 @@ struct NanoRunner {
                       << " MiB UMA, single-pass, graph-safe)\n";
             return;
         }
-        if (ep_world > 1U && !window_ring_mode) {
+        if (decode_mode == DecodeMode::tp2) {
             std::cout << "LM head: TP2 " << (out_w.dtype == GgmlType::BF16 ? "BF16" : "raw")
                       << " argmax over " << ep_vocab_count << " local rows ("
                       << std::fixed << std::setprecision(1)
@@ -10229,7 +12092,7 @@ struct NanoRunner {
             return;
         }
         if (out_w.dtype != GgmlType::BF16 && out_w.dtype != GgmlType::Q8_0) return;
-        const unsigned screen_lanes = std::max(4U, concurrency);
+        const unsigned screen_lanes = std::max(4U, concurrency * (d_slot_accept ? 2U : 1U));
         screened_head = std::make_unique<NanoScreenedHead>(
             out_w.dev->p, out_w.dtype, cfg.vocab, cfg.hidden, bits, screen_lanes, stream);
         if (!screened_head->usable()) {
@@ -10248,6 +12111,7 @@ struct NanoRunner {
     std::unique_ptr<ExactScreenedHead> screened_head;
     std::unique_ptr<gpu::Buffer<Byte>> draft_head_iu4;
     std::unique_ptr<gpu::Buffer<float>> pf_y_cat;
+    std::unique_ptr<gpu::Buffer<unsigned long long>> d_w2_stats;
 #endif
     std::unique_ptr<gpu::Buffer<Byte>> draft_head_shortlist_iu4;
     std::unique_ptr<gpu::Buffer<std::uint32_t>> draft_shortlist_to_vocab;
@@ -10256,6 +12120,11 @@ struct NanoRunner {
     bool draft_shortlist_enabled = false;
     bool draft_shortlist_replicated = false;
     bool skip_indexer = false;
+#ifdef __HIPCC__
+    bool dsa_topk = false, dsa_selected_64 = false, moe_regw = false, moe_regw_fast_up16 = false;
+    int moe_dump_layer = -1;
+    std::unordered_map<unsigned, nano_dsa::Binding> dsa_layers;
+#endif
 
     struct PrefillProfile {
         double hc_ms = 0, gdp_proj_ms = 0, gdp_pack_ms = 0, gdp_conv_ms = 0, gdp_recur_ms = 0, gdp_out_ms = 0;
@@ -10469,22 +12338,37 @@ struct NanoRunner {
         std::unique_ptr<gpu::Buffer<__half>> gdp_wy_W, gdp_wy_K, gdp_wy_U, gdp_wy_Q, gdp_wy_P;
         std::unique_ptr<gpu::Buffer<float>> gdp_wy_eL;
 #else
+        std::unique_ptr<gpu::Buffer<strix::moe::var16::Queue>> var16_queue;
+        std::unique_ptr<gpu::Buffer<strix::moe::var16::Tile>> var16_tiles;
+        nano_hip_pf::Var16Work var16;
+        std::unique_ptr<gpu::Buffer<float>> dsa_xq, dsa_q, dsa_weights, dsa_scores;
+        std::unique_ptr<gpu::Buffer<unsigned>> dsa_ids, dsa_counts;
+        struct FreeSelected {
+            void operator()(_Float16 *ptr) const { (void)hipFree(ptr); }
+        };
+        std::unique_ptr<_Float16, FreeSelected> selected_kv;
+        size_t selected_elements = 0;
+        std::unique_ptr<gpu::Buffer<rw::Counts>> regw_counts;
+        std::unique_ptr<gpu::Buffer<rw::Tile>> regw_tiles;
+        rw::Work regw{};
         unsigned hip_wy_chunks = 0;
         std::unique_ptr<gpu::Buffer<_Float16>> hip_wy_q_dec, hip_wy_k_end, hip_wy_w_mat, hip_wy_a_mat, hip_wy_p_mat;
         std::unique_ptr<gpu::Buffer<float>> hip_wy_gamma_end;
         std::unique_ptr<gpu::Buffer<_Float16>> hip_x16_tmp;
+        std::unique_ptr<gpu::Buffer<_Float16>> hip_shortcut_x16;
+        unsigned hip_shortcut_x16_t = 0U;
+        std::unique_ptr<gpu::Buffer<std::int8_t>> hip_shexp_q8;
         std::unique_ptr<gpu::Buffer<_Float16>> hip_x16_act;
         std::unique_ptr<gpu::Buffer<Byte>> hip_a4_codes;
         std::unique_ptr<gpu::Buffer<std::uint32_t>> hip_a4_u;
         std::unique_ptr<gpu::Buffer<float>> hip_a4_base;
+        std::unique_ptr<gpu::Buffer<float>> hip_gdp_a4_y;
         strix::core::iu4a4_dense::ActCacheKey hip_a4_cache{};
 #endif
         std::unique_ptr<gpu::Buffer<float>> dense_act;
         std::unique_ptr<gpu::Buffer<float>> attn_q, attn_k, attn_v, attn_out, idx_k;
-#ifdef __HIPCC__
         std::unique_ptr<gpu::Buffer<float>> attn_splitkv_m, attn_splitkv_l, attn_splitkv_o;
         unsigned attn_splitkv_cap_t = 0;
-#endif
         std::unique_ptr<gpu::Buffer<float>> moe_z, moe_mixed, moe_up, moe_logits, moe_weights, moe_act, moe_slots;
         std::unique_ptr<gpu::Buffer<float>> shexp_act, shexp_out;
         std::unique_ptr<gpu::Buffer<unsigned>> d_tok_ids, moe_ids, counts, offsets, cursors,
@@ -10497,13 +12381,145 @@ struct NanoRunner {
 #endif
     } pf;
 
+    bool split_kv_ready(unsigned head_dim, unsigned rows) const {
+        if (!split_kv_enabled) return false;
+        const bool ready = head_dim == strix::attn_core::split_decode::kHeadDim &&
+               rows <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_m->p &&
+               pf.attn_splitkv_l && pf.attn_splitkv_l->p && pf.attn_splitkv_o && pf.attn_splitkv_o->p;
+        if (!ready) {
+            static std::once_flag warned;
+            std::call_once(warned, [&] {
+                std::cerr << "warning: split-KV unavailable for " << rows
+                          << " rows (capacity " << pf.attn_splitkv_cap_t
+                          << ", head_dim " << head_dim << "), using whole-row attention\n";
+            });
+        }
+        return ready;
+    }
+
+    SplitScratch split_scratch() const {
+        return {pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p};
+    }
+
+    // Draft and trunk attention run sequentially on the runner stream.
+    SplitScratch draft_scratch() const {
+        return split_kv_ready(cfg.head_dim, 1U) ? split_scratch() : SplitScratch{};
+    }
+
+#ifndef __HIPCC__
+    const bool gdp_wave_norm = strix::envcfg::nano_gdp_decode_wave_norm();
+    bool fuse_verify = false;
+    bool verifying_iu4 = false;
+    std::unique_ptr<gpu::Buffer<std::int8_t>> verify_q8;
+#endif
+
+#ifdef __HIPCC__
+    using DownMode = strix::core::iu4_retile::K4096Mode;
+    DownMode shared_down_mode = DownMode::off;
+    using DownColumns = std::unordered_map<const Byte *, std::unique_ptr<gpu::Buffer<Byte>>>;
+    std::unique_ptr<DownColumns> down_columns;
+
+    void prepare_down_columns() {
+        namespace col = strix::core::iu4_retile::col;
+        down_columns = std::make_unique<DownColumns>();
+        for (const auto &[name, tensor] : store.map) {
+            if (!name.ends_with(".ffn_down_shexp.weight")) continue;
+            if (tensor.dtype != GgmlType::IU4_G64_SOA || !tensor.dev || !tensor.info ||
+                !strix::weight::rank_at_most(tensor.info->dims, 2) || tensor.info->dims[0] != col::K ||
+                tensor.info->dims[1] != cfg.hidden)
+                throw std::runtime_error("shared down column layout requires IU4 G64 [4096, hidden]");
+            auto buf = std::make_unique<gpu::Buffer<Byte>>(col::bytes(cfg.hidden));
+            col::prepare(stream, tensor.dev->p, buf->p, cfg.hidden);
+            gpu::check(hipGetLastError());
+            store.total_bytes += col::bytes(cfg.hidden);
+            down_columns->emplace(tensor.dev->p, std::move(buf));
+        }
+        gpu::check(hipStreamSynchronize(stream));
+        std::cout << "Nano shared down column layers=" << down_columns->size() << "\n";
+    }
+
+    void launch_shared_down(hipStream_t queue, unsigned tokens, const float *x,
+                            strix::core::iu4_retile::Projection p, unsigned k = 4096U) {
+        if (k == 4096U && shared_down_mode == DownMode::column)
+            p.weights = down_columns->at(p.weights)->p;
+        strix::core::iu4_retile::launch_direct_k4096(queue, x, p, shared_down_mode, tokens, k);
+    }
+
+    unsigned masked_decode_bm = 0U;
+    bool dense_t16_decode = false;
+    bool dense_regw = false;
+
+    void enqueue_dense_x16(flash_w4a16::RmIu4View v, const _Float16* x, hipStream_t queue, float clamp) {
+        namespace regw = strix::core::f16_dense_tall::iu4a16::regw;
+        if (dense_regw && regw::try_enqueue(v, x, queue, clamp)) return;
+        flash_w4a16::enqueue_rm_iu4_x16(v, x, queue, clamp);
+    }
+
+    bool enable_dense_t16_q8 = false;
+    bool enable_multi_q8 = false;
+    std::unique_ptr<gpu::Buffer<std::int8_t>> dense_t16_q8;
+    bool q8_fast_profile = false;
+    bool q8_fast_capable = false;
+    bool gdp_fused = false;
+    strix::core::Q8_1ReuseGuard q8_fast_reuse;
+
+    void init_q8_fast(const std::string& profile, DenseFmt dense_fmt, const hipDeviceProp_t& prop) {
+        const auto q8 = nano_launch::hip_q8_policy(profile, prop.warpSize == 32, is_gfx1151_wave32());
+        enable_dense_t16_q8 = q8.dense_t16;
+        enable_multi_q8 = q8.multi;
+        q8_fast_profile = profile == "fast" && dense_fmt == DenseFmt::Q8_0;
+        q8_fast_capable = prop.warpSize == 32;
+    }
+
+    std::pair<std::int8_t *, float *> q8_scratch(unsigned bm, unsigned k) {
+        const size_t bytes = size_t(bm) * k;
+        const size_t need = bytes + (bytes / 64U) * sizeof(float);
+        if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need)
+            pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(need / sizeof(_Float16));
+        auto *q = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
+        return {q, reinterpret_cast<float *>(q + bytes)};
+    }
+
+    bool use_multi_q8_1(unsigned T) const {
+        return (T == 8U || T == 16U || masked_decode_bm) && cfg.hidden % 64U == 0U && enable_multi_q8;
+    }
+
+    template <int N>
+    void project_multi_q8_1(unsigned T, const float *x,
+                            const strix::core::act_q8_1::MultiOutput<N> &outputs) {
+        namespace act = strix::core::act_q8_1;
+        auto [q, scales] = q8_scratch(masked_decode_bm ? masked_decode_bm : T, cfg.hidden);
+        if (masked_decode_bm == 16U)
+            act::dispatch_matmat_iu4_g64_soa_q8_1_multi_masked(outputs, x, q, scales, cfg.hidden, T, stream);
+        else if (masked_decode_bm == 8U) {
+            bool reuse = false;
+            for (const auto &mat : outputs.mats) {
+                if (!mat.active_rows()) continue;
+                act::dispatch_matmat_iu4_g64_soa_q8_1_t8_masked(
+                    mat.W, x, mat.Y, q, scales, cfg.hidden, mat.rows, mat.clamp, T, stream, reuse);
+                reuse = true;
+            }
+        } else if (T == 8U)
+            act::dispatch_matmat_iu4_g64_soa_q8_1_multi<8>(outputs, x, q, scales, cfg.hidden, stream);
+        else
+            act::dispatch_matmat_iu4_g64_soa_q8_1_multi<16>(outputs, x, q, scales, cfg.hidden, stream);
+    }
+#endif
+
     // Single-token decode & MTP scratch
     gpu::Buffer<float> x_buf, mtp_emb_buf, mtp_prev_h, mtp_h_out;
     unsigned argmax_blocks = 0;
     unsigned soa_argmax_blocks = 0;
     unsigned argmax_batch_cap = 16U;
+#ifndef __HIPCC__
+    gpu::Buffer<float> d_argmax_tail;
+#endif
     gpu::Buffer<float> d_batch_part_val, d_batch_best_val;
-    gpu::Buffer<unsigned> d_token_id, d_pos, d_mtp_pos[4], d_batch_part_id, d_batch_best_id, d_draft_ids, bad_flag;
+    gpu::Buffer<unsigned> d_token_id, d_pos, d_mtp_pos[6], d_batch_part_id, d_batch_best_id, d_draft_ids;
+    // IDs and both error words have stable addresses across graph replays.
+    struct FlagView { unsigned *p; };
+    FlagView bad_flag{d_batch_best_id.p + argmax_batch_cap};
+    FlagView anchor_bad{bad_flag.p + 1U};
 
     NanoRunner(const ModelConfig &c, unsigned cap, bool graph = true, unsigned max_batch = 16U)
         : cfg(c), capacity(cap), use_graph(graph),
@@ -10511,16 +12527,21 @@ struct NanoRunner {
           argmax_blocks((c.vocab + 7U) / 8U),
           soa_argmax_blocks(std::min<unsigned>((c.vocab + 7U) / 8U, 752U)),
           argmax_batch_cap(std::max(16U, max_batch)),
+#ifndef __HIPCC__
+          d_argmax_tail(size_t(8) * c.hidden),
+#endif
           d_batch_part_val(size_t(argmax_batch_cap) * ((c.vocab + 7U) / 8U)), d_batch_best_val(argmax_batch_cap),
           d_token_id(1), d_pos(1),
-          d_mtp_pos{gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1)},
-          d_batch_part_id(size_t(argmax_batch_cap) * ((c.vocab + 7U) / 8U)), d_batch_best_id(argmax_batch_cap), d_draft_ids(16), bad_flag(1) {
+          d_mtp_pos{gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1),
+                    gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1)},
+          d_batch_part_id(size_t(argmax_batch_cap) * ((c.vocab + 7U) / 8U)), d_batch_best_id(size_t(argmax_batch_cap) + 2U), d_draft_ids(16) {
         gpu::check(STRIX_GN_API(StreamCreateWithFlags)(&stream, STRIX_GN_API(StreamNonBlocking)));
         gpu::check(STRIX_GN_API(EventCreate)(&pe0));
         gpu::check(STRIX_GN_API(EventCreate)(&pe1));
     }
 
     ~NanoRunner() {
+        shortcut_runner.reset();
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         // Callback storage and the link must outlive queued work, including on unwind.
         if (stream && ep_mapped_join.capacity()) {
@@ -10532,9 +12553,8 @@ struct NanoRunner {
 #endif
         decode_graph.reset();
         multislot_decode_graph.reset();
-#ifndef __HIPCC__
         multislot_mtp_graph.reset();
-#endif
+        mtp_ar_graph.reset();
         for (auto &g : mtp_graphs) g.reset();
         if (dev_ev_init)
             for (int i = 0; i < kMaxProfEvents; ++i)
@@ -10546,7 +12566,7 @@ struct NanoRunner {
 
     void shard_dense_tp2() {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world != 2U || window_ring_mode) return;
+        if (ep_world != 2U || prefill_mode != PrefillMode::tp2) return;
         const bool any_tp2 = tp2_shexp || tp2_dense || tp2_gdp || tp2_attn;
         if (!any_tp2) return;
         const unsigned r = ep_rank;
@@ -10596,14 +12616,223 @@ struct NanoRunner {
 #endif
     }
 
+    void build_decode_overlay(DenseFmt dense_fmt, HeadFmt eff_head_fmt) {
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        if (!hybrid_ring_tp2() || overlay_built) return;
+        const auto &dg = decode_geom;
+        const unsigned r = ep_rank;
+        const size_t gh = cfg.gdp_heads, lgh = dg.gdp_heads, gh0 = size_t(r) * lgh;
+        const size_t ah = cfg.attn_heads, lah = dg.attn_heads, ah0 = size_t(r) * lah;
+        const size_t ld0 = size_t(r) * dg.dense_inter;
+        const size_t ls0 = size_t(r) * dg.shexp_inter;
+        unsigned n_dense = 0, n_shexp = 0, n_gdp = 0, n_attn = 0;
+        for (unsigned l = 0; l < cfg.n_layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            if (dg.tp2_dense && store.map.count(p + "ffn_up.weight")) {
+                store.tp2_slice_bf16_rows_to(p + "ffn_up.weight", ld0, dg.dense_inter, stream, store.overlay_map);
+                store.tp2_slice_bf16_cols_to(p + "ffn_down.weight", ld0, dg.dense_inter, stream, store.overlay_map);
+                ++n_dense;
+            }
+            if (dg.tp2_shexp && store.map.count(p + "ffn_up_shexp.weight")) {
+                store.tp2_slice_bf16_rows_to(p + "ffn_up_shexp.weight", ls0, dg.shexp_inter, stream, store.overlay_map);
+                store.tp2_slice_bf16_cols_to(p + "ffn_down_shexp.weight", ls0, dg.shexp_inter, stream, store.overlay_map);
+                ++n_shexp;
+            }
+            if (dg.tp2_gdp && store.map.count(p + "ssm_a.weight")) {
+                store.tp2_slice_bf16_rows_to(p + "attn_q.weight", gh0 * 128U, lgh * 128U, stream, store.overlay_map);
+                store.tp2_slice_bf16_r_heads_to(p + "attn_k.weight", 3U, gh, gh0, lgh, 128U, stream, store.overlay_map);
+                store.tp2_slice_bf16_r_heads_to(p + "attn_v.weight", 3U, gh, gh0, lgh, 64U, stream, store.overlay_map);
+                store.tp2_slice_bf16_r_heads_to(p + "ssm_beta.weight", 3U, gh, gh0, lgh, 1U, stream, store.overlay_map);
+                store.tp2_slice_bf16_rows_to(p + "ssm_alpha.weight", gh0, lgh, stream, store.overlay_map);
+                store.tp2_slice_bf16_rows_to(p + "attn_gate.weight", gh0 * 64U, lgh * 64U, stream, store.overlay_map);
+                store.tp2_slice_bf16_cols_to(p + "attn_output.weight", gh0 * 64U, lgh * 64U, stream, store.overlay_map);
+                store.tp2_slice_f32_1d_to(p + "ssm_a.weight", gh0, lgh, stream, store.overlay_map);
+                store.tp2_slice_f32_1d_to(p + "ssm_dt.bias", gh0, lgh, stream, store.overlay_map);
+                store.tp2_slice_f32_1d_to(p + "ssm_norm.weight", gh0 * 64U, lgh * 64U, stream, store.overlay_map);
+                store.tp2_slice_gdp_conv1d_to(p + "ssm_conv1d.weight", gh, gh0, lgh, stream, store.overlay_map);
+                ++n_gdp;
+            }
+            if (dg.tp2_attn && store.map.count(p + "indexer.attn_k.weight")) {
+                store.tp2_slice_bf16_rows_to(p + "attn_q.weight", ah0 * cfg.head_dim, lah * cfg.head_dim, stream, store.overlay_map);
+                store.tp2_slice_bf16_cols_to(p + "attn_output.weight", ah0 * cfg.head_dim, lah * cfg.head_dim, stream, store.overlay_map);
+                ++n_attn;
+            }
+        }
+        // Slice output.weight at ep_vocab_start BEFORE quantizing the half head!
+        if (store.map.count("output.weight")) {
+            store.tp2_slice_bf16_rows_to("output.weight", dg.vocab_start, dg.vocab_count, stream, store.overlay_map);
+        }
+        gpu::check(hipStreamSynchronize(stream));
+        // Quantize overlay dense tensors (no A4W4 images) and half output head.
+        store.quantize_overlay_dense(dense_fmt, stream);
+        if (eff_head_fmt == HeadFmt::IU4) {
+            store.quantize_overlay_output_head_iu4(stream, dg.vocab_count);
+        } else if (eff_head_fmt == HeadFmt::Q8_0) {
+            std::cerr << "WARNING: hybrid TP2 output_head uses BF16 argmax (not Q8_0 screened) for {val,id} reduction\n";
+        }
+        // Build sliced 12-head GDP state map and gdp_log_a slice.
+        gdp_state_decode.clear();
+        gdp_log_a_decode.clear();
+        for (const auto &[l, src_st] : gdp_state) {
+            (void)src_st;
+            gdp_state_decode.emplace(l, std::make_unique<GdpStorage>(dg.gdp_heads));
+        }
+        for (const auto &[l, src_log_a] : gdp_log_a) {
+            auto dst_buf = std::make_unique<gpu::Buffer<float>>(dg.gdp_heads);
+            gpu::check(hipMemcpyAsync(dst_buf->p, src_log_a->p + gh0,
+                                      size_t(dg.gdp_heads) * sizeof(float),
+                                      hipMemcpyDeviceToDevice, stream));
+            gdp_log_a_decode.emplace(l, std::move(dst_buf));
+        }
+        gpu::check(hipStreamSynchronize(stream));
+        size_t ov_bytes = 0;
+        for (const auto &[_, rt] : store.overlay_map)
+            if (rt.dev) ov_bytes += rt.dev->n;
+        overlay_built = true;
+        std::cout << "Hybrid decode overlay (rank " << r << "): dense=" << n_dense
+                  << " shexp=" << n_shexp << " gdp=" << n_gdp << " attn=" << n_attn
+                  << " vocab=[" << dg.vocab_start << ".." << (dg.vocab_start + dg.vocab_count - 1U) << "]"
+                  << " overlay=" << std::fixed << std::setprecision(2)
+                  << (double(ov_bytes) / double(1ULL << 30)) << " GiB (shared MXFP4 experts)\n";
+#else
+        (void)dense_fmt; (void)eff_head_fmt;
+#endif
+    }
+
+    void invalidate_phase_graphs() {
+        decode_graph.reset();
+        multislot_decode_graph.reset();
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        for (unsigned t = 0; t <= kEpMaxGraphT; ++t)
+            for (int s = 0; s < 2; ++s)
+                ep_fwd_graphs[t][s].reset();
+#endif
+        for (auto &g : snap_graphs) g.reset();
+        for (auto &g : mtp_graphs) g.reset();
+        for (auto &row : mtp_copy_graphs)
+            for (auto &g : row)
+                g.reset();
+        mtp_ar_graph.reset();
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        ++ep_buffer_epoch;
+#endif
+    }
+
+    void enter_decode_phase() {
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        if (!hybrid_ring_tp2() || active_phase_is_decode) return;
+        if (!overlay_built)
+            throw std::logic_error("enter_decode_phase called before build_decode_overlay");
+        namespace handoff = strix::pair::handoff;
+        const handoff::Route route{
+            handoff::Prefill::ring,
+            handoff::Decode::tensor,
+            /*shared_weights=*/true,
+            /*drafter=*/mtp_drafter != nullptr,
+        };
+        std::vector<handoff::Piece> pieces;
+        pieces.reserve(gdp_state.size() * 2U + attn_cache.size());
+        const auto share = handoff::contiguous_share(cfg.gdp_heads, ep_rank, ep_world);
+        for (const auto &[l, st] : gdp_state) {
+            const size_t mem_unit_b = (st->memory.n * sizeof(st->memory.p[0])) / cfg.gdp_heads;
+            const size_t hist_unit_b = (st->history.n * sizeof(st->history.p[0])) / cfg.gdp_heads;
+            pieces.push_back(handoff::Piece{"gdp_mem", l, handoff::Rule::segments, cfg.gdp_heads, mem_unit_b, {share}});
+            pieces.push_back(handoff::Piece{"gdp_hist", l, handoff::Rule::segments, cfg.gdp_heads, hist_unit_b, {share}});
+        }
+        for (const auto &[l, _] : attn_cache) {
+            pieces.push_back(handoff::Piece{"attn_kv", l, handoff::Rule::replicated, 0U, 0U, {}});
+        }
+
+        handoff::Ops ops{};
+        ops.quiesce = [&]() {
+            gpu::check(hipStreamSynchronize(stream));
+            if (ep_mapped_join.capacity()) ep_mapped_join.check();
+        };
+        ops.canonicalize = [&]() {
+            for (const auto &[_, st] : gdp_state) st->canonicalize(stream);
+            for (auto &[_, st] : gdp_state_decode) {
+                gpu::check(hipMemsetAsync(st->memory.p, 0, st->memory.n * sizeof(float), stream));
+                gpu::check(hipMemsetAsync(st->history.p, 0, st->history.n * sizeof(float), stream));
+                st->reset_phase(stream);
+            }
+        };
+        ops.slice = [&](const handoff::Piece &p) {
+            const auto &src = *gdp_state.at(p.layer);
+            auto &dst = *gdp_state_decode.at(p.layer);
+            const auto &seg = p.keep.front();
+            if (p.name == "gdp_mem") {
+                const size_t off_b = size_t(seg.global) * p.unit_bytes;
+                const size_t len_b = size_t(seg.count) * p.unit_bytes;
+                gpu::check(hipMemcpyAsync(dst.memory.p,
+                                          reinterpret_cast<const Byte *>(src.memory.p) + off_b,
+                                          len_b, hipMemcpyDeviceToDevice, stream));
+            } else if (p.name == "gdp_hist") {
+                const size_t off_b = size_t(seg.global) * p.unit_bytes;
+                const size_t len_b = size_t(seg.count) * p.unit_bytes;
+                gpu::check(hipMemcpyAsync(dst.history.p,
+                                          reinterpret_cast<const Byte *>(src.history.p) + off_b,
+                                          len_b, hipMemcpyDeviceToDevice, stream));
+                dst.reset_phase(stream);
+            }
+        };
+        ops.activate_decode = [&]() {
+            gpu::check(hipStreamSynchronize(stream));
+            invalidate_phase_graphs();
+            const unsigned prefill_snap_cap = gdp_snaps.empty() ? 0U : gdp_snaps.begin()->second.cap;
+            gdp_state.swap(gdp_state_decode);
+            gdp_log_a.swap(gdp_log_a_decode);
+            gdp_snaps.swap(gdp_snaps_decode);
+            activate_phase(decode_geom, /*is_decode=*/true);
+            store.activate_overlay(true);
+            if (prefill_snap_cap > 0U) ensure_gdp_snaps(prefill_snap_cap);
+            if (decode_skip_indexer) skip_indexer = true;
+            std::cout << "ENTER DECODE PHASE (rank " << ep_rank << "): heads="
+                      << local_gdp_heads << "/" << local_attn_heads
+                      << " dense=" << local_dinter << " shexp=" << local_shexp_inter
+                      << " moe=" << local_moe_inter
+                      << " vocab=[" << ep_vocab_start << ".." << (ep_vocab_start + ep_vocab_count - 1U)
+                      << "] ep_buffer_epoch=" << ep_buffer_epoch << "\n";
+        };
+        handoff::enter_decode(route, pieces, ops);
+#endif
+    }
+
+    void enter_prefill_phase() {
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        if (!hybrid_ring_tp2() || !active_phase_is_decode) return;
+        strix::pair::handoff::Ops ops{};
+        ops.quiesce = [&]() {
+            gpu::check(hipStreamSynchronize(stream));
+            if (ep_mapped_join.capacity()) ep_mapped_join.check();
+        };
+        ops.activate_prefill = [&]() {
+            invalidate_phase_graphs();
+            gdp_state.swap(gdp_state_decode);
+            gdp_log_a.swap(gdp_log_a_decode);
+            gdp_snaps.swap(gdp_snaps_decode);
+            activate_phase(prefill_geom, /*is_decode=*/false);
+            store.activate_overlay(false);
+            skip_indexer = prefill_skip_indexer;
+            std::cout << "ENTER PREFILL PHASE (rank " << ep_rank << "): heads="
+                      << local_gdp_heads << "/" << local_attn_heads
+                      << " dense=" << local_dinter << " shexp=" << local_shexp_inter
+                      << " moe=" << local_moe_inter
+                      << " vocab=[" << ep_vocab_start << ".." << (ep_vocab_start + ep_vocab_count - 1U)
+                      << "] skip_indexer=" << (skip_indexer ? 1 : 0)
+                      << " ep_buffer_epoch=" << ep_buffer_epoch << "\n";
+        };
+        strix::pair::handoff::enter_prefill(ops);
+#endif
+    }
+
     void init_layers(const GgufSet &set) {
-        if (ep_world == 2U && !window_ring_mode) shard_dense_tp2();
+        if (ep_world == 2U && prefill_mode == PrefillMode::tp2) shard_dense_tp2();
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
             std::string p = "blk." + std::to_string(l) + ".";
             if (store.map.count(p + "ffn_gate_inp.weight"))
                 store.cast_f32_mat_to_bf16(p + "ffn_gate_inp.weight", stream);
             if (set.find(p + "ssm_a.weight") && store.map.count(p + "ssm_a.weight")) {
-                gdp_state.emplace(l, std::make_unique<gpu::Recurrent<128, 64, 3, 4>>(local_gdp_heads));
+                gdp_state.emplace(l, std::make_unique<GdpStorage>(local_gdp_heads));
                 std::vector<float> a(local_gdp_heads);
                 gpu::check(STRIX_GN_API(Memcpy)(a.data(), store.req(p + "ssm_a.weight").dev->p,
                                                 a.size() * sizeof(float), STRIX_GN_API(MemcpyDeviceToHost)));
@@ -10614,14 +12843,56 @@ struct NanoRunner {
             }
             if (set.find(p + "indexer.attn_k.weight") && store.map.count(p + "indexer.attn_k.weight")) {
                 const unsigned idx_d = skip_indexer ? 0U : cfg.idx_dim;
+#ifdef __HIPCC__
+                if (dsa_topk) dsa_layers.emplace(l, nano_dsa::bind(store, p, cfg));
+#endif
                 attn_cache.emplace(l, std::make_unique<DeviceAttnCache>(capacity, cfg.head_dim, idx_d,
                                                                         cfg.idx_top_k));
             }
         }
     }
 
+#ifdef __HIPCC__
+    bool try_gdp_single_a4(const std::string &prefix, unsigned tokens) {
+        using Shape = strix::core::iu4a4_gdp6::T2;
+        namespace proj = strix::core::iu4a4_projections;
+        const unsigned in = cfg.hidden;
+        if (masked_decode_bm || dense_t16_decode || local_gdp_heads != Shape::heads || in % 128U ||
+            tokens < 16U || tokens > pf.cap ||
+            !pf.hip_gdp_a4_y || !pf.hip_a4_codes || !pf.hip_a4_u || !pf.hip_a4_base) return false;
+        const auto it = store.gdp_a4_map.find(prefix);
+        if (it == store.gdp_a4_map.end() || it->second.in != in) return false;
+        std::span<float> y{pf.hip_gdp_a4_y->p, pf.hip_gdp_a4_y->n};
+        if (!Shape::fits_output(y, tokens) ||
+            pf.hip_a4_codes->n < proj::workspace_code_bytes(tokens, in) ||
+            pf.hip_a4_u->n * sizeof(std::uint32_t) < proj::workspace_u_bytes(tokens, in) ||
+            pf.hip_a4_base->n * sizeof(float) < proj::workspace_base_bytes(tokens)) return false;
+        const proj::Workspace ws{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, tokens, in};
+        pf.hip_a4_cache.invalidate();
+        gpu::check(it->second.image.enqueue_prefill(pf.x->p, in, tokens, y, ws, stream));
+        // GDP packing consumes tightly pitched rows, including beta and alpha.
+        float *dst[] = {pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, pf.gdp_beta->p, pf.gdp_decay->p, pf.gdp_gate->p};
+        for (unsigned i = 0; i < strix::core::iu4a4_gdp6::count; ++i) {
+            const auto view = Shape::output(y.data(), i);
+            const size_t bytes = view.width * sizeof(float);
+            gpu::check(hipMemcpy2DAsync(dst[i], bytes, view.data, view.stride * sizeof(float),
+                                        bytes, tokens, hipMemcpyDeviceToDevice, stream));
+        }
+        return true;
+    }
+#endif
+
     void ensure_prefill_scratch(unsigned max_t) {
         if (pf.cap >= max_t) return;
+#ifdef __HIPCC__
+        const size_t score_count = dsa_topk ? dsa::score_elements(max_t, capacity) : 0;
+        if (dsa_topk && !score_count)
+            throw std::invalid_argument("Nano DSA requires a nonempty score row within 256 MiB");
+#endif
+        shortcut_runner.reset();
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        ++ep_buffer_epoch;
+#endif
         pf.cap = max_t;
         const size_t H = cfg.hidden, L = cfg.hc_count, T = max_t;
         pf.lanes = std::make_unique<gpu::Buffer<float>>(T * L * H);
@@ -10651,6 +12922,15 @@ struct NanoRunner {
         pf.attn_out = std::make_unique<gpu::Buffer<float>>(T * local_attn_heads * cfg.head_dim);
         pf.idx_k = std::make_unique<gpu::Buffer<float>>(T * cfg.idx_dim);
 #ifdef __HIPCC__
+        // Reserve both stream-ordered Q8_1 packs before single-slot graph capture.
+        if (max_t >= 5U && q8_fast_capable && moe_q8_1_enabled() && cfg.top_k &&
+            cfg.top_k <= 128U / 5U && cfg.latent % 64U == 0U) {
+            const size_t rows = std::min({max_t, nano_launch::dedup128_rows, 128U / cfg.top_k});
+            const size_t codes = rows * std::max<size_t>(cfg.latent, size_t(cfg.top_k) * 4096U);
+            const size_t need = (codes + codes / 64U * sizeof(float)) / sizeof(_Float16);
+            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < need)
+                pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(need);
+        }
         if (wmma_decode_enabled()) {
             const size_t max_k = std::max<size_t>({
                 H,
@@ -10666,6 +12946,8 @@ struct NanoRunner {
         }
         if (dense_iu4a4_enabled() && max_t >= 16U) {
             namespace iu4d = strix::core::iu4a4_dense;
+            if (!store.gdp_a4_map.empty())
+                pf.hip_gdp_a4_y = std::make_unique<gpu::Buffer<float>>(T * strix::core::iu4a4_gdp6::T2::rows);
             const size_t max_k = std::max<size_t>({
                 H,
                 size_t(local_dinter),
@@ -10686,16 +12968,31 @@ struct NanoRunner {
                 pf.hip_a4_base = std::make_unique<gpu::Buffer<float>>(bb);
             pf.hip_a4_cache.invalidate();
         }
-        if (split_kv_enabled && cfg.head_dim == strix::hip::core::attn_splitkv::kHeadDim) {
-            const unsigned t_sk = std::min<unsigned>(max_t, 16U);
-            const size_t n_ml = size_t(t_sk) * local_attn_heads * strix::hip::core::attn_splitkv::kDefaultSplits;
+        if (hc_f16_out_enabled() && max_t >= 16U && cfg.hc_count == 3U && cfg.hidden == 3072U) {
+            const size_t need = T * H;
+            if (!pf.hip_shortcut_x16 || pf.hip_shortcut_x16->n < need)
+                pf.hip_shortcut_x16 = std::make_unique<gpu::Buffer<_Float16>>(need);
+            pf.hip_shortcut_x16_t = 0U;
+        }
+#endif
+        // Merge coefficient sharing is independent of split-KV admission.
+        if (split_kv_enabled && cfg.head_dim == strix::attn_core::split_decode::kHeadDim) {
+            const unsigned t_sk = std::min<unsigned>(max_t, 64U);
+#ifdef __HIPCC__
+            constexpr unsigned max_splits = strix::hip::core::attn_splitkv::kMaxSplits;
+#else
+            constexpr unsigned max_splits = strix::cuda::core::attn_splitkv::kMaxSplits;
+#endif
+            // EP2 shards trunk heads, but the one-row drafter uses all heads.
+            const size_t n_ml = std::max(size_t(t_sk) * local_attn_heads, size_t(cfg.attn_heads)) * max_splits;
             pf.attn_splitkv_m = std::make_unique<gpu::Buffer<float>>(n_ml);
             pf.attn_splitkv_l = std::make_unique<gpu::Buffer<float>>(n_ml);
             pf.attn_splitkv_o = std::make_unique<gpu::Buffer<float>>(
-                n_ml * strix::hip::core::attn_splitkv::kHeadDim);
+                n_ml * strix::attn_core::split_decode::kHeadDim);
             pf.attn_splitkv_cap_t = t_sk;
+            if (!split_kv_ready(cfg.head_dim, 1U))
+                throw std::runtime_error("split-KV enabled but decode scratch is unavailable");
         }
-#endif
         pf.moe_z = std::make_unique<gpu::Buffer<float>>(T * cfg.latent);
         pf.moe_mixed = std::make_unique<gpu::Buffer<float>>(T * cfg.latent);
         pf.moe_up = std::make_unique<gpu::Buffer<float>>(T * H);
@@ -10705,29 +13002,87 @@ struct NanoRunner {
         pf.moe_slots = std::make_unique<gpu::Buffer<float>>(T * cfg.top_k * cfg.latent);
         pf.shexp_act = std::make_unique<gpu::Buffer<float>>(T * local_shexp_inter);
         pf.shexp_out = std::make_unique<gpu::Buffer<float>>(T * H);
+#if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
+        if (max_t >= 8U && t8_q8_1_enabled()) {
+            // Up and down reuse one allocation in stream order. Routed work owns hip_x16_tmp.
+            const size_t codes = (max_t >= 16U ? 16U : 8U) * std::max<size_t>(H, local_shexp_inter);
+            pf.hip_shexp_q8 = std::make_unique<gpu::Buffer<std::int8_t>>(codes + codes / 64U * sizeof(float));
+        }
+#endif
         pf.d_tok_ids = std::make_unique<gpu::Buffer<unsigned>>(T);
         pf.moe_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
         pf.counts = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts);
+#ifdef __HIPCC__
+        static const bool var16_enabled = strix::envcfg::flag("STRIX_NANO_MOE_VAR16", false);
+        if (dsa_topk) {
+            pf.dsa_xq = std::make_unique<gpu::Buffer<float>>(T * H);
+            pf.dsa_q = std::make_unique<gpu::Buffer<float>>(T * 512U);
+            pf.dsa_weights = std::make_unique<gpu::Buffer<float>>(T * 4U);
+            pf.dsa_scores = std::make_unique<gpu::Buffer<float>>(score_count);
+            pf.dsa_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.idx_top_k);
+            pf.dsa_counts = std::make_unique<gpu::Buffer<unsigned>>(T);
+            // Reserve once for the largest visible prefix, shared across layers on stream.
+            if (dsa_selected_64 && gfx1151_wave32() &&
+                local_attn_heads == selected_pf::heads && cfg.head_dim == selected_pf::width &&
+                capacity <= 0x7fffffffU) {
+                const size_t elements = selected_pf::workspace_elements(capacity);
+                _Float16 *scratch = nullptr;
+                const auto status = hipMalloc(reinterpret_cast<void **>(&scratch), elements * sizeof(_Float16));
+                if (status == hipErrorOutOfMemory) {
+                    (void)hipGetLastError();
+                } else {
+                    gpu::check(status);
+                    pf.selected_kv.reset(scratch);
+                    pf.selected_elements = elements;
+                }
+            }
+        }
+        if (moe_regw && max_t > 8U && (prefill_mode != PrefillMode::tp2 && has_full_width_weights()) &&
+            cfg.latent % 256U == 0U && gfx1151_wave32()) {
+            const auto entries = rw::capacity(cfg.experts, unsigned(std::min<size_t>(T * cfg.top_k, rw::max_slots)));
+            pf.regw_counts = std::make_unique<gpu::Buffer<rw::Counts>>(1);
+            pf.regw_tiles = std::make_unique<gpu::Buffer<rw::Tile>>(entries);
+            pf.regw = {pf.regw_counts->p, pf.regw_tiles->p, entries};
+        }
+        if (var16_enabled) {
+            if (!gfx1151_wave32())
+                throw std::runtime_error("B17 VAR16 requires gfx1151 wave32; set STRIX_NANO_MOE_VAR16=0");
+            pf.var16_queue = std::make_unique<gpu::Buffer<strix::moe::var16::Queue>>(1);
+            pf.var16_tiles = std::make_unique<gpu::Buffer<strix::moe::var16::Tile>>(
+                strix::moe::var16::capacity(cfg.experts, T * cfg.top_k));
+            pf.var16 = {pf.var16_queue->p, pf.var16_tiles->p};
+        }
+#endif
         pf.offsets = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts + 1);
         pf.cursors = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts);
         pf.sorted_orig_slot = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
         pf.sorted_tok = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
         pf.orig_to_sorted = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
         pf.d_group_eids = std::make_unique<gpu::Buffer<unsigned>>(kMoeGroup);
-        pf.d_uniq_eid = std::make_unique<gpu::Buffer<unsigned>>(128);
-        pf.d_uniq_mask = std::make_unique<gpu::Buffer<std::uint64_t>>(256);
+        pf.d_uniq_eid = std::make_unique<gpu::Buffer<unsigned>>(640);
+        pf.d_uniq_mask = std::make_unique<gpu::Buffer<std::uint64_t>>(640U * 10U);
         pf.d_uniq_count = std::make_unique<gpu::Buffer<unsigned>>(1);
+#ifndef __HIPCC__
+        if (env_w2_sparsity_stats_enabled() && !d_w2_stats) {
+            d_w2_stats = std::make_unique<gpu::Buffer<unsigned long long>>(16);
+            gpu::check(STRIX_GN_API(MemsetAsync)(d_w2_stats->p, 0, 16 * sizeof(unsigned long long), stream));
+        }
+#endif
         if (max_t > 8) {
             pf.moe_w_bf16 = std::make_unique<gpu::Buffer<std::uint16_t>>(size_t(kMoeGroup) * 4096 * cfg.latent);
             pf.moe_z_bf16 = std::make_unique<gpu::Buffer<std::uint16_t>>(T * cfg.top_k * cfg.latent);
             pf.moe_act_bf16 = std::make_unique<gpu::Buffer<std::uint16_t>>(T * cfg.top_k * 4096);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world > 1U && !window_ring_mode) {
-            pf.ep_local_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
-            const size_t max_dec_w = tp2_shexp ? size_t(cfg.latent + cfg.hidden)
-                                   : ((tp2_dense || tp2_gdp || tp2_attn) ? size_t(cfg.hidden) : size_t(cfg.latent));
-            const size_t max_dec_elems = T * max_dec_w;
+        if (prefill_mode == PrefillMode::tp2 || decode_mode == DecodeMode::tp2) {
+            const size_t ex_t = (prefill_mode == PrefillMode::tp2) ? size_t(T) : std::min<size_t>(size_t(T), 16U);
+            pf.ep_local_ids = std::make_unique<gpu::Buffer<unsigned>>(ex_t * cfg.top_k);
+            const bool dec_shexp = decode_geom.tp2_shexp || tp2_shexp;
+            const bool dec_other = decode_geom.tp2_dense || decode_geom.tp2_gdp || decode_geom.tp2_attn ||
+                                   tp2_dense || tp2_gdp || tp2_attn;
+            const size_t max_dec_w = dec_shexp ? size_t(cfg.latent + cfg.hidden)
+                                   : (dec_other ? size_t(cfg.hidden) : size_t(cfg.latent));
+            const size_t max_dec_elems = ex_t * max_dec_w;
             if (max_dec_elems > std::numeric_limits<unsigned>::max())
                 throw std::length_error("EP2 scratch exceeds wire index range");
             if (max_t > 8 || direct_decode()) {
@@ -10739,7 +13094,7 @@ struct NanoRunner {
                 ep_h_tx_u16.resize(wire_u16);
                 ep_h_rx_u16.resize(wire_u16);
             }
-            const size_t route_count = T * cfg.top_k;
+            const size_t route_count = ex_t * cfg.top_k;
             ep_h_ids.resize(std::max<size_t>(route_count, argmax_batch_cap));
             ep_h_vals.resize(argmax_batch_cap);
             ep_h_mixed.resize(max_dec_elems);
@@ -10748,6 +13103,15 @@ struct NanoRunner {
             }
         }
 #endif
+    }
+
+    void load_mtp(const std::string &path) {
+        ModelConfig draft_cfg = cfg;
+        const bool skip_draft_idx = skip_indexer || drafter_skip_indexer;
+        if (skip_draft_idx) draft_cfg.idx_dim = 0U;
+        mtp_drafter = std::make_unique<MtpDrafter>(draft_cfg, capacity, 40);
+        mtp_drafter->cfg.idx_dim = cfg.idx_dim;
+        mtp_drafter->load(path, ep_rank, ep_world, decode_geom.tp2_moe);
     }
 
     void ensure_gdp_snaps(unsigned max_snaps) {
@@ -10787,12 +13151,10 @@ struct NanoRunner {
                 need_bytes += size_t(C) * (st->memory.n + st->history.n) * sizeof(float) * (with_mtp ? 2U : 1U);
             }
             need_bytes += attn_cache.size() * attn_bytes_per_layer;
-#ifndef __HIPCC__
             if (with_mtp && mtp_drafter) {
                 need_bytes += attn_bytes_per_layer;
                 need_bytes += size_t(C) * (5ULL * cfg.hidden * sizeof(float) + 4ULL * sizeof(unsigned));
             }
-#endif
             static constexpr size_t kVramSafetyMargin = 1ULL << 30; // 1 GiB headroom
             size_t free_b = 0, total_b = 0;
             gpu::check(STRIX_GN_API(MemGetInfo)(&free_b, &total_b));
@@ -10831,7 +13193,6 @@ struct NanoRunner {
             attn_cache_slots.emplace(
                 l, std::make_unique<MultiSlotAttnCache>(capacity, C, cfg.head_dim, skip_indexer ? 0U : cfg.idx_dim));
         }
-#ifndef __HIPCC__
         if (with_mtp && mtp_drafter) {
             d_mtp_pos_slots = std::make_unique<gpu::Buffer<unsigned>>(C);
             d_slot_tok_ids = std::make_unique<gpu::Buffer<unsigned>>(C);
@@ -10844,8 +13205,48 @@ struct NanoRunner {
             mtp_drafter->attn_cache_slots = std::make_unique<MultiSlotAttnCache>(
                 capacity, C, cfg.head_dim, skip_indexer ? 0U : cfg.idx_dim);
         }
+        ensure_prefill_scratch(std::max(prefill_chunk, max_m));
+#ifdef __HIPCC__
+        // Pre-allocate hip_x16_tmp / hip_x16_act for multislot batch width max_m so
+        // multislot_decode_graph capture (including C=8 verify2) cannot trigger lazy allocations.
+        {
+            const size_t max_k = std::max<size_t>({
+                size_t(cfg.hidden),
+                size_t(local_dinter),
+                size_t(local_shexp_inter),
+                size_t(cfg.latent),
+                size_t(local_gdp_heads) * 64U,
+                size_t(local_attn_heads) * cfg.head_dim,
+            });
+            const size_t q8_t16_bytes =
+                size_t(16U) * max_k + size_t(16U) * ((max_k + 63U) >> 6) * sizeof(float);
+            // Separate from x16 casts, routed packs and the asynchronous shared FFN.
+            if (enable_dense_t16_q8 && C >= strix::nemochonk::nano_launch::t16_verify_slots &&
+                (!dense_t16_q8 || dense_t16_q8->n < q8_t16_bytes))
+                dense_t16_q8 = std::make_unique<gpu::Buffer<std::int8_t>>(q8_t16_bytes);
+            const unsigned moe_tc = std::min(max_m, 64U);
+            const size_t moe_slots = size_t(moe_tc) * std::max<unsigned>(cfg.top_k, 1U);
+            const size_t max_moe_inter = std::max<size_t>(local_moe_inter, 4096U);
+            const size_t moe_q8_bytes = std::max(
+                size_t(moe_tc) * cfg.latent + size_t(moe_tc) * ((cfg.latent + 63U) >> 6) * sizeof(float),
+                moe_slots * max_moe_inter + moe_slots * ((max_moe_inter + 63U) >> 6) * sizeof(float));
+            const size_t mtp_moe_q8_bytes =
+                (with_mtp && mtp_drafter)
+                    ? std::max(size_t(C) * cfg.latent + size_t(C) * ((cfg.latent + 63U) >> 6) * sizeof(float),
+                               size_t(C) * std::max<unsigned>(cfg.top_k, 1U) * 4096U +
+                                   size_t(C) * std::max<unsigned>(cfg.top_k, 1U) * (4096U >> 6) * sizeof(float))
+                    : 0ULL;
+            const size_t q8_need_elems =
+                (std::max({q8_t16_bytes, moe_q8_bytes, mtp_moe_q8_bytes}) + sizeof(_Float16) - 1U) /
+                sizeof(_Float16);
+            const size_t x16_need = std::max(size_t(max_m) * max_k, q8_need_elems);
+            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need)
+                pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
+            const size_t x16_act_need = size_t(max_m) * std::max<size_t>(local_dinter, local_shexp_inter);
+            if (x16_act_need > 0U && (!pf.hip_x16_act || pf.hip_x16_act->n < x16_act_need))
+                pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(x16_act_need);
+        }
 #endif
-        ensure_prefill_scratch(std::max(prefill_chunk, with_mtp ? (C * 2U) : C));
     }
 
     void copy_single_state_to_slot(unsigned slot) {
@@ -10854,6 +13255,7 @@ struct NanoRunner {
             auto &hs = *gdp_hist_slots.at(l);
             gpu::check(STRIX_GN_API(MemcpyAsync)(ms.p + size_t(slot) * st->memory.n, st->memory.p,
                                                  st->memory.n * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            st->canonicalize(stream);
             gpu::check(STRIX_GN_API(MemcpyAsync)(hs.p + size_t(slot) * st->history.n, st->history.p,
                                                  st->history.n * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
         }
@@ -10870,31 +13272,95 @@ struct NanoRunner {
                                                      as.idx_sc_stride * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
             }
         }
-#ifndef __HIPCC__
         if (mtp_drafter && mtp_drafter->attn_cache_slots && mtp_drafter->attn_cache) {
             auto &ac = *mtp_drafter->attn_cache;
             auto &as = *mtp_drafter->attn_cache_slots;
-            gpu::check(cudaMemcpyAsync(as.kv.p + size_t(slot) * as.kv_stride, ac.kv.p,
-                                       as.kv_stride * sizeof(Byte), cudaMemcpyDeviceToDevice, stream));
-            gpu::check(cudaMemcpyAsync(as.kv_scales.p + size_t(slot) * as.kv_sc_stride, ac.kv_scales.p,
-                                       as.kv_sc_stride * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(as.kv.p + size_t(slot) * as.kv_stride, ac.kv.p,
+                                                 as.kv_stride * sizeof(Byte), STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(as.kv_scales.p + size_t(slot) * as.kv_sc_stride, ac.kv_scales.p,
+                                                 as.kv_sc_stride * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
             if (as.m > 0U) {
-                gpu::check(cudaMemcpyAsync(as.index.p + size_t(slot) * as.idx_stride, ac.index.p,
-                                           as.idx_stride * sizeof(Byte), cudaMemcpyDeviceToDevice, stream));
-                gpu::check(cudaMemcpyAsync(as.index_scales.p + size_t(slot) * as.idx_sc_stride, ac.index_scales.p,
-                                           as.idx_sc_stride * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(as.index.p + size_t(slot) * as.idx_stride, ac.index.p,
+                                                     as.idx_stride * sizeof(Byte), STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(as.index_scales.p + size_t(slot) * as.idx_sc_stride, ac.index_scales.p,
+                                                     as.idx_sc_stride * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
             }
         }
         if (mtp_prev_h_slots) {
-            gpu::check(cudaMemcpyAsync(mtp_prev_h_slots->p + size_t(slot) * cfg.hidden, mtp_prev_h.p,
-                                       cfg.hidden * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(mtp_prev_h_slots->p + size_t(slot) * cfg.hidden, mtp_prev_h.p,
+                                                 cfg.hidden * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
         }
-#endif
+    }
+
+    void copy_slot_to_slot(unsigned dst, unsigned src) {
+        if (dst == src) return;
+        for (const auto &[l, st] : gdp_state) {
+            auto &ms = *gdp_mem_slots.at(l);
+            auto &hs = *gdp_hist_slots.at(l);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(ms.p + size_t(dst) * st->memory.n,
+                                                 ms.p + size_t(src) * st->memory.n,
+                                                 st->memory.n * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(hs.p + size_t(dst) * st->history.n,
+                                                 hs.p + size_t(src) * st->history.n,
+                                                 st->history.n * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        }
+        for (const auto &[l, ac] : attn_cache) {
+            (void)ac;
+            auto &as = *attn_cache_slots.at(l);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(as.kv.p + size_t(dst) * as.kv_stride,
+                                                 as.kv.p + size_t(src) * as.kv_stride,
+                                                 as.kv_stride * sizeof(Byte),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(as.kv_scales.p + size_t(dst) * as.kv_sc_stride,
+                                                 as.kv_scales.p + size_t(src) * as.kv_sc_stride,
+                                                 as.kv_sc_stride * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            if (as.m > 0U) {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(as.index.p + size_t(dst) * as.idx_stride,
+                                                     as.index.p + size_t(src) * as.idx_stride,
+                                                     as.idx_stride * sizeof(Byte),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(as.index_scales.p + size_t(dst) * as.idx_sc_stride,
+                                                     as.index_scales.p + size_t(src) * as.idx_sc_stride,
+                                                     as.idx_sc_stride * sizeof(float),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            }
+        }
+        if (mtp_drafter && mtp_drafter->attn_cache_slots) {
+            auto &as = *mtp_drafter->attn_cache_slots;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(as.kv.p + size_t(dst) * as.kv_stride,
+                                                 as.kv.p + size_t(src) * as.kv_stride,
+                                                 as.kv_stride * sizeof(Byte),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(as.kv_scales.p + size_t(dst) * as.kv_sc_stride,
+                                                 as.kv_scales.p + size_t(src) * as.kv_sc_stride,
+                                                 as.kv_sc_stride * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            if (as.m > 0U) {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(as.index.p + size_t(dst) * as.idx_stride,
+                                                     as.index.p + size_t(src) * as.idx_stride,
+                                                     as.idx_stride * sizeof(Byte),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(as.index_scales.p + size_t(dst) * as.idx_sc_stride,
+                                                     as.index_scales.p + size_t(src) * as.idx_sc_stride,
+                                                     as.idx_sc_stride * sizeof(float),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            }
+        }
+        if (mtp_prev_h_slots) {
+            gpu::check(STRIX_GN_API(MemcpyAsync)(mtp_prev_h_slots->p + size_t(dst) * cfg.hidden,
+                                                 mtp_prev_h_slots->p + size_t(src) * cfg.hidden,
+                                                 cfg.hidden * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        }
     }
 
     void reset_single_gdp() {
         for (auto &[l, st] : gdp_state) {
             gpu::check(STRIX_GN_API(MemsetAsync)(st->memory.p, 0, st->memory.n * sizeof(float), stream));
+            st->reset_phase(stream);
             gpu::check(STRIX_GN_API(MemsetAsync)(st->history.p, 0, st->history.n * sizeof(float), stream));
         }
     }
@@ -10951,27 +13417,41 @@ struct NanoRunner {
         ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 2>, 52224U);
         ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 4>, 52224U);
         ensure_cuda_dyn_smem(matmat_soa_gdp6_cuda_kernel<true, 16, 4>, 52224U);
+        if (iu4_gdp6_retile_enabled())
+            ensure_cuda_dyn_smem(strix::core::iu4_gdp6::paired<4>, 52224U);
         ensure_cuda_dyn_smem(matmat_soa_attn4_cuda_kernel<true, 16, 4>, 52224U);
+        ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 4, 4>, 52224U);
         ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 8, 4>, 52224U);
         ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 8>, 52224U);
         ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<32, 8>, 69632U);
         ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, 69632U);
+        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_skip_kernel<64, 8>, 69632U);
+        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8>, 69632U);
+        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8, 6>, 69632U);
+        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8, 10>, 69632U);
     }
+#endif
 
     void restore_gdp_slot_snaps(unsigned C, const unsigned *d_accept) {
         for (const auto &[l, st] : gdp_state) {
             const size_t mn = st->memory.n, hn = st->history.n;
             const unsigned mb = unsigned(std::min<size_t>(((mn >> 2U) + 255U) / 256U, 64U));
             const unsigned hb = unsigned(std::min<size_t>(((hn >> 2U) + 255U) / 256U, 16U));
+#ifdef __HIPCC__
+            strix::hip::core::nano_slot::gdp_restore_slot_snap_kernel<<<dim3(mb, C), 256, 0, stream>>>(
+                gdp_mem_slots.at(l)->p, gdp_mem_snap_slots.at(l)->p, d_accept, mn);
+            strix::hip::core::nano_slot::gdp_restore_slot_snap_kernel<<<dim3(hb, C), 256, 0, stream>>>(
+                gdp_hist_slots.at(l)->p, gdp_hist_snap_slots.at(l)->p, d_accept, hn);
+#else
             gdp_restore_slot_snap_kernel<<<dim3(mb, C), 256, 0, stream>>>(
                 gdp_mem_slots.at(l)->p, gdp_mem_snap_slots.at(l)->p, d_accept, mn);
             gdp_restore_slot_snap_kernel<<<dim3(hb, C), 256, 0, stream>>>(
                 gdp_hist_slots.at(l)->p, gdp_hist_snap_slots.at(l)->p, d_accept, hn);
+#endif
         }
     }
-#endif
 
-    DecodeGraph snap_graphs[4];
+    DecodeGraph snap_graphs[5];
     void restore_gdp_snap(unsigned snap_idx) {
         auto run_copies = [&]() {
             for (auto &[l, st] : gdp_state) {
@@ -10979,12 +13459,13 @@ struct NanoRunner {
                 gpu::check(STRIX_GN_API(MemcpyAsync)(st->memory.p, sn.mem->p + size_t(snap_idx) * sn.stride_mem,
                                                      size_t(sn.stride_mem) * sizeof(float),
                                                      STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                st->reset_phase(stream);
                 gpu::check(STRIX_GN_API(MemcpyAsync)(st->history.p, sn.hist->p + size_t(snap_idx) * sn.stride_hist,
                                                      size_t(sn.stride_hist) * sizeof(float),
                                                      STRIX_GN_API(MemcpyDeviceToDevice), stream));
             }
         };
-        if (use_graph && snap_idx < 4U) snap_graphs[snap_idx].launch(stream, run_copies);
+        if (use_graph && snap_idx < 5U) snap_graphs[snap_idx].launch(stream, run_copies);
         else run_copies();
     }
 
@@ -11001,12 +13482,44 @@ struct NanoRunner {
 
     void launch_matmat(const std::string &name, const float *X, float *Y, unsigned T, unsigned k,
                        unsigned rows, float clamp = -1.f, bool reuse_x_bf16 = false,
-                       bool reuse_x_a4 = false) {
-        launch_matmat_from(store, name, X, Y, T, k, rows, clamp, reuse_x_bf16, reuse_x_a4);
+                       bool reuse_x_a4 = false, bool reuse_x_q8 = false
+#ifdef __HIPCC__
+                       , const _Float16 *prepacked_x16 = nullptr
+#endif
+                       ) {
+        launch_matmat_from(store, name, X, Y, T, k, rows, clamp, reuse_x_bf16, reuse_x_a4, reuse_x_q8,
+                           nullptr
+#ifdef __HIPCC__
+                           , prepacked_x16
+#endif
+                           );
     }
 
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
     std::unordered_map<unsigned, std::unique_ptr<strix::cuda::core::nvfp4::sm120::FourLtFp8Soa>> fp8_soa_cache;
+    struct Fp8Padding {
+        std::unique_ptr<gpu::Buffer<float>> x, y;
+        const float *source = nullptr;
+        size_t capacity = 0;
+        unsigned live = 0, stride = 0;
+
+        void reserve(unsigned width, unsigned k, unsigned rows, cudaStream_t stream) {
+            if (capacity < size_t(width) * k) {
+                // End every live input at the same boundary. Its zero tail is never overwritten.
+                capacity = size_t(width) * k;
+                const size_t tail = size_t(15) * k;
+                x = std::make_unique<gpu::Buffer<float>>(capacity + tail);
+                gpu::check(cudaMemsetAsync(x->p + capacity, 0, tail * sizeof(float), stream));
+                source = nullptr;
+            }
+            if (!y || y->n < size_t(width) * rows)
+                y = std::make_unique<gpu::Buffer<float>>(size_t(width) * rows);
+        }
+    };
+    // Keep captured addresses stable across different graph widths.
+    std::unordered_map<unsigned, Fp8Padding> fp8_padding;
+    static unsigned fp8_width(unsigned T) { return (T + 15U) & ~15U; }
+
     bool use_fp8_dense() const {
         static const bool force_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
         return !force_bf16;
@@ -11014,19 +13527,21 @@ struct NanoRunner {
     strix::cuda::core::nvfp4::sm120::FourLtFp8Soa *get_fp8_soa(unsigned T) {
         if (T == 0U || (T % 16U) != 0U) return nullptr;
         const unsigned max_k = std::max<unsigned>(12288U, cfg.hidden);
-        static const bool fp8_fa = (strix::envcfg::lookup_unrecorded("STRIX_NANO_FP8_FAST_ACCUM") != nullptr);
+        static const bool fp8_fa = strix::envcfg::strict_flag("STRIX_NANO_FP8_FAST_ACCUM", false);
         auto &slot = fp8_soa_cache[T];
         if (!slot || slot->max_k_dim() < max_k) {
+            // Timing-based Lt selection can change FP8 accumulation order between loads.
             slot = std::make_unique<strix::cuda::core::nvfp4::sm120::FourLtFp8Soa>(
-                T, max_k, 48ULL << 20, /*fast_accum=*/fp8_fa, /*autotune=*/true);
+                T, max_k, 48ULL << 20, /*fast_accum=*/fp8_fa, /*autotune=*/false);
         }
         return slot.get();
     }
     void warmup_fp8_dense(unsigned T, const ResidentStore *target = nullptr) {
-        if (!use_fp8_dense() || T <= 8U || (T % 16U) != 0U) return;
-        auto *fp8 = get_fp8_soa(T);
+        if (!use_fp8_dense() || T <= 8U) return;
+        auto *fp8 = get_fp8_soa(fp8_width(T));
         if (!fp8) return;
         const ResidentStore &st = target ? *target : store;
+        unsigned max_rows = 0;
         for (const auto &kv : st.map) {
             const auto &rt = kv.second;
             if (rt.dtype != GgmlType::IU4_G64_SOA && rt.dtype != GgmlType::Q8_0_SOA) continue;
@@ -11036,6 +13551,7 @@ struct NanoRunner {
             const unsigned n = unsigned(rt.info->dims[1]);
             if ((n % 128U) != 0U || (k % 256U) != 0U) continue;
             if (k > fp8->max_k_dim()) continue;
+            max_rows = std::max(max_rows, n);
             const auto *bytes = static_cast<const std::uint8_t *>(rt.dev->p);
             const size_t need = size_t(n) * k;
             if (rt.dtype == GgmlType::IU4_G64_SOA) {
@@ -11044,6 +13560,8 @@ struct NanoRunner {
                 fp8->warmup_q8(bytes, reinterpret_cast<const __half *>(bytes + need), n, k, stream);
             }
         }
+        if (max_rows && T != fp8_width(T))
+            fp8_padding[fp8_width(T)].reserve(fp8_width(T), fp8->max_k_dim(), max_rows, stream);
     }
     void stage_weight_bf16_cuda(const ResidentTensor &rt, unsigned rows, unsigned k, std::uint16_t *dst) const {
         const size_t need = size_t(rows) * k;
@@ -11065,12 +13583,57 @@ struct NanoRunner {
     }
 #endif
 
+    // Scoped to projections sharing one X, T and k. Packed Q8 aliases the FP16 buffer.
+    struct AttentionCasts {
+        bool fp16 = false;
+        bool bf16 = false;
+    };
+
     void launch_matmat_from(const ResidentStore &st, const std::string &name, const float *X, float *Y,
                             unsigned T, unsigned k, unsigned rows, float clamp = -1.f,
-                            bool reuse_x_bf16 = false, bool reuse_x_a4 = false) {
+                            bool reuse_x_bf16 = false, bool reuse_x_a4 = false,
+                            bool reuse_x_q8 = false, [[maybe_unused]] AttentionCasts *casts = nullptr
+#ifdef __HIPCC__
+                            , const _Float16 *prepacked_x16 = nullptr
+#endif
+                            ) {
         GgmlType type{};
         const void *w = st.mat_ptr(name, type);
 #ifdef __HIPCC__
+        // T=16 must be considered before the BLAS path. Never resize captured scratch.
+        if (type == GgmlType::Q8_0_SOA && q8_fast_profile && q8_fast_enabled()) {
+            namespace fast = strix::core::q8_fast;
+            namespace act = strix::core::act_q8_1;
+            static const bool force_bf16 = strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr;
+            const size_t capacity = pf.hip_x16_tmp ? pf.hip_x16_tmp->n * sizeof(_Float16) : 0U;
+            const size_t q_bytes = std::min(capacity, size_t(T) * k);
+            const fast::Request request{T, k, q_bytes, capacity - q_bytes, q8_fast_profile,
+                                        q8_fast_capable, true, false, force_bf16, false};
+            if (fast::admit(request) == fast::AdmissionReason::admitted) {
+                if (casts) casts->fp16 = false;
+                auto [q, scales] = q8_scratch(T, k);
+                // Scratch aliases other projections. No generation is published for reuse.
+                q8_fast_reuse.invalidate();
+                const auto dispatch = T == 8U ? act::dispatch_matmat_q8_0_soa_q8_1_t8
+                                              : act::dispatch_matmat_q8_0_soa_q8_1_t16;
+                dispatch(static_cast<const std::uint8_t *>(w), X, Y, q, scales, k, rows, clamp, stream,
+                         /*skip_quant=*/false);
+                return;
+            }
+        }
+        if (masked_decode_bm && type == GgmlType::IU4_G64_SOA && k % 64U == 0U) {
+            namespace act = strix::core::act_q8_1;
+            if (casts) casts->fp16 = false;
+            auto [q, scales] = q8_scratch(masked_decode_bm, k);
+            const auto *weights = static_cast<const std::uint8_t *>(w);
+            if (masked_decode_bm == 16U)
+                act::dispatch_matmat_iu4_g64_soa_q8_1_t16_masked(
+                    weights, X, Y, q, scales, k, rows, clamp, T, stream);
+            else
+                act::dispatch_matmat_iu4_g64_soa_q8_1_t8_masked(
+                    weights, X, Y, q, scales, k, rows, clamp, T, stream);
+            return;
+        }
         // F1: Opt-in in-LDS W4A16 WMMA decode for IU4_G64_SOA when BM in [6..15] (e.g. C=8, T=9..15).
         // Avoids the scalar FP32 fallback that reloads X for every weight word (~133 GB cache traffic at C=8).
         if (wmma_decode_enabled() && type == GgmlType::IU4_G64_SOA &&
@@ -11082,13 +13645,14 @@ struct NanoRunner {
                 bytes,
                 reinterpret_cast<const std::uint16_t *>(bytes + (size_t(rows) * k) / 2U),
                 X, Y, k, rows, rows, T, rows, 0U, 0U};
+            if (casts) casts->fp16 = false;
             flash_w4a16::enqueue_rm_iu4_decode_wmma(v, pf.hip_x16_tmp->p, stream, clamp);
             return;
         }
 #endif
 #ifdef STRIX_NANO_HAS_BLAS
 #ifndef __HIPCC__
-        static const bool t16_fp8 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_T16_FP8") != nullptr);
+        const bool t16_fp8 = t16_fp8_enabled();
 #endif
         if (T > 8
 #ifndef __HIPCC__
@@ -11100,7 +13664,7 @@ struct NanoRunner {
             static const bool use_dense_a4w4 = dense_iu4a4_enabled();
             if (use_dense_a4w4 && T >= 16U) {
                 auto it_a4 = st.a4_map.find(name);
-                if (it_a4 != st.a4_map.end()) {
+                if (it_a4 != st.a4_map.end() && it_a4->second.in == k && it_a4->second.n == rows) {
                     namespace iu4d = strix::core::iu4a4_dense;
                     const auto &aw = it_a4->second;
                     const size_t cb = iu4d::act_code_bytes(T, k);
@@ -11113,55 +13677,119 @@ struct NanoRunner {
                     if (!pf.hip_a4_base || pf.hip_a4_base->n < bb)
                         pf.hip_a4_base = std::make_unique<gpu::Buffer<float>>(bb);
                     const iu4d::Act act{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, T, k};
-                    if (!(reuse_x_a4 && pf.hip_a4_cache.matches(X, T, k))) {
-                        iu4d::quantise_x(X, k, act, stream);
-                        if (reuse_x_a4) pf.hip_a4_cache.set(X, T, k);
+                    const auto cfg_a4 = resolve_iu4a4_group_and_clip(name);
+                    if (!(reuse_x_a4 && pf.hip_a4_cache.matches(X, T, k, cfg_a4.group_a, cfg_a4.clip))) {
+                        if (cfg_a4.group_a == 64U)
+                            iu4d::quantise_x<64U>(X, k, act, stream, iu4d::QuantiseSchedule::by_width, cfg_a4.clip);
+                        else
+                            iu4d::quantise_x<32U>(X, k, act, stream, iu4d::QuantiseSchedule::by_width, cfg_a4.clip);
+                        if (reuse_x_a4) pf.hip_a4_cache.set(X, T, k, cfg_a4.group_a, cfg_a4.clip);
                         else pf.hip_a4_cache.invalidate();
                     }
                     const iu4d::Weights iw{aw.codes->p, aw.steps->p, aw.in, aw.n};
                     if (clamp >= 0.0f) {
-                        iu4d::matmul_prequantized(iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
-                                                  flash_w4a16::ClampRelu2Store{Y, rows, 0U, rows, clamp});
+                        if (cfg_a4.group_a == 64U)
+                            iu4d::matmul_prequantized<iu4d::OutCols, flash_w4a16::ClampRelu2Store, 64U>(
+                                iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
+                                flash_w4a16::ClampRelu2Store{Y, rows, 0U, rows, clamp});
+                        else
+                            iu4d::matmul_prequantized<iu4d::OutCols, flash_w4a16::ClampRelu2Store, 32U>(
+                                iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
+                                flash_w4a16::ClampRelu2Store{Y, rows, 0U, rows, clamp});
                     } else {
-                        iu4d::matmul_prequantized(iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
-                                                  iu4d::StagedRawStore{});
+                        if (cfg_a4.group_a == 64U)
+                            iu4d::matmul_prequantized<iu4d::OutCols, iu4d::StagedRawStore, 64U>(
+                                iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
+                                iu4d::StagedRawStore{});
+                        else
+                            iu4d::matmul_prequantized<iu4d::OutCols, iu4d::StagedRawStore, 32U>(
+                                iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
+                                iu4d::StagedRawStore{});
                     }
                     return;
                 }
             }
+            if (!force_dense_bf16 && type == GgmlType::IU4_G64_SOA && dense_t16_q8 &&
+                strix::nemochonk::nano_launch::dense_t16_q8_1(T, k, rows, dense_t16_decode, dense_t16_q8->n)) {
+                namespace act = strix::core::act_q8_1;
+                // Always repack on this stream. Masked launches pad Q only, keeping X and Y compact.
+                const auto *weights = static_cast<const std::uint8_t *>(w);
+                auto *q = dense_t16_q8->p;
+                auto *scales = reinterpret_cast<float *>(q + size_t(16U) * k);
+                if (T == 16U)
+                    act::dispatch_matmat_iu4_g64_soa_q8_1_t16(
+                        weights, X, Y, q, scales, k, rows, clamp, stream, false);
+                else
+                    act::dispatch_matmat_iu4_g64_soa_q8_1_t16_masked(
+                        weights, X, Y, q, scales, k, rows, clamp, T, stream);
+                return;
+            }
             if (!force_dense_bf16 && type == GgmlType::IU4_G64_SOA && T >= 16U && (k % 128U) == 0U && rows >= 16U) {
-                const size_t x_need = size_t(T) * k;
-                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
-                    pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
-                if (!reuse_x_bf16) {
-                    flash_w4a16::enqueue_f32_to_x16(X, pf.hip_x16_tmp->p, T, k, stream);
+                const _Float16 *x16_ptr = prepacked_x16;
+                if (!x16_ptr) {
+                    const size_t x_need = size_t(T) * k;
+                    if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
+                        pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
+                    if (!reuse_x_bf16 && !(casts && casts->fp16)) {
+                        flash_w4a16::enqueue_f32_to_x16(X, pf.hip_x16_tmp->p, T, k, stream);
+                        if (casts) casts->fp16 = true;
+                    }
+                    x16_ptr = pf.hip_x16_tmp->p;
                 }
                 const auto *bytes = static_cast<const std::uint8_t *>(w);
                 flash_w4a16::RmIu4View v{
                     bytes,
                     reinterpret_cast<const std::uint16_t *>(bytes + (size_t(rows) * k) / 2U),
                     nullptr, Y, k, rows, rows, T, rows, 0U, 0U};
-                flash_w4a16::enqueue_rm_iu4_x16(v, pf.hip_x16_tmp->p, stream, clamp);
+                enqueue_dense_x16(v, x16_ptr, stream, clamp);
                 return;
             }
 #endif
+            const auto ensure_bf16 = [&] {
+                if (reuse_x_bf16 || (casts && casts->bf16)) return;
+                const size_t n = size_t(T) * k;
+                f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
+                    X, pf.x_bf16->p, n);
+                if (casts) casts->bf16 = true;
+            };
             if (type == GgmlType::Q8_0_SOA || type == GgmlType::IU4_G64_SOA) {
 #ifndef __HIPCC__
-                if (use_fp8_dense() && (T % 16U) == 0U && (rows % 128U) == 0U && (k % 256U) == 0U) {
-                    if (auto *fp8 = get_fp8_soa(T)) {
+                if (use_fp8_dense() && T > 8U && (rows % 128U) == 0U && (k % 256U) == 0U) {
+                    const unsigned width = fp8_width(T);
+                    if (auto *fp8 = get_fp8_soa(width); fp8 && k <= fp8->max_k_dim()) {
+                        const float *input = X;
+                        float *output = Y;
+                        bool reuse = reuse_x_bf16;
+                        if (width != T) {
+                            auto &pad = fp8_padding[width];
+                            pad.reserve(width, k, rows, stream);
+                            const size_t live = size_t(T) * k;
+                            float *staged = pad.x->p + (pad.capacity - live);
+                            reuse = reuse && pad.source == X && pad.live == T && pad.stride == k;
+                            if (!reuse) {
+                                gpu::check(cudaMemcpyAsync(staged, X, live * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                                pad.source = X;
+                                pad.live = T;
+                                pad.stride = k;
+                            }
+                            input = staged;
+                            output = pad.y->p;
+                        }
                         const auto *bytes = static_cast<const std::uint8_t *>(w);
                         const size_t need = size_t(rows) * k;
                         bool ok = false;
                         if (type == GgmlType::IU4_G64_SOA) {
                             ok = fp8->project_iu4(
                                 bytes, reinterpret_cast<const __half *>(bytes + need / 2U),
-                                X, Y, rows, k, T, stream, reuse_x_bf16);
+                                input, output, rows, k, width, stream, reuse);
                         } else {
                             ok = fp8->project_q8(
                                 bytes, reinterpret_cast<const __half *>(bytes + need),
-                                X, Y, rows, k, T, stream, reuse_x_bf16);
+                                input, output, rows, k, width, stream, reuse);
                         }
                         if (ok) {
+                            if (width != T)
+                                gpu::check(cudaMemcpyAsync(Y, output, size_t(T) * rows * sizeof(float), cudaMemcpyDeviceToDevice, stream));
                             if (clamp >= 0.f) {
                                 const size_t n = size_t(T) * rows;
                                 apply_sq_clamp_inplace_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
@@ -11193,7 +13821,7 @@ struct NanoRunner {
                     const size_t n_groups = need / 64U;
                     const auto *bytes = static_cast<const std::uint8_t *>(w);
 #ifdef __HIPCC__
-                    dequant_iu4_g64_soa_to_bf16_kernel<<<unsigned((n_groups + 255U) / 256U), 256, 0, stream>>>(
+                    dequant_iu4_g64_soa_to_bf16_kernel<<<unsigned((n_groups + 31U) / 32U), 256, 0, stream>>>(
                         bytes, reinterpret_cast<const std::uint16_t *>(bytes + need / 2U),
                         pf.w_bf16_tmp->p, n_groups);
 #else
@@ -11202,11 +13830,7 @@ struct NanoRunner {
                         pf.w_bf16_tmp->p, n_groups);
 #endif
                 }
-                if (!reuse_x_bf16) {
-                    const size_t n = size_t(T) * k;
-                    f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
-                        X, pf.x_bf16->p, n);
-                }
+                ensure_bf16();
                 cublas.gemm_bf16_f32(pf.w_bf16_tmp->p, pf.x_bf16->p, Y, T, k, rows, stream);
                 if (clamp >= 0.f) {
                     const size_t n = size_t(T) * rows;
@@ -11216,11 +13840,7 @@ struct NanoRunner {
                 return;
             }
             if (type == GgmlType::BF16) {
-                if (!reuse_x_bf16) {
-                    const size_t n = size_t(T) * k;
-                    f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
-                        X, pf.x_bf16->p, n);
-                }
+                ensure_bf16();
                 cublas.gemm_bf16_f32(w, pf.x_bf16->p, Y, T, k, rows, stream);
                 if (clamp >= 0.f) {
                     const size_t n = size_t(T) * rows;
@@ -11248,6 +13868,50 @@ struct NanoRunner {
             return;
         }
         if (type == GgmlType::IU4_G64_SOA) {
+            const bool use_t8_q8_1 = t8_q8_1_enabled();
+            if (use_t8_q8_1 && T >= 16U && (T & 15U) == 0U && (k & 63U) == 0U) {
+                const size_t q_bytes = size_t(16U) * k;
+                const size_t s_elems = size_t(16U) * (k >> 6);
+                const size_t need_bytes = q_bytes + s_elems * sizeof(float);
+                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                    pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
+                }
+                auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
+                auto *s_buf = reinterpret_cast<float *>(q_buf + q_bytes);
+                for (unsigned off = 0U; off < T; off += 16U) {
+                    strix::core::act_q8_1::dispatch_matmat_iu4_g64_soa_q8_1_t16(
+                        static_cast<const std::uint8_t *>(w),
+                        X + size_t(off) * k,
+                        Y + size_t(off) * rows,
+                        q_buf, s_buf, k, rows, clamp, stream,
+                        reuse_x_q8 && T == 16U);
+                }
+                return;
+            }
+            if (use_t8_q8_1 && T >= 8U && (T & 7U) == 0U && (k & 63U) == 0U) {
+                const size_t q_bytes = size_t(8U) * k;
+                const size_t s_elems = size_t(8U) * (k >> 6);
+                const size_t need_bytes = q_bytes + s_elems * sizeof(float);
+                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                    pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
+                }
+                auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
+                auto *s_buf = reinterpret_cast<float *>(q_buf + q_bytes);
+                for (unsigned off = 0U; off < T; off += 8U) {
+                    strix::core::act_q8_1::dispatch_matmat_iu4_g64_soa_q8_1_t8(
+                        static_cast<const std::uint8_t *>(w),
+                        X + size_t(off) * k,
+                        Y + size_t(off) * rows,
+                        q_buf, s_buf, k, rows, clamp, stream,
+                        reuse_x_q8 && T == 8U);
+                }
+                return;
+            }
+            if (supports_direct_k4096(shared_down_mode, T, k) && (k == 4096U || k == 2048U) && clamp < 0.f &&
+                &st == &store && name.ends_with(".ffn_down_shexp.weight")) {
+                launch_shared_down(stream, T, X, {static_cast<const std::uint8_t *>(w), Y, rows}, k);
+                return;
+            }
             dispatch_matmat_iu4_g64_soa_hip(
                 static_cast<const std::uint8_t *>(w), X, Y, T, k, rows, clamp, stream);
             return;
@@ -11284,10 +13948,19 @@ struct NanoRunner {
             else if (T == 3)
                 matmat_q8_0_soa_cuda_kernel<4, 3><<<(rows + 3) / 4, 128, 0, stream>>>(
                     static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
-            else if (T == 4)
+            else if (T >= 4 && T <= 7) {
                 matmat_q8_0_soa_cuda_kernel<4, 4><<<(rows + 3) / 4, 128, 0, stream>>>(
                     static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
-            else if (T == 8) {
+                if (T == 5)
+                    matmat_q8_0_soa_cuda_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
+                        static_cast<const std::uint8_t *>(w), X + size_t(4) * k, Y + size_t(4) * rows, k, rows, clamp);
+                else if (T == 6)
+                    matmat_q8_0_soa_cuda_kernel<4, 2><<<(rows + 3) / 4, 128, 0, stream>>>(
+                        static_cast<const std::uint8_t *>(w), X + size_t(4) * k, Y + size_t(4) * rows, k, rows, clamp);
+                else if (T == 7)
+                    matmat_q8_0_soa_cuda_kernel<4, 3><<<(rows + 3) / 4, 128, 0, stream>>>(
+                        static_cast<const std::uint8_t *>(w), X + size_t(4) * k, Y + size_t(4) * rows, k, rows, clamp);
+            } else if (T == 8) {
                 matmat_q8_0_soa_cuda_kernel<4, 8><<<(rows + 3) / 4, 128, 0, stream>>>(
                     static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
             } else if (T == 16) {
@@ -11303,10 +13976,25 @@ struct NanoRunner {
             return;
         }
         if (type == GgmlType::IU4_G64_SOA) {
+            namespace act = strix::core::act_q8_1;
+            const size_t bytes = size_t(T) * k;
+            if (verifying_iu4 && (T == 3U || T == 4U) && k % act::kGroupSize == 0U &&
+                bytes + bytes / act::kGroupSize * sizeof(float) <= verify_q8->n) {
+                auto *q = verify_q8->p;
+                const auto dispatch = T == 3U ? act::dispatch_matmat_iu4_g64_soa_q8_1_t3
+                                              : act::dispatch_matmat_iu4_g64_soa_q8_1_t4;
+                dispatch(static_cast<const std::uint8_t *>(w), X, Y, q,
+                         reinterpret_cast<float *>(q + bytes), k, rows, clamp, stream, false);
+                return;
+            }
             auto smem_for = [&](unsigned bm) {
                 return iu4_h2_smem_bytes(bm, k);
             };
-            if (T == 1 && rows <= 4096U) {
+            if ((T == 1 || T == 4) && use_iu4_retile(T, k)) {
+                const strix::core::iu4_retile::Projection out{static_cast<const std::uint8_t *>(w), Y, rows};
+                if (T == 1) strix::core::iu4_retile::launch<1>(stream, X, k, out, {}, clamp);
+                else strix::core::iu4_retile::launch<4>(stream, X, k, out, {}, clamp);
+            } else if (T == 1 && rows <= 4096U) {
                 matmat_iu4_g64_soa_cuda_kernel<4, 1><<<(rows + 3) / 4, 128, smem_for(1), stream>>>(
                     static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
             } else {
@@ -11319,9 +14007,14 @@ struct NanoRunner {
                 else if (T == 3)
                     matmat_iu4_g64_soa_cuda_kernel<16, 3><<<(rows + 15) / 16, 512, smem_for(3), stream>>>(
                         static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
-                else if (T == 4) {
+                else if (T >= 4 && T <= 7) {
                     const unsigned s4 = smem_for(4);
-                    if (s4 > 0U) {
+                    if (k == 12288U || (T >= 6 && !smem_for(2) && smem_for(1))) {
+                        // Keep the two BM=2 launches' half2 arithmetic and lane order.
+                        constexpr unsigned bytes = 4U * 64U * 17U * unsigned(sizeof(__half2));
+                        matmat_iu4_g64_soa_ktiled_cuda_kernel<8, 4, 64><<<(rows + 7) / 8, 256, bytes, stream>>>(
+                            static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+                    } else if (s4 > 0U) {
                         ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 4>, s4);
                         matmat_iu4_g64_soa_cuda_kernel<16, 4><<<(rows + 15) / 16, 512, s4, stream>>>(
                             static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
@@ -11332,6 +14025,30 @@ struct NanoRunner {
                             static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
                         matmat_iu4_g64_soa_cuda_kernel<16, 2><<<(rows + 15) / 16, 512, s2, stream>>>(
                             static_cast<const std::uint8_t *>(w), X + size_t(2) * k, Y + size_t(2) * rows, k, rows, clamp);
+                    }
+                    if (T > 4) {
+                        const auto *weight = static_cast<const std::uint8_t *>(w);
+                        const auto *x = X + size_t(4) * k;
+                        auto *y = Y + size_t(4) * rows;
+                        auto tail = [&](auto count) {
+                            constexpr int bm = decltype(count)::value;
+                            const unsigned smem = smem_for(bm);
+                            // Preserve serial half2 arithmetic when the full tail exceeds shared memory.
+                            if (!smem && smem_for(1)) {
+                                constexpr unsigned bytes = bm * 64U * 17U * unsigned(sizeof(__half2));
+                                matmat_iu4_g64_soa_ktiled_cuda_kernel<8, bm, 64><<<(rows + 7) / 8, 256, bytes, stream>>>(
+                                    weight, x, y, k, rows, clamp);
+                            } else {
+                                ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, bm>, smem);
+                                matmat_iu4_g64_soa_cuda_kernel<16, bm><<<(rows + 15) / 16, 512, smem, stream>>>(
+                                    weight, x, y, k, rows, clamp);
+                            }
+                        };
+                        if (T == 5)
+                            matmat_iu4_g64_soa_cuda_kernel<8, 1><<<(rows + 7) / 8, 256, smem_for(1), stream>>>(
+                                weight, x, y, k, rows, clamp);
+                        else if (T == 6) tail(std::integral_constant<int, 2>{});
+                        else tail(std::integral_constant<int, 3>{});
                     }
                 } else if (T == 8) {
                     if ((k & 31U) == 0U) {
@@ -11424,6 +14141,14 @@ struct NanoRunner {
             throw std::invalid_argument(std::string("STRIX_NANO_HC_F16_OUT=") + v + ": expected 0|1|false|true|off|on");
         }();
         return enabled;
+    }
+
+    _Float16 *ensure_hip_shortcut_x16(unsigned T) {
+        if (!hc_f16_out_enabled() || T < 16U || cfg.hc_count != 3U || cfg.hidden != 3072U) return nullptr;
+        const size_t need = size_t(T) * cfg.hidden;
+        if (!pf.hip_shortcut_x16 || pf.hip_shortcut_x16->n < need)
+            pf.hip_shortcut_x16 = std::make_unique<gpu::Buffer<_Float16>>(need);
+        return pf.hip_shortcut_x16->p;
     }
 #endif
 
@@ -11648,10 +14373,16 @@ struct NanoRunner {
     }
 #endif
 
+    struct PackedPass {
+        const strix::serve::PackedSegments &host;
+        const strix::serve::PackedSegment *segments;
+        const strix::serve::TileEntry *tiles;
+    };
+
     void gdp_block_batch(unsigned l, unsigned T, bool save_snaps, bool skip_hc_read = false,
                          const float *next_hc_read_w = nullptr, const float *next_norm_w = nullptr,
                          float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false,
-                         bool defer_ep_and_hc = false, bool local_full_width = false) {
+                         bool defer_ep_and_hc = false, bool local_full_width = false, const PackedPass *pack = nullptr) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -11673,7 +14404,35 @@ struct NanoRunner {
             store.req(p + "attn_gate.weight").dtype == gdp_dt;
         const bool gdp_bf16 = gdp_all_same && (gdp_dt == GgmlType::BF16);
         const bool gdp_iu4 = gdp_all_same && (gdp_dt == GgmlType::IU4_G64_SOA);
-        if (T == 1 && !save_snaps) {
+        auto try_paired = [&](auto bm_tag, unsigned bytes) {
+            // Even GH keeps every projection boundary on a row pair.
+            if (!gdp_iu4 || !cfg.hidden || (GH & 1U) || (cfg.hidden & 63U))
+                return false;
+            constexpr int bm = decltype(bm_tag)::value;
+#ifdef __HIPCC__
+            static const auto policy = nano_launch::width_policy("STRIX_NANO_IU4_GDP6_RETILE");
+            if (!policy.retile(bm, gfx1151_wave32())) return false;
+#else
+            if (!bytes || !iu4_gdp6_retile_enabled()) return false;
+#endif
+            const strix::core::iu4_gdp6::Views views{{
+                {store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, GH * 128},
+                {store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, GH * 384},
+                {store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, GH * 192},
+                {store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, GH * 3},
+                {store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, GH},
+                {store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, GH * 64}
+            }};
+            unsigned rows = 0;
+            for (const auto &v : views.proj) rows += v.rows;
+#ifndef __HIPCC__
+            ensure_cuda_dyn_smem(strix::core::iu4_gdp6::paired<bm>, bytes);
+#endif
+            strix::core::iu4_gdp6::paired<bm><<<(rows + 15) / 16, 256, bytes, stream>>>(
+                views, pf.x->p, cfg.hidden);
+            return true;
+        };
+        if (!pack && T == 1 && !save_snaps) {
             const unsigned rq = GH * 128, rk = GH * 384, rv = GH * 192;
             const unsigned rb = GH * 3, ra = GH, rg = GH * 64;
             const unsigned tot_r = rq + rk + rv + rb + ra + rg;
@@ -11689,24 +14448,28 @@ struct NanoRunner {
                     pf.x->p, cfg.hidden);
             } else if (gdp_iu4) {
 #ifdef __HIPCC__
-                matmat_iu4_g64_soa_gdp6_hip_kernel<8, 1><<<(tot_r + 7) / 8, 256, 0, stream>>>(
-                    tq.dev->p, pf.gdp_q->p, rq,
-                    store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
-                    store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
-                    store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
-                    store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
-                    store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
-                    pf.x->p, cfg.hidden);
+                if (!try_paired(std::integral_constant<int, 1>{}, 0U)) {
+                    matmat_iu4_g64_soa_gdp6_hip_kernel<8, 1><<<(tot_r + 7) / 8, 256, 0, stream>>>(
+                        tq.dev->p, pf.gdp_q->p, rq,
+                        store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
+                        store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
+                        store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
+                        store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
+                        store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
+                        pf.x->p, cfg.hidden);
+                }
 #else
                 const unsigned h2_smem = iu4_h2_smem_bytes(1U, cfg.hidden);
-                matmat_soa_gdp6_cuda_kernel<true, 16, 1><<<(tot_r + 15) / 16, 512, h2_smem, stream>>>(
-                    tq.dev->p, pf.gdp_q->p, rq,
-                    store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
-                    store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
-                    store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
-                    store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
-                    store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
-                    pf.x->p, cfg.hidden);
+                if (!try_paired(std::integral_constant<int, 1>{}, h2_smem)) {
+                    matmat_soa_gdp6_cuda_kernel<true, 16, 1><<<(tot_r + 15) / 16, 512, h2_smem, stream>>>(
+                        tq.dev->p, pf.gdp_q->p, rq,
+                        store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
+                        store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
+                        store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
+                        store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
+                        store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
+                        pf.x->p, cfg.hidden);
+                }
 #endif
             }
 #ifndef __HIPCC__
@@ -11735,22 +14498,53 @@ struct NanoRunner {
                                            mat_bytes_of(p + "attn_v.weight") + mat_bytes_of(p + "ssm_beta.weight") +
                                            mat_bytes_of(p + "ssm_alpha.weight") + mat_bytes_of(p + "attn_gate.weight");
             }
-            // Fused pack + conv1d+SiLU + Q/K L2 norm + gates (1 launch instead of 4!)
-            gdp_pack_conv_l2_gates_decode_kernel<128, 64, 3, 4><<<GH, 256, 0, stream>>>(
-                pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
-                pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
-                st.history.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                GH, 1e-6f, -20.f);
-            prof_dec_mark(&dec_prof.gdp_pack_conv_ms);
+#ifdef __HIPCC__
+            if (gdp_fused) {
+                dispatch_gdp_state([&](auto *tag) {
+                    using Lane = GdpStateLane<std::remove_pointer_t<decltype(tag)>>;
+                    strix::hip::core::gdp_decode::Inputs args{pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p,
+                        store.f32(p + "ssm_conv1d.weight"), pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p,
+                        store.f32(p + "ssm_dt.bias"), pf.gdp_gate->p, store.f32(p + "ssm_norm.weight"), GH, cfg.rms_eps};
+                    strix::hip::core::gdp_decode::fused<Lane><<<GH, 256, 0, stream>>>(
+                        args, st.history.p, st.phase ? st.phase->p : nullptr, st.memory.p, pf.gdp_out->p);
+                });
+            } else
+#endif
+            {
+                // Fused pack + conv1d+SiLU + Q/K L2 norm + gates (1 launch instead of 4!)
+                if (st.phase) {
+                    strix::core::gdp::gdp_pack_conv_l2_gates_kernel<128, 64, 3, 4, 1, true, true>
+                        <<<GH, 256, 0, stream>>>(
+                            pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
+                            pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
+                            nullptr, st.history.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, GH, 1U, 1e-6f, -20.f,
+                            nullptr, 0U, st.phase->p);
+                } else {
+                    gdp_pack_conv_l2_gates_decode_kernel<128, 64, 3, 4><<<GH, 256, 0, stream>>>(
+                        pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
+                        pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
+                        st.history.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        GH, 1e-6f, -20.f);
+                }
+                prof_dec_mark(&dec_prof.gdp_pack_conv_ms);
 
-            gdp_state_recur_reg_kernel<128, 64, 3, 8><<<dim3(GH, 64 / 8), 256, 0, stream>>>(
-                st.memory.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                pf.gdp_gate->p, pf.gdp_yraw->p, GH, 1, nullptr, 0);
-            gdp_out_rmsnorm_batch_kernel<64><<<dim3(GH, 1), 64, 0, stream>>>(
-                pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
+                dispatch_gdp_state([&](auto *tag) {
+                    using StateT = std::remove_pointer_t<decltype(tag)>;
+                    gdp_state_recur_reg_kernel<128, 64, 3, 8><<<dim3(GH, 64 / 8), 256, 0, stream>>>(
+                        reinterpret_cast<StateT *>(st.memory.p), pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, GH, 1, static_cast<StateT *>(nullptr), 0);
+                });
+                if (strix::envcfg::nano_gdp_decode_wave_norm()) {
+                    gdp_out_rmsnorm_batch_kernel<64, true><<<dim3(GH, 1), 32, 0, stream>>>(
+                        pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
+                } else {
+                    gdp_out_rmsnorm_batch_kernel<64><<<dim3(GH, 1), 64, 0, stream>>>(
+                        pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
+                }
+            }
             prof_dec_mark(&dec_prof.gdp_state_ms);
             if (dec_prof_active)
-                dec_prof.gdp_state_bytes += size_t(GH) * 64 * 128 * sizeof(float) * 2;
+                dec_prof.gdp_state_bytes += size_t(GH) * 64 * 128 * gdp_mem_elem_bytes() * 2;
 
             launch_matmat(p + "attn_output.weight", pf.gdp_out->p, pf.y->p, 1, GH * 64, cfg.hidden);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -11765,13 +14559,30 @@ struct NanoRunner {
                     pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
                     pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
             } else
-            hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), 1), 256, 0, stream>>>(
+            hc_write_add_batch_kernel<<<dim3(hc_write_checked_blocks(cfg.hidden, cfg.hc_count), 1), 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
                 nullptr, cfg.hidden, cfg.hc_count);
             prof_dec_mark(&dec_prof.hc_write_ms);
             return;
         }
 
+#ifdef __HIPCC__
+        static const bool hip_gdp_serial = strix::envcfg::flag("STRIX_NANO_GDP_SERIAL", false);
+        const bool hip_use_wy = (!pack && !multislot && !save_snaps && T >= 16U && !hip_gdp_serial);
+        const bool direct_pf = hip_use_wy && gdp_direct_pf_enabled() && !gdp_fp16_enabled() &&
+                               (GH == 12U || GH == 24U) && cfg.gdp_k == 128U && cfg.gdp_v == 64U &&
+                               cfg.gdp_r == 3U && cfg.gdp_t == 4U;
+        // G1 retains the legacy edge capacity check. Single-pass panels never write K.
+        namespace g1 = strix::hip::core::gdp6;
+        static const bool request_g1 = gdp6_epilogue_enabled();
+        const g1::View epilogue{pf.gdp_taps->p, st.history.p, pf.gdp_hist_tmp->p,
+                                pf.gdp_k->p, pf.gdp_xconv->p, size_t(GH) * 704};
+        const bool use_g1 = request_g1 && !pack && !multislot && !save_snaps &&
+            g1::eligible(epilogue, pf.gdp_qkv->p, pf.gdp_k->n, T, cfg.gdp_k, cfg.gdp_v,
+                         cfg.gdp_r, cfg.gdp_t, is_gfx1151_wave32());
+        bool qkv_half = false;
+        bool qkv_panel_fused = false;
+#endif
         bool hip_did_fused_gdp6 = false;
         if ((gdp_bf16
 #ifndef __HIPCC__
@@ -11791,6 +14602,9 @@ struct NanoRunner {
                 const bool is_iu4 = (tq.dtype == GgmlType::IU4_G64_SOA);
                 auto launch = [&](auto iu4_tag, auto bm_tag) {
                     const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(T, cfg.hidden) : 0U;
+                    if constexpr (decltype(iu4_tag)::value && decltype(bm_tag)::value == 4) {
+                        if (try_paired(bm_tag, h2_smem)) return;
+                    }
                     constexpr int kRpb = decltype(iu4_tag)::value ? 16 : 8;
                     if constexpr (decltype(iu4_tag)::value)
                         ensure_cuda_dyn_smem(matmat_soa_gdp6_cuda_kernel<true, kRpb, decltype(bm_tag)::value>, h2_smem);
@@ -11868,7 +14682,7 @@ struct NanoRunner {
                     store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
                     store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
                     pf.x->p, cfg.hidden);
-            } else {
+            } else if (!try_paired(std::integral_constant<int, 4>{}, 0U)) {
                 matmat_iu4_g64_soa_gdp6_hip_kernel<8, 4><<<(tot_r + 7) / 8, 256, 0, stream>>>(
                     store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, rq,
                     store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
@@ -11884,7 +14698,19 @@ struct NanoRunner {
             static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
             static const bool use_dense_a4w4 = dense_iu4a4_enabled();
             const bool hip_fused_gdp6 = (!multislot && !force_dense_bf16 && !use_dense_a4w4 && gdp_iu4 && T >= 16U && (GH == 24U || GH == 12U) && (cfg.hidden % 128U) == 0U);
-            if (hip_fused_gdp6) {
+            if (gdp_iu4 && use_dense_a4w4 && !force_dense_bf16 && try_gdp_single_a4(p, T)) {
+                pf_prof.gdp_proj_ms += prof_mark();
+            } else if (gdp_iu4 && use_multi_q8_1(T)) {
+                // Projection only. Leave hip_did_fused_gdp6 false for GDP packing.
+                project_multi_q8_1<6>(T, pf.x->p, {{
+                    {store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, GH * 128U},
+                    {store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, GH * 384U},
+                    {store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, GH * 192U},
+                    {store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, GH * 3U},
+                    {store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, GH},
+                    {store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, GH * 64U},
+                }});
+            } else if (hip_fused_gdp6) {
                 const size_t n = size_t(T) * cfg.hidden;
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
@@ -11940,7 +14766,7 @@ struct NanoRunner {
                 x_cast = !use_dense_a4w4;
 #else
                 const auto dt_q = store.req(p + "attn_q.weight").dtype;
-                const bool fp8_active = use_fp8_dense() && (T % 16U) == 0U &&
+                const bool fp8_active = use_fp8_dense() && T > 8U &&
                                         (dt_q == GgmlType::IU4_G64_SOA || dt_q == GgmlType::Q8_0_SOA);
                 if (!fp8_active) {
                     const size_t n_b = size_t(T) * cfg.hidden;
@@ -11957,23 +14783,160 @@ struct NanoRunner {
 #else
             const bool a4_gdp_reuse = false;
 #endif
-            launch_matmat(p + "attn_q.weight", pf.x->p, pf.gdp_q->p, T, cfg.hidden, GH * 128, -1.f, false, a4_gdp_reuse);
-            double mq = prof_mark(); pf_prof.gdp_q_ms += mq;
-            launch_matmat(p + "attn_k.weight", pf.x->p, pf.gdp_k->p, T, cfg.hidden, GH * 384, -1.f, x_cast, a4_gdp_reuse);
-            double mk = prof_mark(); pf_prof.gdp_k_ms += mk;
-            launch_matmat(p + "attn_v.weight", pf.x->p, pf.gdp_v->p, T, cfg.hidden, GH * 192, -1.f, x_cast, a4_gdp_reuse);
-            double mv = prof_mark(); pf_prof.gdp_v_ms += mv;
-            launch_matmat(p + "ssm_beta.weight", pf.x->p, pf.gdp_beta->p, T, cfg.hidden, GH * 3, -1.f,
-#ifndef __HIPCC__
-                          false,
-#else
-                          x_cast,
+#if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
+            // Admit all three before writing any compact rows into the float scratch.
+            auto project_panel_fused = [&]() {
+                if (!use_g1 || !direct_pf || !a4_gdp_reuse || !gdp_panel_epi_enabled() || T <= 16U)
+                    return false;
+                namespace iu4d = strix::core::iu4a4_dense;
+                namespace gdp_epi = strix::core::iu4a4_gdp6;
+                // Check edge buffer capacity for TileRows = 32 (half the edges of TileRows = 16).
+                if (pf.gdp_k->n / 4U / epilogue.stride < (T - 1U) / 32U) return false;
+                const auto q = store.a4_map.find(p + "attn_q.weight");
+                const auto k = store.a4_map.find(p + "attn_k.weight");
+                const auto v = store.a4_map.find(p + "attn_v.weight");
+                auto matches = [&](auto it, unsigned rows) {
+                    return it != store.a4_map.end() && it->second.in == cfg.hidden && it->second.n == rows;
+                };
+                if (!matches(q, GH * 128U) || !matches(k, GH * 384U) || !matches(v, GH * 192U))
+                    return false;
+                const unsigned in = q->second.in;
+                if (!pf.hip_a4_codes || !pf.hip_a4_u || !pf.hip_a4_base ||
+                    pf.hip_a4_codes->n < iu4d::act_code_bytes(T, in) ||
+                    pf.hip_a4_u->n * sizeof(std::uint32_t) < iu4d::act_u_bytes(T, in) ||
+                    pf.hip_a4_base->n * sizeof(float) < iu4d::act_base_bytes(T))
+                    return false;
+                const iu4d::Act act{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, T, in};
+                const auto q_cfg = resolve_iu4a4_group_and_clip(p + "attn_q.weight");
+                if (q_cfg.group_a == 64U)
+                    iu4d::quantise_x<64U>(pf.x->p, in, act, stream, iu4d::QuantiseSchedule::by_width, q_cfg.clip);
+                else
+                    iu4d::quantise_x<32U>(pf.x->p, in, act, stream, iu4d::QuantiseSchedule::by_width, q_cfg.clip);
+                pf.hip_a4_cache.set(pf.x->p, T, in, q_cfg.group_a, q_cfg.clip);
+                // Taps must be prepared before Q/K/V GEMM epilogues read them.
+                nano_hip_pf::pack_gdp_taps_only_kernel<<<GH, 256, 0, stream>>>(
+                    store.f32(p + "ssm_conv1d.weight"), pf.gdp_taps->p, GH);
+                auto launch_one = [&]<class X, gdp_epi::GdpPanelKind Kind>(const auto &w, g1::PanelView<X> pv) {
+                    const gdp_epi::GdpPanelStore<X, Kind> st_epi{pv, GH};
+                    if (q_cfg.group_a == 64U)
+                        iu4d::matmul_prequantized<iu4d::OutCols, gdp_epi::GdpPanelStore<X, Kind>, 64U>(
+                            {w.codes->p, w.steps->p, in, w.n}, act,
+                            iu4d::OutCols{nullptr, w.n, w.n / 16U}, stream, st_epi);
+                    else
+                        iu4d::matmul_prequantized<iu4d::OutCols, gdp_epi::GdpPanelStore<X, Kind>, 32U>(
+                            {w.codes->p, w.steps->p, in, w.n}, act,
+                            iu4d::OutCols{nullptr, w.n, w.n / 16U}, stream, st_epi);
+                    return prof_mark();
+                };
+                if (gdp_xconv_fp16_enabled()) {
+                    const g1::PanelView<_Float16> pv{epilogue.taps, epilogue.previous, epilogue.next,
+                                                     epilogue.edges, reinterpret_cast<_Float16 *>(pf.gdp_xconv->p),
+                                                     epilogue.stride, epilogue.epsilon};
+                    pf_prof.gdp_q_ms += launch_one.template operator()<_Float16, gdp_epi::GdpPanelKind::q>(q->second, pv);
+                    pf_prof.gdp_k_ms += launch_one.template operator()<_Float16, gdp_epi::GdpPanelKind::k>(k->second, pv);
+                    pf_prof.gdp_v_ms += launch_one.template operator()<_Float16, gdp_epi::GdpPanelKind::v>(v->second, pv);
+                } else {
+                    pf_prof.gdp_q_ms += launch_one.template operator()<float, gdp_epi::GdpPanelKind::q>(q->second, epilogue);
+                    pf_prof.gdp_k_ms += launch_one.template operator()<float, gdp_epi::GdpPanelKind::k>(k->second, epilogue);
+                    pf_prof.gdp_v_ms += launch_one.template operator()<float, gdp_epi::GdpPanelKind::v>(v->second, epilogue);
+                }
+                return true;
+            };
+            qkv_panel_fused = project_panel_fused();
+            auto project_half = [&]() {
+                if (qkv_panel_fused || !use_g1 || !direct_pf || !a4_gdp_reuse || !gdp_qkv_fp16_enabled()) return false;
+                namespace iu4d = strix::core::iu4a4_dense;
+                const auto q = store.a4_map.find(p + "attn_q.weight");
+                const auto k = store.a4_map.find(p + "attn_k.weight");
+                const auto v = store.a4_map.find(p + "attn_v.weight");
+                auto matches = [&](auto it, unsigned rows) {
+                    return it != store.a4_map.end() && it->second.in == cfg.hidden && it->second.n == rows;
+                };
+                if (!matches(q, GH * 128U) || !matches(k, GH * 384U) || !matches(v, GH * 192U))
+                    return false;
+                const unsigned in = q->second.in;
+                if (!pf.hip_a4_codes || !pf.hip_a4_u || !pf.hip_a4_base ||
+                    pf.hip_a4_codes->n < iu4d::act_code_bytes(T, in) ||
+                    pf.hip_a4_u->n * sizeof(std::uint32_t) < iu4d::act_u_bytes(T, in) ||
+                    pf.hip_a4_base->n * sizeof(float) < iu4d::act_base_bytes(T))
+                    return false;
+                const iu4d::Act act{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, T, in};
+                const auto q_cfg = resolve_iu4a4_group_and_clip(p + "attn_q.weight");
+                if (q_cfg.group_a == 64U)
+                    iu4d::quantise_x<64U>(pf.x->p, in, act, stream, iu4d::QuantiseSchedule::by_width, q_cfg.clip);
+                else
+                    iu4d::quantise_x<32U>(pf.x->p, in, act, stream, iu4d::QuantiseSchedule::by_width, q_cfg.clip);
+                pf.hip_a4_cache.set(pf.x->p, T, in, q_cfg.group_a, q_cfg.clip);
+                auto project = [&](const auto &w, float *dst) {
+                    if (q_cfg.group_a == 64U)
+                        iu4d::matmul_prequantized<iu4d::HalfOutCols, iu4d::StagedHalfStore, 64U>(
+                            {w.codes->p, w.steps->p, in, w.n}, act,
+                            iu4d::HalfOutCols{reinterpret_cast<_Float16 *>(dst), w.n, w.n / 16U},
+                            stream, iu4d::StagedHalfStore{});
+                    else
+                        iu4d::matmul_prequantized<iu4d::HalfOutCols, iu4d::StagedHalfStore, 32U>(
+                            {w.codes->p, w.steps->p, in, w.n}, act,
+                            iu4d::HalfOutCols{reinterpret_cast<_Float16 *>(dst), w.n, w.n / 16U},
+                            stream, iu4d::StagedHalfStore{});
+                    return prof_mark();
+                };
+                pf_prof.gdp_q_ms += project(q->second, pf.gdp_q->p);
+                pf_prof.gdp_k_ms += project(k->second, pf.gdp_k->p);
+                pf_prof.gdp_v_ms += project(v->second, pf.gdp_v->p);
+                return true;
+            };
+            qkv_half = project_half();
+            if (!qkv_panel_fused && !qkv_half)
 #endif
-                          a4_gdp_reuse);
-            double mb = prof_mark(); pf_prof.gdp_beta_ms += mb;
-            launch_matmat(p + "ssm_alpha.weight", pf.x->p, pf.gdp_decay->p, T, cfg.hidden, GH, -1.f, x_cast, a4_gdp_reuse);
-            double ma = prof_mark(); pf_prof.gdp_alpha_ms += ma;
-            launch_matmat(p + "attn_gate.weight", pf.x->p, pf.gdp_gate->p, T, cfg.hidden, GH * 64, -1.f, x_cast, a4_gdp_reuse);
+            {
+                launch_matmat(p + "attn_q.weight", pf.x->p, pf.gdp_q->p, T, cfg.hidden, GH * 128, -1.f, false, a4_gdp_reuse);
+                double mq = prof_mark(); pf_prof.gdp_q_ms += mq;
+                launch_matmat(p + "attn_k.weight", pf.x->p, pf.gdp_k->p, T, cfg.hidden, GH * 384, -1.f, x_cast, a4_gdp_reuse, true);
+                double mk = prof_mark(); pf_prof.gdp_k_ms += mk;
+                launch_matmat(p + "attn_v.weight", pf.x->p, pf.gdp_v->p, T, cfg.hidden, GH * 192, -1.f, x_cast, a4_gdp_reuse, true);
+                double mv = prof_mark(); pf_prof.gdp_v_ms += mv;
+            }
+#ifdef __HIPCC__
+            const auto pair = store.beta_alpha_a4_map.find(p);
+            const auto ba_cfg = resolve_iu4a4_group_and_clip(p + "ssm_beta.weight");
+            if (a4_gdp_reuse && GH == 24U && pair != store.beta_alpha_a4_map.end() &&
+                pair->second.in == cfg.hidden &&
+                pf.hip_a4_cache.matches(pf.x->p, T, cfg.hidden, ba_cfg.group_a, ba_cfg.clip)) {
+                namespace dense = strix::core::iu4a4_dense;
+                const auto &w = pair->second;
+                const dense::Act act{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, T, w.in};
+                if (ba_cfg.group_a == 64U)
+                    dense::matmul_prequantized<dense::OutCols, strix::core::iu4a4_gdp6::BetaAlphaStore, 64U>(
+                        {w.codes->p, w.steps->p, w.in, w.n}, act,
+                        dense::OutCols{pf.gdp_beta->p, w.n, w.n / 16U}, stream,
+                        strix::core::iu4a4_gdp6::BetaAlphaStore{{}, pf.gdp_beta->p, pf.gdp_decay->p});
+                else
+                    dense::matmul_prequantized<dense::OutCols, strix::core::iu4a4_gdp6::BetaAlphaStore, 32U>(
+                        {w.codes->p, w.steps->p, w.in, w.n}, act,
+                        dense::OutCols{pf.gdp_beta->p, w.n, w.n / 16U}, stream,
+                        strix::core::iu4a4_gdp6::BetaAlphaStore{{}, pf.gdp_beta->p, pf.gdp_decay->p});
+                pf_prof.gdp_beta_ms += prof_mark(); // Includes alpha.
+            } else
+#endif
+            {
+                // Same stream and contiguous [T, hidden] input. Only reuse FP16 if beta wrote it.
+                AttentionCasts ssm_casts;
+#ifdef __HIPCC__
+                constexpr bool track_ssm = true;
+                const bool beta_cast = x_cast;
+#else
+                constexpr bool track_ssm = false;
+                const bool beta_cast = false;
+#endif
+                launch_matmat_from(store, p + "ssm_beta.weight", pf.x->p, pf.gdp_beta->p, T, cfg.hidden, GH * 3,
+                                   -1.f, beta_cast, a4_gdp_reuse, true, track_ssm ? &ssm_casts : nullptr);
+                double mb = prof_mark(); pf_prof.gdp_beta_ms += mb;
+                ssm_casts.bf16 = false;
+                launch_matmat_from(store, p + "ssm_alpha.weight", pf.x->p, pf.gdp_decay->p, T, cfg.hidden, GH,
+                                   -1.f, x_cast, a4_gdp_reuse, true, track_ssm ? &ssm_casts : nullptr);
+                double ma = prof_mark(); pf_prof.gdp_alpha_ms += ma;
+            }
+            launch_matmat(p + "attn_gate.weight", pf.x->p, pf.gdp_gate->p, T, cfg.hidden, GH * 64, -1.f, x_cast, a4_gdp_reuse, true);
             double mg = prof_mark(); pf_prof.gdp_gate_ms += mg;
             pf_prof.gdp_proj_ms = pf_prof.gdp_q_ms + pf_prof.gdp_k_ms + pf_prof.gdp_v_ms +
                                   pf_prof.gdp_beta_ms + pf_prof.gdp_alpha_ms + pf_prof.gdp_gate_ms;
@@ -11981,12 +14944,31 @@ struct NanoRunner {
             }
 #endif
         }
-        bool cuda_did_fused_gdp_pf = false;
+        if (!multislot && !pack) st.canonicalize(stream);
+        float *sm = nullptr, *sh = nullptr;
+        unsigned ssm = 0, ssh = 0;
+        if (save_snaps) {
+            auto &sn = gdp_snaps.at(l);
+            sm = sn.mem->p; sh = sn.hist->p; ssm = sn.stride_mem; ssh = sn.stride_hist;
+            // Row zero holds the separately consumed DFlash anchor.
+            if (eagle && eagle->verifying_block) { sm += ssm; sh += ssh; }
+        }
+        bool cuda_prepared_gdp = false;
 #ifndef __HIPCC__
         static const bool gdp_fuse_pf = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_GDP_FUSE_PF") == nullptr);
-        if (!multislot && !hip_did_fused_gdp6 && gdp_fuse_pf && !save_snaps && T > 8U) {
+        if (fuse_verify && save_snaps && !multislot && T >= 2U && T <= 4U &&
+            (GH == 12U || GH == 24U)) {
+            strix::core::gdp::gdp_pack_conv_l2_gates_kernel<128, 64, 3, 4, 4, true>
+                <<<GH, 256, 0, stream>>>(
+                    pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
+                    pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
+                    nullptr, st.history.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p,
+                    GH, T, 1e-6f, -20.f, sh, ssh);
+            pf_prof.gdp_pack_ms += prof_mark();
+            cuda_prepared_gdp = true;
+        } else if (!pack && !multislot && !hip_did_fused_gdp6 && gdp_fuse_pf && !save_snaps && T > 8U) {
             constexpr unsigned kBT = 16U;
-            gdp_pack_conv_l2_gates_prefill_kernel<128, 64, 3, 4, kBT>
+            strix::core::gdp::gdp_pack_conv_l2_gates_kernel<128, 64, 3, 4, kBT>
                 <<<dim3(cfg.gdp_heads, (T + kBT - 1U) / kBT), 256, 0, stream>>>(
                     pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
                     pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
@@ -11996,31 +14978,41 @@ struct NanoRunner {
                                                  size_t(cfg.gdp_heads) * 704 * 4 * sizeof(float),
                                                  STRIX_GN_API(MemcpyDeviceToDevice), stream));
             double mpf = prof_mark(); pf_prof.gdp_pack_ms += mpf;
-            cuda_did_fused_gdp_pf = true;
+            cuda_prepared_gdp = true;
         }
 #endif
-        if (!hip_did_fused_gdp6 && !cuda_did_fused_gdp_pf) {
-            pack_gdp_qkv_batch_kernel<<<dim3(GH, T), 256, 0, stream>>>(
-                pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"), pf.gdp_beta->p,
-                pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_beta_hr->p, GH);
-            double mpk = prof_mark(); pf_prof.gdp_pack_ms += mpk;
-        }
-
-        float *sm = nullptr, *sh = nullptr;
-        unsigned ssm = 0, ssh = 0;
-        if (save_snaps) {
-            auto &sn = gdp_snaps.at(l);
-            sm = sn.mem->p; sh = sn.hist->p; ssm = sn.stride_mem; ssh = sn.stride_hist;
+#ifdef __HIPCC__
+        // Both launches must agree on storage. All fallback paths keep the float layout.
+        auto *xconv_half = use_g1 && direct_pf && gdp_xconv_fp16_enabled()
+            ? reinterpret_cast<_Float16 *>(pf.gdp_xconv->p) : nullptr;
+#endif
+        if (!hip_did_fused_gdp6 && !cuda_prepared_gdp) {
+#ifdef __HIPCC__
+            if (use_g1) {
+                if (!qkv_panel_fused)
+                    nano_hip_pf::pack_gdp_taps_only_kernel<<<GH, 256, 0, stream>>>(
+                        store.f32(p + "ssm_conv1d.weight"), pf.gdp_taps->p, GH);
+                const unsigned count = T * GH * 3;
+                g1::pack_beta<<<(count + 255) / 256, 256, 0, stream>>>(
+                    pf.gdp_beta->p, pf.gdp_beta_hr->p, GH, count);
+            } else
+#endif
+            {
+                pack_gdp_qkv_batch_kernel<1><<<dim3(GH, T), 256, 0, stream>>>(
+                    pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"), pf.gdp_beta->p,
+                    pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_beta_hr->p, GH);
+            }
+            pf_prof.gdp_pack_ms += prof_mark();
         }
 #ifdef __HIPCC__
-        if (multislot_verify2) {
-            throw std::invalid_argument("GDP multislot_verify2 kernels are not yet implemented on HIP");
-        }
-        static const bool hip_gdp_serial = (strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_SERIAL") != nullptr);
-        const bool hip_use_wy = (!multislot && !save_snaps && T >= 16U && !hip_gdp_serial);
-        if (hip_use_wy) {
+        // WY prep owns its own convolution. Explicit G1 uses the standalone path
+        // (including its separate conv + L2 fallback) and keeps gate preparation.
+        if (hip_use_wy && !direct_pf && !request_g1) {
             static const bool hip_wy_mall_chunk =
                 strix::envcfg::flag("STRIX_NANO_WY_MALL_CHUNK", false);
+            static const bool hip_wy_split2 = strix::envcfg::flag("STRIX_NANO_WY_SPLIT2", false);
+            const bool split2 = hip_wy_split2 && GH == 24U && cfg.gdp_k == 128U &&
+                                cfg.gdp_v == 64U && cfg.gdp_r == 3U && cfg.gdp_t == 4U;
             // Sub-chunk WY prep->scan to keep workspace inside the 32 MiB MALL on gfx1151
             // (~27.9 MB for H=24 at 512 tokens vs ~223 MB at T=4096). 512 % 16 == 0 preserves
             // exact 16-token inner chunk boundaries; memory & history thread bit-exact across calls.
@@ -12052,9 +15044,21 @@ struct NanoRunner {
                     pf.gdp_beta_hr->p + beta_off, pf.gdp_decay->p + decay_off,
                     gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"), sub_t, -20.f, 1e-6f, ws);
                 wy_p_ms += prof_mark();
-                flash_wy_fa::gdp_wy_scan_kernel<<<GH, 256, 0, stream>>>(
-                    st.memory.p, st.history.p, pf.gdp_qkv->p + qkv_off, pf.gdp_gate->p + gv_off,
-                    store.f32(p + "ssm_norm.weight"), pf.gdp_out->p + gv_off, sub_t, sub_chunks, cfg.rms_eps, ws);
+                dispatch_gdp_state([&](auto *tag) {
+                    using StateT = std::remove_pointer_t<decltype(tag)>;
+                    if constexpr (std::is_same_v<StateT, float>) {
+                        if (split2) {
+                            flash_wy_fa::enqueue_gdp_wy_scan_split2(
+                                reinterpret_cast<StateT *>(st.memory.p), st.history.p, pf.gdp_qkv->p + qkv_off,
+                                pf.gdp_gate->p + gv_off, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p + gv_off,
+                                GH, sub_t, sub_chunks, cfg.rms_eps, ws, stream);
+                            return;
+                        }
+                    }
+                    flash_wy_fa::gdp_wy_scan_kernel<<<GH, 256, 0, stream>>>(
+                        reinterpret_cast<StateT *>(st.memory.p), st.history.p, pf.gdp_qkv->p + qkv_off, pf.gdp_gate->p + gv_off,
+                        store.f32(p + "ssm_norm.weight"), pf.gdp_out->p + gv_off, sub_t, sub_chunks, cfg.rms_eps, ws);
+                });
                 wy_s_ms += prof_mark();
             }
             pf_prof.gdp_wy_prep_ms += wy_p_ms;
@@ -12062,7 +15066,52 @@ struct NanoRunner {
             pf_prof.gdp_recur_ms += (wy_p_ms + wy_s_ms);
         } else {
 #endif
-        if (!cuda_did_fused_gdp_pf) {
+        if (!cuda_prepared_gdp) {
+#ifdef __HIPCC__
+            if (use_g1) {
+                if (qkv_panel_fused) {
+                    const dim3 grid(7U * GH, 1U + (T - 1U) / 32U);
+                    if (xconv_half) {
+                        const g1::PanelView<_Float16> pv{epilogue.taps, epilogue.previous, epilogue.next,
+                                                         epilogue.edges, xconv_half, epilogue.stride, epilogue.epsilon};
+                        g1::fix_prefix<32U, false, _Float16><<<grid, 32, 0, stream>>>(pv, T);
+                    } else {
+                        g1::fix_prefix<32U, false, float><<<grid, 32, 0, stream>>>(epilogue, T);
+                    }
+                } else {
+                    constexpr unsigned tile = g1::packed_tile_rows;
+                    const dim3 grid(7U * GH, 1U + (T - 1U) / tile);
+                    auto launch_panel = [&](auto view) {
+                        if (hip_did_fused_gdp6) {
+                            g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, pf.gdp_qkv->p, T);
+                        } else if (qkv_half) {
+                            const g1::ProjectionsOf<_Float16> inputs{
+                                reinterpret_cast<_Float16 *>(pf.gdp_q->p),
+                                reinterpret_cast<_Float16 *>(pf.gdp_k->p),
+                                reinterpret_cast<_Float16 *>(pf.gdp_v->p)};
+                            g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, inputs, T);
+                        } else {
+                            const g1::Projections inputs{pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p};
+                            g1::packed_panel<tile><<<grid, 32, 0, stream>>>(view, inputs, T);
+                        }
+                    };
+                    if (xconv_half)
+                        launch_panel(g1::PanelView<_Float16>{epilogue.taps, epilogue.previous, epilogue.next,
+                                                            epilogue.edges, xconv_half, epilogue.stride, epilogue.epsilon});
+                    else
+                        launch_panel(epilogue);
+                }
+                gpu::check(hipMemcpyAsync(st.history.p, epilogue.next, 4 * epilogue.stride * sizeof(float),
+                                          hipMemcpyDeviceToDevice, stream));
+            } else
+#endif
+            if (pack) {
+                const unsigned segments = unsigned(pack->host.segments.size());
+                gdp_conv_silu_batch_kernel<128, 64, 3, 4, true>
+                    <<<dim3(GH, segments, (704 + 127) / 128), 128, 0, stream>>>(
+                        gdp_hist_slots.at(l)->p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p,
+                        GH, T, nullptr, 0U, PackedGdpView{pack->segments, pack->tiles, st.history.n});
+            } else
 #ifndef __HIPCC__
             if (multislot_verify2) {
                 gdp_conv_silu_multislot_verify2_kernel<128, 64, 3, 4>
@@ -12077,7 +15126,13 @@ struct NanoRunner {
                         GH, st.history.n);
             } else
 #else
-            if (multislot) {
+            if (multislot_verify2) {
+                strix::hip::core::nano_slot::gdp_conv_silu_multislot_verify2_kernel<128, 64, 3, 4>
+                    <<<dim3(GH, (704 + 127) / 128, T >> 1U), 128, 0, stream>>>(
+                        gdp_hist_slots.at(l)->p, gdp_hist_snap_slots.at(l)->p,
+                        pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p,
+                        GH, st.history.n);
+            } else if (multislot) {
                 strix::hip::core::nano_slot::gdp_conv_silu_multislot_kernel<128, 64, 3, 4>
                     <<<dim3(GH, (704 + 127) / 128, T), 128, 0, stream>>>(
                         gdp_hist_slots.at(l)->p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p,
@@ -12094,8 +15149,11 @@ struct NanoRunner {
                 gdp_conv_silu_batch_kernel<128, 64, 3, 4><<<dim3(GH, (704 + 127) / 128), 128, 0, stream>>>(
                     st.history.p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p, GH, T, sh, ssh);
             }
-            gdp_qk_l2norm_batch_kernel<128, 64, 3><<<dim3(GH, T), 128, 0, stream>>>(
-                pf.gdp_xconv->p, GH, 1e-6f);
+#ifdef __HIPCC__
+            if (!use_g1)
+#endif
+                gdp_qk_l2norm_batch_kernel<128, 64, 3><<<dim3(GH, T), 128, 0, stream>>>(
+                    pf.gdp_xconv->p, GH, 1e-6f);
             gdp_precompute_gates_kernel<3><<<dim3(GH, (T + 255) / 256), 256, 0, stream>>>(
                 pf.gdp_decay->p, pf.gdp_beta_hr->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
                 GH, T, -20.f);
@@ -12103,8 +15161,8 @@ struct NanoRunner {
         }
 
 #ifndef __HIPCC__
-        static const bool gdp_serial = (strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_SERIAL") != nullptr);
-        const bool use_wy = (!multislot && !save_snaps && T >= 16U && !gdp_serial);
+        static const bool gdp_serial = strix::envcfg::flag("STRIX_NANO_GDP_SERIAL", false);
+        const bool use_wy = (!pack && !multislot && !save_snaps && T >= 16U && !gdp_serial);
         if (use_wy) {
             const unsigned num_chunks = (T + unsigned(gdp_wy::kC) - 1U) / unsigned(gdp_wy::kC);
             if (pf.gdp_wy_chunks < num_chunks) {
@@ -12123,39 +15181,80 @@ struct NanoRunner {
                 GH, T, num_chunks);
             gpu::check(STRIX_GN_API(GetLastError)());
             double wy_p_ms = prof_mark(); pf_prof.gdp_wy_prep_ms += wy_p_ms;
-            gdp_wy::launch_wy_scan(
-                st.memory.p, pf.gdp_wy_W->p, pf.gdp_wy_K->p, pf.gdp_wy_U->p, pf.gdp_wy_Q->p, pf.gdp_wy_P->p,
-                pf.gdp_wy_eL->p, pf.gdp_gate->p, pf.gdp_yraw->p, GH, T, num_chunks, stream);
+            dispatch_gdp_state([&](auto *tag) {
+                using StateT = std::remove_pointer_t<decltype(tag)>;
+                gdp_wy::launch_wy_scan(
+                    reinterpret_cast<StateT *>(st.memory.p), pf.gdp_wy_W->p, pf.gdp_wy_K->p, pf.gdp_wy_U->p, pf.gdp_wy_Q->p, pf.gdp_wy_P->p,
+                    pf.gdp_wy_eL->p, pf.gdp_gate->p, pf.gdp_yraw->p, GH, T, num_chunks, stream);
+            });
             gpu::check(STRIX_GN_API(GetLastError)());
             double wy_s_ms = prof_mark(); pf_prof.gdp_wy_scan_ms += wy_s_ms;
             pf_prof.gdp_recur_ms += (wy_p_ms + wy_s_ms);
         } else
 #endif
         {
-#ifndef __HIPCC__
-        if (multislot_verify2) {
-            gdp_state_recur_multislot_verify2_reg_kernel<128, 64, 3, 8>
-                <<<dim3(cfg.gdp_heads, 64 / 8, T >> 1U), 256, 0, stream>>>(
-                    gdp_mem_slots.at(l)->p, gdp_mem_snap_slots.at(l)->p,
-                    pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                    pf.gdp_gate->p, pf.gdp_yraw->p, cfg.gdp_heads, st.memory.n);
-        } else if (multislot) {
-            gdp_state_recur_multislot_reg_kernel<128, 64, 3, 8>
-                <<<dim3(GH, 64 / 8, T), 256, 0, stream>>>(
-                    gdp_mem_slots.at(l)->p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                    pf.gdp_gate->p, pf.gdp_yraw->p, GH, st.memory.n);
-        } else
-#else
-        if (multislot) {
-            strix::hip::core::nano_slot::gdp_state_recur_multislot_reg_kernel<128, 64, 3, 8>
-                <<<dim3(GH, 64 / 8, T), 256, 0, stream>>>(
-                    gdp_mem_slots.at(l)->p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                    pf.gdp_gate->p, pf.gdp_yraw->p, GH, st.memory.n);
+#ifdef __HIPCC__
+        if (direct_pf) {
+            static const bool full_head = strix::envcfg::flag("STRIX_NANO_GDP_DIRECT_PF_FULL_HEAD", false);
+            auto launch_direct = [&](auto *xconv) {
+                if (full_head) {
+                    strix::hip::core::gdp_direct::prefill<64><<<dim3(GH, 1), 256, 0, stream>>>(
+                        st.memory.p, xconv, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, T);
+                } else {
+                    strix::hip::core::gdp_direct::prefill<32><<<dim3(GH, 2), 128, 0, stream>>>(
+                        st.memory.p, xconv, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, T);
+                }
+            };
+            if (xconv_half)
+                launch_direct(xconv_half);
+            else
+                launch_direct(epilogue.out);
         } else
 #endif
-        gdp_state_recur_reg_kernel<128, 64, 3, 8><<<dim3(GH, 64 / 8), 256, 0, stream>>>(
-            st.memory.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-            pf.gdp_gate->p, pf.gdp_yraw->p, GH, T, sm, ssm);
+        dispatch_gdp_state([&](auto *tag) {
+            using StateT = std::remove_pointer_t<decltype(tag)>;
+            if (pack) {
+                const unsigned segments = unsigned(pack->host.segments.size());
+                gdp_state_recur_reg_kernel<128, 64, 3, 8, true>
+                    <<<dim3(GH, segments, 64 / 8), 256, 0, stream>>>(
+                        reinterpret_cast<StateT *>(gdp_mem_slots.at(l)->p), pf.gdp_xconv->p,
+                        pf.gdp_beta_hr->p, pf.gdp_decay->p, pf.gdp_gate->p, pf.gdp_yraw->p,
+                        GH, T, static_cast<StateT *>(nullptr), 0U,
+                        PackedGdpView{pack->segments, pack->tiles, st.memory.n * sizeof(float) / sizeof(StateT)});
+            } else
+#ifndef __HIPCC__
+            if (multislot_verify2) {
+                gdp_state_recur_multislot_verify2_reg_kernel<128, 64, 3, 8>
+                    <<<dim3(cfg.gdp_heads, 64 / 8, T >> 1U), 256, 0, stream>>>(
+                        reinterpret_cast<StateT *>(gdp_mem_slots.at(l)->p), reinterpret_cast<StateT *>(gdp_mem_snap_slots.at(l)->p),
+                        pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, cfg.gdp_heads, st.memory.n * sizeof(float) / sizeof(StateT));
+            } else if (multislot) {
+                gdp_state_recur_multislot_reg_kernel<128, 64, 3, 8>
+                    <<<dim3(GH, 64 / 8, T), 256, 0, stream>>>(
+                        reinterpret_cast<StateT *>(gdp_mem_slots.at(l)->p), pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, GH, st.memory.n * sizeof(float) / sizeof(StateT));
+            } else
+#else
+            if (multislot_verify2) {
+                strix::hip::core::nano_slot::gdp_state_recur_multislot_verify2_reg_kernel<128, 64, 3, 8>
+                    <<<dim3(GH, 64 / 8, T >> 1U), 256, 0, stream>>>(
+                        reinterpret_cast<StateT *>(gdp_mem_slots.at(l)->p), reinterpret_cast<StateT *>(gdp_mem_snap_slots.at(l)->p),
+                        pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, GH, st.memory.n * sizeof(float) / sizeof(StateT));
+            } else if (multislot) {
+                strix::hip::core::nano_slot::gdp_state_recur_multislot_reg_kernel<128, 64, 3, 8>
+                    <<<dim3(GH, 64 / 8, T), 256, 0, stream>>>(
+                        reinterpret_cast<StateT *>(gdp_mem_slots.at(l)->p), pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                        pf.gdp_gate->p, pf.gdp_yraw->p, GH, st.memory.n * sizeof(float) / sizeof(StateT));
+            } else
+#endif
+            gdp_state_recur_reg_kernel<128, 64, 3, 8><<<dim3(GH, 64 / 8), 256, 0, stream>>>(
+                reinterpret_cast<StateT *>(st.memory.p), pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                pf.gdp_gate->p, pf.gdp_yraw->p, GH, T, reinterpret_cast<StateT *>(sm), unsigned(ssm * sizeof(float) / sizeof(StateT)));
+        });
         }
         gdp_out_rmsnorm_batch_kernel<64><<<dim3(GH, T), 64, 0, stream>>>(
             pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, GH, cfg.rms_eps);
@@ -12194,14 +15293,14 @@ struct NanoRunner {
             }
             hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
-                pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst);
+                pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst, hc_one_barrier);
 #else
             hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
                 pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
 #endif
         } else
-        hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
+        hc_write_add_batch_kernel<<<dim3(hc_write_checked_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
             pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
             nullptr, cfg.hidden, cfg.hc_count);
         pf_prof.gdp_out_ms += prof_mark();
@@ -12210,7 +15309,8 @@ struct NanoRunner {
     void attn_block_batch(unsigned l, unsigned T, const unsigned *d_pos0, bool skip_hc_read = false,
                           const float *next_hc_read_w = nullptr, const float *next_norm_w = nullptr,
                           float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false,
-                          bool defer_ep_and_hc = false, bool local_full_width = false) {
+                          bool defer_ep_and_hc = false, bool local_full_width = false, const PackedPass *pack = nullptr,
+                          [[maybe_unused]] const unsigned *prefill_pos = nullptr) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -12271,6 +15371,16 @@ struct NanoRunner {
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_v.weight").dev->p), pf.attn_v->p, rv,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "indexer.attn_k.weight").dev->p), pf.idx_k->p, ri,
                 pf.x->p, cfg.hidden);
+#ifdef __HIPCC__
+        } else if (attn_all_same && attn_dt == GgmlType::IU4_G64_SOA && use_multi_q8_1(T)) {
+            project_multi_q8_1<4>(T, pf.x->p, {{
+                {store.req(p + "attn_q.weight").dev->p, pf.attn_q->p, AH * cfg.head_dim},
+                {store.req(p + "attn_k.weight").dev->p, pf.attn_k->p, cfg.head_dim},
+                {store.req(p + "attn_v.weight").dev->p, pf.attn_v->p, cfg.head_dim},
+                {skip_indexer ? nullptr : store.req(p + "indexer.attn_k.weight").dev->p,
+                 skip_indexer ? nullptr : pf.idx_k->p, skip_indexer ? 0U : cfg.idx_dim},
+            }});
+#endif
         } else if (attn_bf16 && ((T >= 2 && T <= 4)
 #ifndef __HIPCC__
                                  || T == 8
@@ -12337,37 +15447,13 @@ struct NanoRunner {
                 pf.x->p, T, cfg.hidden);
         } else {
             bool x_cast = false;
-#ifdef STRIX_NANO_HAS_BLAS
+            AttentionCasts casts;
+#if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
             if (T > 8) {
-#ifdef __HIPCC__
-                const size_t n = size_t(T) * cfg.hidden;
-                static const bool use_dense_a4w4 = dense_iu4a4_enabled();
-                if (!use_dense_a4w4) {
-                    if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
-                        pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
-                    flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
-                }
-                static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
-                auto needs_bf16_attn = [&](const char *suffix, unsigned rows) {
-                    if (force_dense_bf16 || T < 16U || (cfg.hidden % 128U) != 0U || rows < 16U) return true;
-                    GgmlType dt{};
-                    store.mat_ptr(p + suffix, dt);
-                    return dt != GgmlType::IU4_G64_SOA;
-                };
-                if (needs_bf16_attn("attn_q.weight", AH * cfg.head_dim) ||
-                    needs_bf16_attn("attn_k.weight", cfg.head_dim) ||
-                    needs_bf16_attn("attn_v.weight", cfg.head_dim) ||
-                    (!skip_indexer && needs_bf16_attn("indexer.attn_k.weight", cfg.idx_dim))) {
-                    f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
-                        pf.x->p, pf.x_bf16->p, n);
-                }
-                x_cast = !use_dense_a4w4;
-#else
                 const size_t n_b = size_t(T) * cfg.hidden;
                 f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n_b + 255) / 256, 65535)), 256, 0, stream>>>(
                     pf.x->p, pf.x_bf16->p, n_b);
                 x_cast = true;
-#endif
             }
 #endif
 #ifdef __HIPCC__
@@ -12376,11 +15462,14 @@ struct NanoRunner {
 #else
             const bool a4_attn_reuse = false;
 #endif
-            launch_matmat(p + "attn_q.weight", pf.x->p, pf.attn_q->p, T, cfg.hidden, AH * cfg.head_dim, -1.f, x_cast, a4_attn_reuse);
-            launch_matmat(p + "attn_k.weight", pf.x->p, pf.attn_k->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast, a4_attn_reuse);
-            launch_matmat(p + "attn_v.weight", pf.x->p, pf.attn_v->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast, a4_attn_reuse);
-            if (!skip_indexer)
-                launch_matmat(p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, T, cfg.hidden, cfg.idx_dim, -1.f, x_cast, a4_attn_reuse);
+            const auto project = [&](const char *suffix, float *out, unsigned rows, bool reuse_q8) {
+                launch_matmat_from(store, p + suffix, pf.x->p, out, T, cfg.hidden, rows, -1.f,
+                                   x_cast, a4_attn_reuse, reuse_q8, &casts);
+            };
+            project("attn_q.weight", pf.attn_q->p, AH * cfg.head_dim, false);
+            project("attn_k.weight", pf.attn_k->p, cfg.head_dim, true);
+            project("attn_v.weight", pf.attn_v->p, cfg.head_dim, true);
+            if (!skip_indexer) project("indexer.attn_k.weight", pf.idx_k->p, cfg.idx_dim, true);
         }
         if (!skip_indexer)
             layernorm_batch_kernel<<<T, 256, 0, stream>>>(
@@ -12396,9 +15485,26 @@ struct NanoRunner {
 
 #ifdef __HIPCC__
         if (multislot_verify2) {
-            throw std::invalid_argument("attention multislot_verify2 kernels are not yet implemented on HIP");
-        }
-        if (multislot) {
+            auto &as = *attn_cache_slots.at(l);
+            strix::hip::core::nano_slot::attn_cache_append_multislot_verify2_dev_kernel<<<T, 96, 0, stream>>>(
+                as.kv.p, as.kv_scales.p, as.index.p, as.index_scales.p,
+                pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_pos0, as.d,
+                skip_indexer ? 0U : as.m,
+                as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
+            pf_prof.attn_kv_ms += prof_mark();
+            prof_dec_mark(&dec_prof.attn_kv_ms);
+            if (split_kv_ready(as.d, T)) {
+                strix::hip::core::attn_splitkv::launch_splitkv_multislot_d256<true>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
+                    pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
+                    d_pos0, AH, T, strix::hip::core::attn_splitkv::kDefaultSplits,
+                    as.kv_stride, as.kv_sc_stride, stream);
+            } else {
+                strix::hip::core::nano_slot::attn_decode_mqa_multislot_verify2_dev_kernel<<<dim3(AH, T), 256, as.d * sizeof(float), stream>>>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, as.d,
+                    as.kv_stride, as.kv_sc_stride);
+            }
+        } else if (multislot) {
             auto &as = *attn_cache_slots.at(l);
             strix::hip::core::nano_slot::attn_cache_append_multislot_dev_kernel<<<T, 96, 0, stream>>>(
                 as.kv.p, as.kv_scales.p, as.index.p, as.index_scales.p,
@@ -12407,9 +15513,17 @@ struct NanoRunner {
                 as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
             pf_prof.attn_kv_ms += prof_mark();
             prof_dec_mark(&dec_prof.attn_kv_ms);
-            strix::hip::core::nano_slot::attn_decode_mqa_multislot_dev_kernel<<<dim3(AH, T), 256, as.d * sizeof(float), stream>>>(
-                as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, as.d,
-                as.kv_stride, as.kv_sc_stride);
+            if (split_kv_ready(as.d, T)) {
+                strix::hip::core::attn_splitkv::launch_splitkv_multislot_d256<false>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
+                    pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
+                    d_pos0, AH, T, strix::hip::core::attn_splitkv::kDefaultSplits,
+                    as.kv_stride, as.kv_sc_stride, stream);
+            } else {
+                strix::hip::core::nano_slot::attn_decode_mqa_multislot_dev_kernel<<<dim3(AH, T), 256, as.d * sizeof(float), stream>>>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, as.d,
+                    as.kv_stride, as.kv_sc_stride);
+            }
         } else {
 #else
         if (multislot_verify2) {
@@ -12421,9 +15535,17 @@ struct NanoRunner {
                 as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
             pf_prof.attn_kv_ms += prof_mark();
             prof_dec_mark(&dec_prof.attn_kv_ms);
-            attn_decode_mqa_multislot_verify2_dev_kernel<<<dim3(cfg.attn_heads, T), 256, as.d * sizeof(float), stream>>>(
-                as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, cfg.attn_heads, as.d,
-                as.kv_stride, as.kv_sc_stride);
+            if (split_kv_ready(as.d, T)) {
+                strix::cuda::core::attn_splitkv::launch_splitkv_multislot_d256<true>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
+                    pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
+                    d_pos0, cfg.attn_heads, T, strix::cuda::core::attn_splitkv::kDefaultSplits,
+                    as.kv_stride, as.kv_sc_stride, stream);
+            } else {
+                attn_decode_mqa_multislot_verify2_dev_kernel<<<dim3(cfg.attn_heads, T), 256, as.d * sizeof(float), stream>>>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, cfg.attn_heads, as.d,
+                    as.kv_stride, as.kv_sc_stride);
+            }
         } else if (multislot) {
             auto &as = *attn_cache_slots.at(l);
             attn_cache_append_multislot_dev_kernel<<<T, 96, 0, stream>>>(
@@ -12433,53 +15555,119 @@ struct NanoRunner {
                 as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
             pf_prof.attn_kv_ms += prof_mark();
             prof_dec_mark(&dec_prof.attn_kv_ms);
-            attn_decode_mqa_multislot_dev_kernel<<<dim3(cfg.attn_heads, T), 256, as.d * sizeof(float), stream>>>(
-                as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, cfg.attn_heads, as.d,
-                as.kv_stride, as.kv_sc_stride);
-        } else {
-#endif
-        auto &ac = *attn_cache.at(l);
-        attn_cache_append_batch_dev_kernel<<<T, 96, 0, stream>>>(
-            ac.kv.p, ac.kv_scales.p, ac.index.p, ac.index_scales.p, pf.attn_k->p, pf.attn_v->p, pf.idx_k->p,
-            d_pos0, ac.d, skip_indexer ? 0U : ac.m);
-        pf_prof.attn_kv_ms += prof_mark();
-        prof_dec_mark(&dec_prof.attn_kv_ms);
-        if (!multislot && ac.d == 256U && (AH == 16U || AH == 8U) && T >= 16U) {
-#ifndef __HIPCC__
-            static const bool cuda_attn_scalar = (strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR") != nullptr);
-            if (!cuda_attn_scalar) {
-                attn_mqa_fa::launch_mqa_fa_sm120(
-                    ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, T, AH, stream);
-            } else
-#else
-            static const bool hip_attn_scalar = (strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR") != nullptr);
-            if (!hip_attn_scalar) {
-                if (AH == 8U) {
-                    nano_hip_pf::dsa_mqa_wmma_fa_dpos_kernel<8, 256, 16, 16>
-                        <<<dim3((T + 15U) / 16U, 1U), 256, 0, stream>>>(
-                            ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, T);
-                } else {
-                    nano_hip_pf::dsa_mqa_wmma_fa_dpos_kernel<16, 256, 16, 16>
-                        <<<dim3((T + 15U) / 16U, AH / 8U), 256, 0, stream>>>(
-                            ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, T);
-                }
-            } else
-#endif
-            attn_prefill_dense_mqa_tiled_kernel<<<dim3(1, (T + 3U) / 4U), 512, 0, stream>>>(
-                ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, T, AH);
-            gpu::check(STRIX_GN_API(GetLastError)());
-        } else {
-#ifdef __HIPCC__
-            if (!multislot && split_kv_enabled && ac.d == strix::hip::core::attn_splitkv::kHeadDim &&
-                T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
-                strix::hip::core::attn_splitkv::launch_splitkv_d256(
-                    ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
+            if (split_kv_ready(as.d, T)) {
+                strix::cuda::core::attn_splitkv::launch_splitkv_multislot_d256<false>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
                     pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
-                    d_pos0, AH, T, strix::hip::core::attn_splitkv::kDefaultSplits, stream);
-            } else
+                    d_pos0, cfg.attn_heads, T, strix::cuda::core::attn_splitkv::kDefaultSplits,
+                    as.kv_stride, as.kv_sc_stride, stream);
+            } else {
+                attn_decode_mqa_multislot_dev_kernel<<<dim3(cfg.attn_heads, T), 256, as.d * sizeof(float), stream>>>(
+                    as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, cfg.attn_heads, as.d,
+                    as.kv_stride, as.kv_sc_stride);
+            }
+        } else {
 #endif
-            attn_prefill_dense_batch_dev_kernel<<<dim3(AH, T), 256, ac.d * sizeof(float), stream>>>(
-                ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, ac.d);
+        auto attend = [&](Byte *kv, float *scales, Byte *index_data, float *index_scales,
+                          unsigned dim, unsigned idx_dim, unsigned offset, unsigned rows, const unsigned *base) {
+            const size_t kv_off = size_t(offset) * dim;
+            const size_t idx_off = skip_indexer ? 0U : size_t(offset) * idx_dim;
+            const auto *queries = pf.attn_q->p + kv_off * AH;
+            auto *output = pf.attn_out->p + kv_off * AH;
+            attn_cache_append_batch_dev_kernel<<<rows, strix::attn::append_threads(skip_indexer ? 0U : idx_dim), 0, stream>>>(
+                kv, scales, index_data, index_scales, pf.attn_k->p + kv_off, pf.attn_v->p + kv_off, pf.idx_k->p + idx_off,
+                base, dim, skip_indexer ? 0U : idx_dim);
+            pf_prof.attn_kv_ms += prof_mark();
+            prof_dec_mark(&dec_prof.attn_kv_ms);
+#ifdef __HIPCC__
+            if (dsa_topk && prefill_pos) {
+                const unsigned cut = dsa::dense_rows(*prefill_pos, rows);
+                if (cut < rows) {
+                    // Append once for the full chunk. The selector masks future keys.
+                    dsa_layers.at(l).prepare(pf.x->p, pf.dsa_xq->p, pf.dsa_q->p, pf.dsa_weights->p,
+                        [&](const float *src, float *dst, const float *weight, const float *bias) {
+                            layernorm_batch_kernel<<<rows, 256, 0, stream>>>(
+                                src, dst, weight, bias, cfg.hidden, cfg.ln_eps);
+                        },
+                        [&](const std::string &name, const float *src, float *dst, unsigned width) {
+                            launch_matmat_from(store, name, src, dst, rows, cfg.hidden, width);
+                        });
+                    gpu::check(dsa::launch<4>(strix::hip::arch::Target::Gfx1151, pf.dsa_q->p,
+                        pf.dsa_weights->p, index_data, index_scales, pf.dsa_scores->p, pf.dsa_ids->p,
+                        pf.dsa_counts->p, *prefill_pos, rows, capacity, stream));
+                    const size_t first = size_t(cut) * AH * dim;
+                    const auto *ids = pf.dsa_ids->p + size_t(cut) * cfg.idx_top_k;
+                    const auto *counts = pf.dsa_counts->p + cut;
+                    // DeviceAttnCache stores [ctx,2,D] bytes and two scales per K/V at D=256.
+                    const auto *cache = pack ? nullptr : attn_cache.at(l).get();
+                    if (pf.selected_kv && cache && !multislot && AH == selected_pf::heads &&
+                        dim == selected_pf::width && cache->capacity == capacity &&
+                        cache->kv.n == size_t(capacity) * 2 * dim &&
+                        cache->kv_scales.n == size_t(capacity) * 4 &&
+                        rows <= capacity && *prefill_pos <= capacity - rows &&
+                        pf.selected_elements >= selected_pf::workspace_elements(*prefill_pos + rows)) {
+                        gpu::check(selected_pf::enqueue(strix::hip::arch::Target::Gfx1151, kv, scales,
+                            pf.selected_kv.get(), pf.selected_elements, ids, counts, queries + first,
+                            output + first, *prefill_pos + cut, rows - cut, cfg.idx_top_k, stream));
+                    } else {
+                        nano_hip_pf::enqueue_nano_dsa_selected(kv, scales, ids, counts,
+                            queries + first, output + first, rows - cut, cfg.idx_top_k, stream);
+                        gpu::check(hipGetLastError());
+                    }
+                    if (!cut) return;
+                    rows = cut; // Existing dense dispatch handles even a one-row prefix.
+                }
+            }
+#endif
+            if (!multislot && dim == 256U && (AH == 16U || AH == 8U) && rows >= 16U) {
+#ifndef __HIPCC__
+                static const bool cuda_attn_scalar = (strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR") != nullptr);
+                if (!cuda_attn_scalar) {
+                    attn_mqa_fa::launch_mqa_fa_sm120(
+                        kv, scales, queries, output, base, rows, AH, stream);
+                } else
+#else
+                static const bool hip_attn_scalar = (strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR") != nullptr);
+                if (!hip_attn_scalar) {
+                    if (AH == 8U) {
+                        nano_hip_pf::dsa_mqa_wmma_fa_dpos_kernel<8, 256, 16, 16>
+                            <<<dim3((rows + 15U) / 16U, 1U), 256, 0, stream>>>(
+                                kv, scales, queries, output, base, rows);
+                    } else {
+                        nano_hip_pf::dsa_mqa_wmma_fa_dpos_kernel<16, 256, 16, 16>
+                            <<<dim3((rows + 15U) / 16U, AH / 8U), 256, 0, stream>>>(
+                                kv, scales, queries, output, base, rows);
+                    }
+                } else
+#endif
+                attn_prefill_dense_mqa_tiled_kernel<<<dim3(1, (rows + 3U) / 4U), 512, 0, stream>>>(
+                    kv, scales, queries, output, base, rows, AH);
+                gpu::check(STRIX_GN_API(GetLastError)());
+            } else {
+                if (!pack && !multislot && split_kv_ready(dim, rows)) {
+                    attn_cache.at(l)->launch_split(queries, output, base, AH, rows, stream, split_scratch());
+                } else if (strix::envcfg::attn_alpha_skip()) {
+                    attn_prefill_dense_batch_dev_kernel<true><<<dim3(AH, rows), 256, dim * sizeof(float), stream>>>(
+                        kv, scales, queries, output, base, AH, dim);
+                } else {
+                    attn_prefill_dense_batch_dev_kernel<false><<<dim3(AH, rows), 256, dim * sizeof(float), stream>>>(
+                        kv, scales, queries, output, base, AH, dim);
+                }
+            }
+        };
+        if (pack) {
+            auto &as = *attn_cache_slots.at(l);
+            unsigned i = 0;
+            for (const auto &seg : pack->host.segments) {
+                const size_t lane = seg.lane;
+                attend(as.kv.p + lane * as.kv_stride, as.kv_scales.p + lane * as.kv_sc_stride,
+                       as.index.p + (as.m ? lane * as.idx_stride : 0U),
+                       as.index_scales.p + (as.m ? lane * as.idx_sc_stride : 0U),
+                       as.d, as.m, seg.offset, seg.rows, &pack->segments[i++].start_pos);
+            }
+        } else {
+            auto &ac = *attn_cache.at(l);
+            attend(ac.kv.p, ac.kv_scales.p, ac.index.p, ac.index_scales.p, ac.d, ac.m, 0U, T, d_pos0);
         }
         }
         pf_prof.attn_dense_ms += prof_mark();
@@ -12513,41 +15701,83 @@ struct NanoRunner {
             }
             hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
-                pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst);
+                pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst, hc_one_barrier);
 #else
             hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
                 pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
 #endif
         } else
-        hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
+        hc_write_add_batch_kernel<<<dim3(hc_write_checked_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
             pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
             nullptr, cfg.hidden, cfg.hc_count);
         pf_prof.attn_out_ms += prof_mark();
         prof_dec_mark(&dec_prof.hc_write_ms);
     }
 
-    void dense_ffn_batch(unsigned l, unsigned T, bool skip_hc_read = false,
-                         const float *next_wr0 = nullptr, const float *next_gn0 = nullptr, float *next_dst0 = nullptr,
-                         const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr,
-                         bool local_full_width = false) {
-        const std::string p = "blk." + std::to_string(l) + ".";
-        prof_start();
-        if (!skip_hc_read) {
-            hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                pf.lanes->p, store.f32(p + "hc_ffn_read.weight"), store.f32(p + "ffn_norm.weight"), pf.x->p,
-                cfg.hidden, cfg.hc_count, cfg.rms_eps);
-            prof_dec_mark(&dec_prof.hc_read_ms);
-        }
 #ifdef __HIPCC__
+    bool static_hc_pair(const std::string &p) const {
+        const auto fixed = [&](const char *key, size_t count) {
+            const auto it = store.map.find(p + key);
+            return it != store.map.end() && it->second.info && it->second.dev &&
+                   it->second.info->type == GgmlType::F32 &&
+                   it->second.info->nbytes == count * sizeof(float);
+        };
+        return fixed("hc_attn_mix.weight", 9) && fixed("hc_attn_write.weight", 3) &&
+               fixed("hc_ffn_read.weight", 3) && fixed("hc_ffn_mix.weight", 9) &&
+               fixed("hc_ffn_write.weight", 3);
+    }
+
+    bool dense_x16_admitted(const std::string &p, unsigned T) {
         static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
         static const bool use_dense_a4w4 = dense_iu4a4_enabled();
         const auto &up_t = store.req(p + "ffn_up.weight");
         const auto &dn_t = store.req(p + "ffn_down.weight");
         const unsigned DINTER = local_dinter;
-        if (!force_dense_bf16 && !use_dense_a4w4 && T >= 16U && (cfg.hidden % 128U) == 0U &&
+        // Keep the fused x16 path unless both projections can use the decode scratch.
+        const bool q8_pair = dense_t16_q8 &&
+            strix::nemochonk::nano_launch::dense_t16_q8_1(T, cfg.hidden, DINTER, dense_t16_decode, dense_t16_q8->n) &&
+            strix::nemochonk::nano_launch::dense_t16_q8_1(T, DINTER, cfg.hidden, dense_t16_decode, dense_t16_q8->n);
+        return !force_dense_bf16 && !use_dense_a4w4 && T >= 8U && (cfg.hidden % 128U) == 0U &&
+            !masked_decode_bm && !q8_pair && !(t8_q8_1_enabled() && T == 8U) &&
             (DINTER % 128U) == 0U &&
-            up_t.dtype == GgmlType::IU4_G64_SOA && dn_t.dtype == GgmlType::IU4_G64_SOA) {
+            up_t.dtype == GgmlType::IU4_G64_SOA && dn_t.dtype == GgmlType::IU4_G64_SOA;
+    }
+
+    void dense_x16_pair(const std::string &p, unsigned T, float *output) {
+        const auto &up_t = store.req(p + "ffn_up.weight");
+        const auto &dn_t = store.req(p + "ffn_down.weight");
+        const unsigned DINTER = local_dinter;
+        const auto *up_b = static_cast<const std::uint8_t *>(up_t.dev->p);
+        flash_w4a16::RmIu4View v_up{
+            up_b, reinterpret_cast<const std::uint16_t *>(up_b + (size_t(DINTER) * cfg.hidden) / 2U),
+            nullptr, nullptr, cfg.hidden, DINTER, DINTER, T, DINTER, 0U, 0U};
+        flash_w4a16::enqueue_rm_iu4_x16_clamp_to_x16(
+            v_up, pf.hip_x16_tmp->p, pf.hip_x16_act->p, stream, cfg.expert_clamp);
+        const auto *dn_b = static_cast<const std::uint8_t *>(dn_t.dev->p);
+        flash_w4a16::RmIu4View v_dn{
+            dn_b, reinterpret_cast<const std::uint16_t *>(dn_b + (size_t(cfg.hidden) * DINTER) / 2U),
+            nullptr, output, DINTER, cfg.hidden, cfg.hidden, T, cfg.hidden, 0U, 0U};
+        enqueue_dense_x16(v_dn, pf.hip_x16_act->p, stream, -1.0f);
+    }
+#endif
+
+    void dense_ffn_batch(unsigned l, unsigned T, bool skip_hc_read = false,
+                         const float *next_wr0 = nullptr, const float *next_gn0 = nullptr, float *next_dst0 = nullptr,
+                         const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr,
+                         bool local_full_width = false, size_t lane_row_off = 0U) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        float *lanes_p = pf.lanes->p + lane_row_off * cfg.hc_count * cfg.hidden;
+        prof_start();
+        if (!skip_hc_read) {
+            hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+                lanes_p, store.f32(p + "hc_ffn_read.weight"), store.f32(p + "ffn_norm.weight"), pf.x->p,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps);
+            prof_dec_mark(&dec_prof.hc_read_ms);
+        }
+#ifdef __HIPCC__
+        if (dense_x16_admitted(p, T)) {
+            const unsigned DINTER = local_dinter;
             const size_t x_need = size_t(T) * cfg.hidden;
             const size_t h_need = size_t(T) * DINTER;
             const bool x16_existed = (pf.hip_x16_tmp && pf.hip_x16_tmp->n >= x_need);
@@ -12555,23 +15785,13 @@ struct NanoRunner {
                 pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
             if (!pf.hip_x16_act || pf.hip_x16_act->n < h_need)
                 pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(h_need);
-            const bool have_x16 = hc_f16_out_enabled() && x16_existed && skip_hc_read &&
+            const bool have_x16 = T >= 16U && hc_f16_out_enabled() && x16_existed && skip_hc_read &&
                                   (cfg.hidden & 63U) == 0U &&
                                   (gdp_state.count(l) != 0 || attn_cache.count(l) != 0);
             if (!have_x16) {
                 flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
             }
-            const auto *up_b = static_cast<const std::uint8_t *>(up_t.dev->p);
-            flash_w4a16::RmIu4View v_up{
-                up_b, reinterpret_cast<const std::uint16_t *>(up_b + (size_t(DINTER) * cfg.hidden) / 2U),
-                nullptr, nullptr, cfg.hidden, DINTER, DINTER, T, DINTER, 0U, 0U};
-            flash_w4a16::enqueue_rm_iu4_x16_clamp_to_x16(
-                v_up, pf.hip_x16_tmp->p, pf.hip_x16_act->p, stream, cfg.expert_clamp);
-            const auto *dn_b = static_cast<const std::uint8_t *>(dn_t.dev->p);
-            flash_w4a16::RmIu4View v_dn{
-                dn_b, reinterpret_cast<const std::uint16_t *>(dn_b + (size_t(cfg.hidden) * DINTER) / 2U),
-                nullptr, pf.y->p, DINTER, cfg.hidden, cfg.hidden, T, cfg.hidden, 0U, 0U};
-            flash_w4a16::enqueue_rm_iu4_x16(v_dn, pf.hip_x16_act->p, stream, -1.0f);
+            dense_x16_pair(p, T, pf.y->p);
         } else
 #endif
         {
@@ -12593,17 +15813,88 @@ struct NanoRunner {
         if (dec_prof_active)
             dec_prof.dense_ffn_bytes += mat_bytes_of(p + "ffn_up.weight") + mat_bytes_of(p + "ffn_down.weight");
         if (next_wr0 && next_gn0 && next_dst0) {
+#ifdef __HIPCC__
+            _Float16 *fp16_dst1 = (next_dst1 == pf.shortcut->p) ? ensure_hip_shortcut_x16(T) : nullptr;
+            pf.hip_shortcut_x16_t = fp16_dst1 ? T : 0U;
             hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
-                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                lanes_p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
                 pf.y->p, nullptr, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
-                cfg.hidden, cfg.hc_count, cfg.rms_eps);
+                cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier, fp16_dst1);
+#else
+            hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
+                lanes_p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                pf.y->p, nullptr, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier);
+#endif
         } else {
-            hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
-                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"), pf.y->p,
+            hc_write_add_batch_kernel<<<dim3(hc_write_checked_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
+                lanes_p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"), pf.y->p,
                 nullptr, cfg.hidden, cfg.hc_count);
         }
         pf_prof.dense_ffn_ms += prof_mark();
         prof_dec_mark(&dec_prof.hc_write_ms);
+    }
+
+    void single_row_router(STRIX_GN_API(Stream_t) target, const std::string &p,
+                           const float *input, float *logits, float *latent) {
+        // Fused gate_inp + latent_down (1 launch instead of 2!)
+        const auto &tg = store.req(p + "ffn_gate_inp.weight");
+#ifndef __HIPCC__
+        if (tg.dtype == GgmlType::IU4_G64_SOA) {
+            const unsigned h2_smem = iu4_h2_smem_bytes(1U, cfg.hidden);
+            if (use_iu4_retile(1, cfg.hidden)) {
+                strix::core::iu4_retile::launch<1>(target, input, cfg.hidden,
+                    {tg.dev->p, logits, cfg.experts},
+                    {store.req(p + "ffn_latent_down.weight").dev->p, latent, cfg.latent});
+            } else {
+                matmat_soa_pair_cuda_kernel<true, 8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, h2_smem, target>>>(
+                    tg.dev->p, logits, cfg.experts,
+                    store.req(p + "ffn_latent_down.weight").dev->p, latent, cfg.latent,
+                    input, cfg.hidden);
+            }
+        } else if (tg.dtype == GgmlType::Q8_0_SOA) {
+            matmat_soa_pair_cuda_kernel<false, 4, 1><<<(cfg.experts + cfg.latent + 3) / 4, 128, 0, target>>>(
+                tg.dev->p, logits, cfg.experts,
+                store.req(p + "ffn_latent_down.weight").dev->p, latent, cfg.latent,
+                input, cfg.hidden);
+        } else
+#else
+        if (tg.dtype == GgmlType::IU4_G64_SOA) {
+            matmat_iu4_g64_soa_pair_hip_kernel<8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, target>>>(
+                tg.dev->p, logits, cfg.experts,
+                store.req(p + "ffn_latent_down.weight").dev->p, latent, cfg.latent,
+                input, cfg.hidden);
+        } else
+#endif
+        matvec_bf16_pair_kernel<8><<<(cfg.experts + cfg.latent + 7) / 8, 256, cfg.hidden * sizeof(float), target>>>(
+            reinterpret_cast<const std::uint16_t *>(tg.dev->p),
+            logits, cfg.experts,
+            reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
+            latent, cfg.latent, input, cfg.hidden);
+    }
+
+    void finish_moe(const std::string &p, unsigned T, float *up,
+                    const float *next_wr0, const float *next_gn0, float *next_dst0,
+                    const float *next_wr1, const float *next_gn1, float *next_dst1) {
+        if (next_wr0 && next_gn0 && next_dst0) {
+#ifdef __HIPCC__
+            _Float16 *fp16_dst1 = (next_dst1 == pf.shortcut->p) ? ensure_hip_shortcut_x16(T) : nullptr;
+            pf.hip_shortcut_x16_t = fp16_dst1 ? T : 0U;
+            hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                up, pf.shexp_out->p, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier, fp16_dst1);
+#else
+            hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                up, pf.shexp_out->p, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier);
+#endif
+        } else {
+            hc_write_add_batch_kernel<<<dim3(hc_write_checked_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                up, pf.shexp_out->p, cfg.hidden, cfg.hc_count);
+        }
     }
 
     void moe_ffn_batch(unsigned l, unsigned T, bool skip_hc_read = false,
@@ -12618,7 +15909,7 @@ struct NanoRunner {
                        , bool local_full_width = false,
                        bool multislot = false
 #endif
-                       ) {
+                       , [[maybe_unused]] bool multislot_verify2 = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -12629,6 +15920,54 @@ struct NanoRunner {
             prof_dec_mark(&dec_prof.hc_read_ms);
         }
 
+        bool shexp_async = false;
+#if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
+        static const bool overlap = strix::envcfg::flag("STRIX_NANO_SHARED_FFN_OVERLAP", true);
+        // Select the same pair before generic T=16 BLAS dispatch on either schedule.
+        const bool shexp_q8 = (T == 8U || T == 16U) && t8_q8_1_enabled() &&
+            cfg.hidden % 64U == 0U && local_shexp_inter % 64U == 0U &&
+            strix::nemochonk::nano_launch::shared_ffn_overlap(
+                T, multislot, multislot_verify2, ep_world, masked_decode_bm, true, true);
+        const auto launch_shexp_q8 = [&](const ResidentTensor &up, const ResidentTensor &down, hipStream_t target) {
+            namespace act = strix::core::act_q8_1;
+            const auto dispatch = T == 8U ? act::dispatch_matmat_iu4_g64_soa_q8_1_t8
+                                          : act::dispatch_matmat_iu4_g64_soa_q8_1_t16;
+            auto *q = pf.hip_shexp_q8->p;
+            dispatch(static_cast<const std::uint8_t *>(up.dev->p), pf.x->p, pf.shexp_act->p,
+                     q, reinterpret_cast<float *>(q + size_t(T) * cfg.hidden),
+                     cfg.hidden, local_shexp_inter, cfg.expert_clamp, target, false);
+            dispatch(static_cast<const std::uint8_t *>(down.dev->p), pf.shexp_act->p, pf.shexp_out->p,
+                     q, reinterpret_cast<float *>(q + size_t(T) * local_shexp_inter),
+                     local_shexp_inter, cfg.hidden, -1.f, target, false);
+        };
+        if (strix::nemochonk::nano_launch::shared_ffn_overlap(
+                T, multislot, multislot_verify2, ep_world, masked_decode_bm, overlap,
+                cublas.shexp_policy.extra_overlap(T, cublas.shexp_gfx1151))) {
+            const auto &su = store.req(p + "ffn_up_shexp.weight");
+            const auto &sd = store.req(p + "ffn_down_shexp.weight");
+            if (su.dtype == GgmlType::IU4_G64_SOA && sd.dtype == GgmlType::IU4_G64_SOA) {
+                const auto side = T == 4U ? cublas.moe_streams[0] : cublas.shexp_stream;
+                const auto ready = T == 4U ? cublas.moe_fork_ev : cublas.shexp_fork;
+                gpu::check(hipEventRecord(ready, stream));
+                gpu::check(hipStreamWaitEvent(side, ready, 0));
+                if (shexp_q8) {
+                    launch_shexp_q8(su, sd, side);
+                } else {
+                    dispatch_matmat_iu4_g64_soa_hip(static_cast<const std::uint8_t *>(su.dev->p),
+                        pf.x->p, pf.shexp_act->p, T, cfg.hidden, local_shexp_inter, cfg.expert_clamp, side);
+                    const auto *down = static_cast<const std::uint8_t *>(sd.dev->p);
+                    if (supports_direct_k4096(shared_down_mode, T, local_shexp_inter) &&
+                        (local_shexp_inter == 4096U || local_shexp_inter == 2048U))
+                        launch_shared_down(side, T, pf.shexp_act->p, {down, pf.shexp_out->p, cfg.hidden}, local_shexp_inter);
+                    else
+                        dispatch_matmat_iu4_g64_soa_hip(down, pf.shexp_act->p, pf.shexp_out->p,
+                            T, local_shexp_inter, cfg.hidden, -1.f, side);
+                }
+                gpu::check(hipEventRecord(T == 4U ? cublas.moe_join_ev[0] : cublas.shexp_join, side));
+                shexp_async = true;
+            }
+        }
+#endif
         const auto moe_pair_dt = store.req(p + "ffn_gate_inp.weight").dtype;
         const bool moe_pair_same =
             store.req(p + "ffn_latent_down.weight").dtype == moe_pair_dt;
@@ -12639,49 +15978,32 @@ struct NanoRunner {
             || (moe_pair_dt == GgmlType::IU4_G64_SOA)
 #endif
             );
-        if (moe_pair_bf16 && T == 1) {
-            // Fused gate_inp + latent_down (1 launch instead of 2!)
-            const auto &tg = store.req(p + "ffn_gate_inp.weight");
 #ifndef __HIPCC__
-            if (tg.dtype == GgmlType::IU4_G64_SOA) {
-                const unsigned h2_smem = iu4_h2_smem_bytes(1U, cfg.hidden);
-                matmat_soa_pair_cuda_kernel<true, 8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, h2_smem, stream>>>(
-                    tg.dev->p, pf.moe_logits->p, cfg.experts,
-                    store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
-                    pf.shortcut->p, cfg.hidden);
-            } else if (tg.dtype == GgmlType::Q8_0_SOA) {
-                matmat_soa_pair_cuda_kernel<false, 4, 1><<<(cfg.experts + cfg.latent + 3) / 4, 128, 0, stream>>>(
-                    tg.dev->p, pf.moe_logits->p, cfg.experts,
-                    store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
-                    pf.shortcut->p, cfg.hidden);
-            } else
-#else
-            if (tg.dtype == GgmlType::IU4_G64_SOA) {
-                matmat_iu4_g64_soa_pair_hip_kernel<8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
-                    tg.dev->p, pf.moe_logits->p, cfg.experts,
-                    store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
-                    pf.shortcut->p, cfg.hidden);
-            } else
+        // Up to seven rows can all select one expert. The single-word consumers cap at four.
+        const bool dedup_t5_to_7 = T >= 5U && T <= 7U && cfg.top_k <= 128U / T && cfg.experts <= 512U;
 #endif
-            matvec_bf16_pair_kernel<8><<<(cfg.experts + cfg.latent + 7) / 8, 256, cfg.hidden * sizeof(float), stream>>>(
-                reinterpret_cast<const std::uint16_t *>(tg.dev->p),
-                pf.moe_logits->p, cfg.experts,
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
-                pf.moe_z->p, cfg.latent, pf.shortcut->p, cfg.hidden);
+        if (moe_pair_bf16 && T == 1) {
+            single_row_router(stream, p, pf.shortcut->p, pf.moe_logits->p, pf.moe_z->p);
             prof_dec_mark(&dec_prof.moe_gate_ms);
             if (dec_prof_active) {
                 dec_prof.moe_gate_bytes += mat_bytes_of(p + "ffn_gate_inp.weight");
                 dec_prof.moe_lat_dn_bytes += mat_bytes_of(p + "ffn_latent_down.weight");
             }
-            route_fast_batch_kernel<<<1, 32, 0, stream>>>(
-                pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
-                pf.moe_weights->p);
+            launch_route(1, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
+                         pf.moe_ids->p, pf.moe_weights->p);
             prof_dec_mark(&dec_prof.moe_topk_ms);
-        } else if (((T >= 2 && T <= 4)
-#ifndef __HIPCC__
-                    || T == 8
+#ifdef __HIPCC__
+        } else if (moe_pair_same && moe_pair_dt == GgmlType::IU4_G64_SOA && use_multi_q8_1(T)) {
+            project_multi_q8_1<2>(T, pf.shortcut->p, {{
+                {store.req(p + "ffn_gate_inp.weight").dev->p, pf.moe_logits->p, cfg.experts},
+                {store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent},
+            }});
+            prof_dec_mark(&dec_prof.moe_gate_ms);
+            launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
+                         pf.moe_ids->p, pf.moe_weights->p);
+            prof_dec_mark(&dec_prof.moe_topk_ms);
 #endif
-                    ) && (moe_pair_bf16 ||
+        } else if (((T >= 2 && T <= 4) || T == 8) && (moe_pair_bf16 ||
 #ifndef __HIPCC__
                    (moe_pair_same &&
                     (store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::IU4_G64_SOA ||
@@ -12693,10 +16015,22 @@ struct NanoRunner {
             if (tg.dtype == GgmlType::IU4_G64_SOA || tg.dtype == GgmlType::Q8_0_SOA) {
                 const bool is_iu4 = (tg.dtype == GgmlType::IU4_G64_SOA);
                 auto launch = [&](auto iu4_tag, auto bm_tag) {
+                    // Use kRpb=4 for T=2 as well so rows_tot=1280 launches 320 CTAs
+                    // instead of 160 CTAs (which left ~15% of 188 SMs idle).
+                    constexpr int kRpb = 4;
+                    const unsigned rows_tot = cfg.experts + cfg.latent;
+                    if constexpr (decltype(iu4_tag)::value && decltype(bm_tag)::value == 4) {
+                        if (use_iu4_retile(4, cfg.hidden)) {
+                            strix::core::iu4_retile::launch<4>(stream, pf.shortcut->p, cfg.hidden,
+                                {tg.dev->p, pf.moe_logits->p, cfg.experts},
+                                {store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent});
+                            return;
+                        }
+                    }
                     const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(T, cfg.hidden) : 0U;
                     if constexpr (decltype(iu4_tag)::value)
-                        ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 8, decltype(bm_tag)::value>, h2_smem);
-                    matmat_soa_pair_cuda_kernel<decltype(iu4_tag)::value, 8, decltype(bm_tag)::value><<<(cfg.experts + cfg.latent + 7) / 8, 256, h2_smem, stream>>>(
+                        ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, kRpb, decltype(bm_tag)::value>, h2_smem);
+                    matmat_soa_pair_cuda_kernel<decltype(iu4_tag)::value, kRpb, decltype(bm_tag)::value><<<(rows_tot + kRpb - 1U) / kRpb, 32U * kRpb, h2_smem, stream>>>(
                         tg.dev->p, pf.moe_logits->p, cfg.experts,
                         store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
                         pf.shortcut->p, cfg.hidden);
@@ -12720,7 +16054,11 @@ struct NanoRunner {
                 }
             } else
 #else
-            if (tg.dtype == GgmlType::IU4_G64_SOA) {
+            if (tg.dtype == GgmlType::IU4_G64_SOA && T == 4 && use_iu4_retile(T, cfg.hidden)) {
+                strix::core::iu4_retile::launch<4>(stream, pf.shortcut->p, cfg.hidden,
+                    {tg.dev->p, pf.moe_logits->p, cfg.experts},
+                    {store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent});
+            } else if (tg.dtype == GgmlType::IU4_G64_SOA) {
                 auto launch = [&](auto bm_tag) {
                     matmat_iu4_g64_soa_pair_hip_kernel<8, decltype(bm_tag)::value><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
                         tg.dev->p, pf.moe_logits->p, cfg.experts,
@@ -12729,41 +16067,65 @@ struct NanoRunner {
                 };
                 if (T == 2) launch(std::integral_constant<int, 2>{});
                 else if (T == 3) launch(std::integral_constant<int, 3>{});
-                else launch(std::integral_constant<int, 4>{});
+                else if (T == 4) launch(std::integral_constant<int, 4>{});
+                else launch(std::integral_constant<int, 8>{});
             } else
 #endif
-            matmat_bf16_pair_small_kernel<8, 4><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
-                reinterpret_cast<const std::uint16_t *>(tg.dev->p),
-                pf.moe_logits->p, cfg.experts,
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
-                pf.moe_z->p, cfg.latent, pf.shortcut->p, T, cfg.hidden);
+            if (T > 4U) {
+                matmat_bf16_pair_small_kernel<8, 8><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
+                    reinterpret_cast<const std::uint16_t *>(tg.dev->p),
+                    pf.moe_logits->p, cfg.experts,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
+                    pf.moe_z->p, cfg.latent, pf.shortcut->p, T, cfg.hidden);
+            } else {
+                matmat_bf16_pair_small_kernel<8, 4><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
+                    reinterpret_cast<const std::uint16_t *>(tg.dev->p),
+                    pf.moe_logits->p, cfg.experts,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
+                    pf.moe_z->p, cfg.latent, pf.shortcut->p, T, cfg.hidden);
+            }
             prof_dec_mark(&dec_prof.moe_gate_ms);
 #ifndef __HIPCC__
             if (cfg.experts <= 512U && T * cfg.top_k <= 64U) {
-                route_dedup_fast_batch_kernel<<<1, 32U * 4U, 0, stream>>>(
+                route_dedup_fast_batch_kernel<kScoreBias><<<1, 32U * T, 0, stream>>>(
                     pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, T,
                     pf.moe_ids->p, pf.moe_weights->p,
                     pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
             } else if (cfg.experts <= 512U && T == 8U && T * cfg.top_k <= 128U) {
-                route_dedup_fast_batch128_kernel<<<1, 32U * 8U, 0, stream>>>(
+                route_dedup_fast_batch128_kernel<kScoreBias><<<1, 32U * 8U, 0, stream>>>(
                     pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, T,
                     pf.moe_ids->p, pf.moe_weights->p,
                     pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
             } else
 #endif
-            route_fast_batch_kernel<<<T, 32, 0, stream>>>(
-                pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
-                pf.moe_weights->p);
+            launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
+                         pf.moe_ids->p, pf.moe_weights->p);
             prof_dec_mark(&dec_prof.moe_topk_ms);
         } else {
             bool sc_cast = false;
+#ifdef __HIPCC__
+            const _Float16 *sc_x16 = (T > 8U && pf.hip_shortcut_x16 && pf.hip_shortcut_x16_t == T &&
+                                      pf.hip_shortcut_x16->n >= size_t(T) * cfg.hidden)
+                                         ? pf.hip_shortcut_x16->p
+                                         : nullptr;
+            pf.hip_shortcut_x16_t = 0U;
+#endif
 #ifdef STRIX_NANO_HAS_BLAS
             if (T > 8) {
 #ifdef __HIPCC__
                 const size_t n = size_t(T) * cfg.hidden;
-                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
+                if (!sc_x16 && (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n))
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
-                flash_w4a16::enqueue_f32_to_x16(pf.shortcut->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+                // Match launch_matmat_from for both shortcut consumers. Keep scratch capacity
+                // unchanged for dispatches that also use this buffer for packed Q8.
+                const auto has_a4 = [&](const char *suffix, unsigned rows) {
+                    const auto it = store.a4_map.find(p + suffix);
+                    return it != store.a4_map.end() && it->second.in == cfg.hidden && it->second.n == rows;
+                };
+                if (!sc_x16 && !(dense_iu4a4_enabled() && T >= 16U &&
+                      has_a4("ffn_gate_inp.weight", cfg.experts) && has_a4("ffn_latent_down.weight", cfg.latent))) {
+                    flash_w4a16::enqueue_f32_to_x16(pf.shortcut->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+                }
                 static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
                 auto needs_bf16_moe = [&](const char *suffix, unsigned rows) {
                     if (force_dense_bf16 || T < 16U || (cfg.hidden % 128U) != 0U || rows < 16U) return true;
@@ -12786,7 +16148,7 @@ struct NanoRunner {
 #endif
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
             static const bool pf_pair = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_PF_PAIR") == nullptr);
-            const bool pair_fp8 = use_fp8_dense() && (T % 16U) == 0U &&
+            const bool pair_fp8 = use_fp8_dense() && T > 8U &&
                                   (moe_pair_dt == GgmlType::IU4_G64_SOA || moe_pair_dt == GgmlType::Q8_0_SOA);
             if (!pair_fp8 && pf_pair && T > 8 && (moe_pair_dt == GgmlType::IU4_G64_SOA || moe_pair_dt == GgmlType::Q8_0_SOA || moe_pair_dt == GgmlType::BF16)) {
                 const unsigned r0 = cfg.experts, r1 = cfg.latent, tot_r = r0 + r1;
@@ -12801,9 +16163,8 @@ struct NanoRunner {
                 cublas.gemm_bf16_f32(pf.w_bf16_tmp->p, pf.x_bf16->p, pf_y_cat->p, T, cfg.hidden, tot_r, stream);
                 split_pair_rows_kernel<<<T, 256, 0, stream>>>(pf_y_cat->p, pf.moe_logits->p, r0, pf.moe_z->p, r1);
                 pf_prof.moe_gate_gemm_ms += prof_mark();
-                route_fast_batch_kernel<<<T, 32, 0, stream>>>(
-                    pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
-                    pf.moe_weights->p);
+                launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
+                             pf.moe_ids->p, pf.moe_weights->p);
                 pf_prof.moe_topk_ms += prof_mark();
                 pf_prof.moe_route_ms = pf_prof.moe_gate_gemm_ms + pf_prof.moe_topk_ms + pf_prof.moe_lat_down_ms;
             } else
@@ -12820,14 +16181,26 @@ struct NanoRunner {
             launch_matmat(p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, T, cfg.hidden, cfg.experts, -1.f, false, a4_moe_reuse);
 #else
             const bool sc_reuse = sc_cast;
-            launch_matmat(p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, T, cfg.hidden, cfg.experts, -1.f, sc_cast, a4_moe_reuse);
+            launch_matmat(p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, T, cfg.hidden, cfg.experts, -1.f, sc_cast, a4_moe_reuse, false, sc_x16);
 #endif
             pf_prof.moe_gate_gemm_ms += prof_mark();
-            route_fast_batch_kernel<<<T, 32, 0, stream>>>(
-                pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
-                pf.moe_weights->p);
+#ifndef __HIPCC__
+            if (dedup_t5_to_7) {
+                // The two-word mask builder needs 256 threads even with fewer than eight active warps.
+                route_dedup_fast_batch128_kernel<kScoreBias><<<1, 256, 0, stream>>>(
+                    pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, T,
+                    pf.moe_ids->p, pf.moe_weights->p,
+                    pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+            } else
+#endif
+            launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
+                         pf.moe_ids->p, pf.moe_weights->p);
             pf_prof.moe_topk_ms += prof_mark();
-            launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent, -1.f, sc_reuse, a4_moe_reuse);
+#ifdef __HIPCC__
+            launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent, -1.f, sc_reuse, a4_moe_reuse, true, sc_x16);
+#else
+            launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent, -1.f, sc_reuse, a4_moe_reuse, true);
+#endif
             pf_prof.moe_lat_down_ms += prof_mark();
             pf_prof.moe_route_ms = pf_prof.moe_gate_gemm_ms + pf_prof.moe_topk_ms + pf_prof.moe_lat_down_ms;
             }
@@ -12837,8 +16210,32 @@ struct NanoRunner {
 
         const auto &up_exps = store.req(p + "ffn_up_exps.weight");
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
+        if (!dn_exps.dev && (!dn_exps.pair_planes || multislot || multislot_verify2 ||
+            !(active_full_width() && has_full_width_weights()) || tp2_moe ||
+            up_exps.dtype != GgmlType::MXFP4 ||
+            !nano_w2_pair_sparse::verify_shape(T, cfg.top_k, cfg.experts, cfg.latent, mtp_drafter != nullptr)))
+            throw std::logic_error("pair-only W2 outside compact AR decode");
         constexpr unsigned INTER = 4096;
         bool shexp_done_pre_ep = false;
+#if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
+        if (T <= 8U && !shexp_done_pre_ep) {
+            const auto &su_t = store.req(p + "ffn_up_shexp.weight");
+            const auto &sd_t = store.req(p + "ffn_down_shexp.weight");
+            const bool shexp_custom =
+                (su_t.dtype == GgmlType::IU4_G64_SOA || su_t.dtype == GgmlType::Q8_0_SOA) &&
+                (sd_t.dtype == GgmlType::IU4_G64_SOA || sd_t.dtype == GgmlType::Q8_0_SOA);
+            if (shexp_custom) {
+                gpu::check(cudaEventRecord(cublas.moe_fork_ev, stream));
+                gpu::check(cudaStreamWaitEvent(cublas.moe_streams[0], cublas.moe_fork_ev, 0));
+                const cudaStream_t saved_s = stream;
+                stream = cublas.moe_streams[0];
+                launch_matmat(p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, T, cfg.hidden, local_shexp_inter, cfg.expert_clamp);
+                launch_matmat(p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, T, local_shexp_inter, cfg.hidden);
+                stream = saved_s;
+                shexp_async = true;
+            }
+        }
+#endif
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         auto run_shexp_local = [&]() {
             static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
@@ -12846,7 +16243,7 @@ struct NanoRunner {
             const auto &su_t = store.req(p + "ffn_up_shexp.weight");
             const auto &sd_t = store.req(p + "ffn_down_shexp.weight");
             const unsigned SINTER = local_shexp_inter;
-            if (!force_dense_bf16 && !use_dense_a4w4 && T >= 16U && (cfg.hidden % 128U) == 0U &&
+            if (!force_dense_bf16 && !use_dense_a4w4 && T >= 8U && (cfg.hidden % 128U) == 0U &&
                 (SINTER % 128U) == 0U &&
                 su_t.dtype == GgmlType::IU4_G64_SOA && sd_t.dtype == GgmlType::IU4_G64_SOA) {
                 const size_t x_need = size_t(T) * cfg.hidden;
@@ -12871,7 +16268,7 @@ struct NanoRunner {
                 flash_w4a16::RmIu4View v_sd{
                     sd_b, reinterpret_cast<const std::uint16_t *>(sd_b + (size_t(cfg.hidden) * SINTER) / 2U),
                     nullptr, pf.shexp_out->p, SINTER, cfg.hidden, cfg.hidden, T, cfg.hidden, 0U, 0U};
-                flash_w4a16::enqueue_rm_iu4_x16(v_sd, pf.hip_x16_act->p, stream, -1.0f);
+                enqueue_dense_x16(v_sd, pf.hip_x16_act->p, stream, -1.0f);
             } else {
                 launch_matmat(p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, T, cfg.hidden, SINTER, cfg.expert_clamp);
                 launch_matmat(p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, T, SINTER, cfg.hidden);
@@ -12879,8 +16276,24 @@ struct NanoRunner {
         };
 #endif
 
+#ifdef __HIPCC__
+        const bool hip_ms_moe_q8_1 = multislot && T > 8U && cfg.top_k <= 16U &&
+                                        (cfg.latent & 63U) == 0U && moe_q8_1_enabled();
+#endif
 #ifdef STRIX_NANO_HAS_BLAS
-        if (T > 8) {
+#ifndef __HIPCC__
+        const bool hip_ms_moe_q8_1 = false;
+#endif
+        const bool cuda_ms_dedup256 =
+#ifndef __HIPCC__
+            (multislot && T > 8U && cfg.top_k <= 16U && cfg.experts <= 512U &&
+             store.req(p + "ffn_up_exps.weight").dtype == GgmlType::MXFP4_SOA &&
+             store.req(p + "ffn_down_exps.weight").dtype == GgmlType::MXFP4_SOA &&
+             cfg.latent == 768U);
+#else
+            false;
+#endif
+        if (T > 8 && !hip_ms_moe_q8_1 && !cuda_ms_dedup256) {
             const unsigned total_slots = T * cfg.top_k;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
             if (!local_full_width && ep_world > 1U) {
@@ -12899,7 +16312,7 @@ struct NanoRunner {
                         pf.sorted_orig_slot->p, pf.orig_to_sorted->p, total_slots);
                 } else {
                     ep_remap_ids_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
-                        pf.moe_ids->p, pf.ep_local_ids->p, total_slots, ep_exp_start, ep_exp_count);
+                        pf.moe_ids->p, pf.ep_local_ids->p, total_slots, ep_exp_start, ep_exp_count, ep_route_filter);
                     gpu::check(STRIX_GN_API(MemsetAsync)(pf.counts->p, 0, ep_exp_count * sizeof(unsigned), stream));
                     gpu::check(STRIX_GN_API(MemsetAsync)(pf.orig_to_sorted->p, 0xFF, total_slots * sizeof(unsigned), stream));
                     gpu::check(STRIX_GN_API(MemsetAsync)(pf.sorted_tok->p, 0, total_slots * sizeof(unsigned), stream));
@@ -12925,7 +16338,7 @@ struct NanoRunner {
                     nano_hip_pf::launch_moe_b17_w4a16_wmma_up(
                         up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
                         pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p,
-                        moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream);
+                        moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream, pf.var16);
                     if (mixer_split && *mixer_split) {
                         while (mixer_split->has_more()) (void)mixer_split->advance();
                         mixer_split->finish();
@@ -12944,8 +16357,8 @@ struct NanoRunner {
                         ep2_exchange_i8_prefill(pf.shexp_out->p, n_ep_h, shexp_tag, bytes_lat);
                     }
                     nano_hip_pf::launch_moe_b17_w4a16_wmma_down(
-                        dn_exps.dev->p, pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                        moe_exp_n, total_slots, cfg.latent, moe_inter_n, stream);
+                        dn_exps.original_down(), pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
+                        moe_exp_n, total_slots, cfg.latent, moe_inter_n, stream, pf.var16);
                     if (shexp_split && shexp_split.has_more()) (void)shexp_split.advance();
                     pf_prof.moe_gemm_ms += prof_mark();
                     moe_combine_partial_batch_kernel<<<T, 256, 0, stream>>>(
@@ -12963,16 +16376,16 @@ struct NanoRunner {
                         nano_hip_pf::launch_moe_b17_w4a16_wmma_up(
                             up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
                             pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p,
-                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream);
+                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream, pf.var16);
                         if (mixer_split->has_more()) (void)mixer_split->advance();
                         nano_hip_pf::launch_moe_b17_w4a16_wmma_down(
-                            dn_exps.dev->p, pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, stream);
+                            dn_exps.original_down(), pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
+                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, stream, pf.var16);
                     } else {
                         nano_hip_pf::launch_moe_b17_w4a16_wmma(
-                            up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
+                            up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
                             pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream);
+                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream, pf.var16);
                     }
                     pf_prof.moe_gemm_ms += prof_mark();
                     moe_combine_partial_batch_kernel<<<T, 256, 0, stream>>>(
@@ -13074,7 +16487,7 @@ struct NanoRunner {
                         up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p, z_codes, z_scales,
                         act_codes, act_scales, cfg.experts, cfg.latent, INTER, cfg.expert_clamp);
                     moe_mxfp4_soa_down_mxf8f6f4_kernel<8U><<<dim3(cfg.latent / 128U, max_tiles64), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.offsets->p, act_codes, act_scales,
+                        dn_exps.original_down(), pf.offsets->p, act_codes, act_scales,
                         pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                 } else {
                     if (up_exps.dtype == GgmlType::MXFP4_SOA) {
@@ -13088,19 +16501,18 @@ struct NanoRunner {
                     }
                     if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                         moe_mxfp4_soa_down_mxf8f6f4_kernel<4U><<<dim3(cfg.latent / 128U, max_tiles32), 128, 0, stream>>>(
-                            dn_exps.dev->p, pf.offsets->p, act_codes, act_scales,
+                            dn_exps.original_down(), pf.offsets->p, act_codes, act_scales,
                             pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                     } else {
                         moe_b17_down_mxf8f6f4_kernel<<<dim3(cfg.latent / 128U, max_tiles32), 128, 0, stream>>>(
-                            dn_exps.dev->p, pf.offsets->p, act_codes, act_scales,
+                            dn_exps.original_down(), pf.offsets->p, act_codes, act_scales,
                             pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                     }
                 }
                 pf_prof.moe_gemm_ms += prof_mark();
 
-                moe_combine_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                    pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p, store.f32(p + "ffn_routed_norm.weight"),
-                    pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+                launch_combine(T, stream, pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p,
+                               store.f32(p + "ffn_routed_norm.weight"), pf.moe_mixed->p);
                 const double ck_ms = prof_mark();
                 pf_prof.moe_comb_kern_ms += ck_ms;
                 pf_prof.moe_comb_ms += ck_ms;
@@ -13112,19 +16524,85 @@ struct NanoRunner {
                 prof_start();
                 if (up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA) {
                     nano_hip_pf::launch_moe_mxfp4_soa_w4a16_wmma(
-                        up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
+                        up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
                         pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
                         cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
+                } else if (pf.regw.counts && INTER % 256U == 0U && rw::admitted(cfg.experts, total_slots) &&
+                           up_exps.dtype == GgmlType::MXFP4 && dn_exps.dtype == GgmlType::MXFP4) {
+                    using Ops = nano_hip_pf::B17Ops;
+                    auto *z16 = pf.moe_z_bf16->p;
+                    auto *act16 = pf.moe_act_bf16->p;
+                    auto *out = reinterpret_cast<_Float16 *>(z16);
+                    const auto bases = reinterpret_cast<std::uintptr_t>(pf.moe_z->p) |
+                                       reinterpret_cast<std::uintptr_t>(out);
+                    if (cfg.latent == 768U && (bases & 127U) == 0U) {
+                        strix::hip::core::gather_f32_to_f16_768<<<total_slots, 64, 0, stream>>>(
+                            pf.moe_z->p, pf.sorted_tok->p, out);
+                    } else {
+                        nano_hip_pf::gather_f32_to_f16_kernel<<<total_slots, 128, 0, stream>>>(
+                            pf.moe_z->p, pf.sorted_tok->p, out, total_slots, cfg.latent);
+                    }
+                    gpu::check(hipGetLastError());
+                    const auto launch_up = moe_regw_fast_up16 && cfg.expert_clamp == 16.0f
+                        ? &rw::launch<true, strix::hip::core::b17::FastUp16Ops<Ops>>
+                        : &rw::launch<true, Ops>;
+                    gpu::check(launch_up(pf.regw, pf.offsets->p, up_exps.dev->p, z16, act16,
+                        cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream, gfx1151_wave32()));
+                    gpu::check(rw::launch<false, Ops>(pf.regw, nullptr, dn_exps.original_down(), act16,
+                        pf.moe_slots->p, cfg.experts, total_slots, INTER, cfg.latent, -1.f, stream, gfx1151_wave32()));
+                    if (moe_dump_layer >= 0 && l == unsigned(moe_dump_layer)) {
+                        hipStreamCaptureStatus capture{};
+                        gpu::check(hipStreamIsCapturing(stream, &capture));
+                        if (capture != hipStreamCaptureStatusNone)
+                            throw std::runtime_error("REGW layer dump requires uncaptured prefill");
+
+                        // Replay the same permutation. Down only reads act16, so both outputs
+                        // remain live before combine. Keep the production buffers intact.
+                        const size_t rows = total_slots;
+                        gpu::Buffer<std::uint16_t> ref_z(rows * cfg.latent), ref_act(rows * INTER);
+                        gpu::Buffer<float> ref_slots(rows * cfg.latent);
+                        nano_hip_pf::launch_moe_b17_w4a16_wmma(
+                            up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
+                            pf.moe_z->p, ref_z.p, ref_act.p, ref_slots.p, cfg.experts, total_slots,
+                            cfg.latent, INTER, cfg.expert_clamp, stream, pf.var16);
+                        gpu::check(hipStreamSynchronize(stream));
+                        const auto dump = [&](const char *stage, const auto &actual, const auto &ref) {
+                            const auto a = actual.get(ref.n);
+                            const auto b = ref.get();
+                            const auto diff = strix::core::compare_bytes(a.data(), b.data(), ref.n * sizeof(a[0]));
+                            std::fprintf(stderr, "nano-moe layer=%u T=%u slots=%u stage=%s "
+                                "REGW=%016llx B17=%016llx first_byte=%lld\n", l, T, total_slots, stage,
+                                static_cast<unsigned long long>(diff.left),
+                                static_cast<unsigned long long>(diff.right),
+                                diff.first == diff.size ? -1LL : static_cast<long long>(diff.first));
+                            if constexpr (sizeof(a[0]) == 2) {
+                                if (diff.first == diff.size) return;
+                                const size_t first = diff.first / sizeof(a[0]);
+                                size_t changed = 0, tiny = 0;
+                                for (size_t i = first; i < ref.n; ++i) {
+                                    if (a[i] == b[i]) continue;
+                                    ++changed;
+                                    if (((a[i] | b[i]) & 0x7c00U) == 0) ++tiny;
+                                }
+                                const size_t width = ref.n / rows;
+                                std::fprintf(stderr, "nano-moe stage=%s row=%zu col=%zu REGW=%04x B17=%04x "
+                                    "changed=%zu both_zero_or_subnormal=%zu\n", stage, first / width,
+                                    first % width, unsigned(a[first]), unsigned(b[first]), changed, tiny);
+                            }
+                        };
+                        dump("up.z16", *pf.moe_z_bf16, ref_z);
+                        dump("up.act16", *pf.moe_act_bf16, ref_act);
+                        dump("down.moe_slots", *pf.moe_slots, ref_slots);
+                    }
                 } else {
                     nano_hip_pf::launch_moe_b17_w4a16_wmma(
-                        up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
+                        up_exps.dev->p, dn_exps.original_down(), pf.offsets->p, pf.sorted_tok->p,
                         pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                        cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
+                        cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream, pf.var16);
                 }
                 pf_prof.moe_gemm_ms += prof_mark();
-                moe_combine_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                    pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p, store.f32(p + "ffn_routed_norm.weight"),
-                    pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+                launch_combine(T, stream, pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p,
+                               store.f32(p + "ffn_routed_norm.weight"), pf.moe_mixed->p);
                 const double ck_ms = prof_mark();
                 pf_prof.moe_comb_kern_ms += ck_ms;
                 pf_prof.moe_comb_ms += ck_ms;
@@ -13207,11 +16685,11 @@ struct NanoRunner {
 #ifndef __HIPCC__
                 if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                     dequant_mxfp4_soa_group_to_bf16_kernel<<<dim3((dn_blocks_per_exp + 7) / 8, gcnt), 256, 0, stream>>>(
-                        dn_exps.dev->p, pf.d_group_eids->p, pf.moe_w_bf16->p, cfg.experts, cfg.latent, INTER);
+                        dn_exps.original_down(), pf.d_group_eids->p, pf.moe_w_bf16->p, cfg.experts, cfg.latent, INTER);
                 } else
 #endif
                 dequant_b17_group_to_bf16_kernel<<<dim3((dn_blocks_per_exp + 7) / 8, gcnt), 256, 0, stream>>>(
-                    dn_exps.dev->p, pf.d_group_eids->p, pf.moe_w_bf16->p, cfg.latent, INTER);
+                    dn_exps.original_down(), pf.d_group_eids->p, pf.moe_w_bf16->p, cfg.latent, INTER);
                 pf_prof.moe_deq_ms += prof_mark();
                 cublas.moe_fork(stream);
                 for (unsigned gi = 0; gi < gcnt; ++gi) {
@@ -13226,9 +16704,8 @@ struct NanoRunner {
                 cublas.moe_join(stream);
                 pf_prof.moe_gemm_ms += prof_mark();
             }
-            moe_combine_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p, store.f32(p + "ffn_routed_norm.weight"),
-                pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+            launch_combine(T, stream, pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p,
+                           store.f32(p + "ffn_routed_norm.weight"), pf.moe_mixed->p);
             const double ck_ms = prof_mark();
             pf_prof.moe_comb_kern_ms += ck_ms;
             pf_prof.moe_comb_ms += ck_ms;
@@ -13241,35 +16718,49 @@ struct NanoRunner {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
             if (!local_full_width && ep_world > 1U) {
                 const unsigned MINTER = tp2_moe ? local_moe_inter : INTER;
-                const unsigned *ids_ptr = tp2_moe ? pf.moe_ids->p : pf.ep_local_ids->p;
+                const bool shared_b17 = shared_expert_view_active() && tp2_moe;
+                const unsigned *up_ids_ptr = (tp2_moe && !shared_b17) ? pf.moe_ids->p : pf.ep_local_ids->p;
+                const unsigned *combine_ids_ptr = shared_b17 ? pf.moe_ids->p : up_ids_ptr;
                 if (!tp2_moe) {
                     ep_remap_ids_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
-                        pf.moe_ids->p, pf.ep_local_ids->p, total_slots, ep_exp_start, ep_exp_count);
+                        pf.moe_ids->p, pf.ep_local_ids->p, total_slots, ep_exp_start, ep_exp_count, ep_route_filter);
+                } else if (shared_b17) {
+                    // Remap id -> 2 * id + ep_rank into pf.ep_local_ids before dedup (Up needs no kernel change).
+                    ep_remap_ids_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
+                        pf.moe_ids->p, pf.ep_local_ids->p, total_slots, 0U, 0U, false, 2U, ep_rank);
                 }
+                const Byte *dn_base = shared_b17 ? (dn_exps.original_down() + size_t(ep_rank) * 1088U)
+                                                 : dn_exps.original_down();
+                const unsigned dn_row_blocks = shared_b17 ? (INTER >> 5) : 0U;
                 if (T >= 2 && T <= 4 && total_slots <= 64U) {
-                    moe_dedup_slots_ep_kernel<<<1, 1, 0, stream>>>(
-                        ids_ptr, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                    moe_dedup_slots_ep_kernel<<<1, 64, 0, stream>>>(
+                        up_ids_ptr, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
                     moe_b17_up_compact_dedup_kernel<4, 4><<<dim3((MINTER + 3) / 4, total_slots), 128, 0, stream>>>(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_z->p, pf.moe_act->p, cfg.latent, MINTER, cfg.top_k, cfg.expert_clamp);
+                    if (shared_b17) {
+                        // Down indexes full-width experts by original id (with byte offset ep_rank * 1088 and pitch 128 blocks).
+                        moe_dedup_slots_ep_kernel<<<1, 64, 0, stream>>>(
+                            pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                    }
                     moe_b17_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                        pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent);
+                        dn_base, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent, dn_row_blocks);
                 } else if (tp2_moe) {
-                    moe_b17_up_compact_kernel<4><<<dim3((MINTER + 3) / 4, total_slots), 128, 0, stream>>>(
-                        up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.latent, MINTER, cfg.top_k,
+                    launch_b17_up_compact(stream, total_slots,
+                        up_exps.dev->p, up_ids_ptr, pf.moe_z->p, pf.moe_act->p, cfg.latent, MINTER, cfg.top_k,
                         cfg.expert_clamp);
-                    moe_b17_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent);
+                    launch_b17_down_compact(stream, total_slots,
+                        dn_base, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent, dn_row_blocks);
                 } else {
                     moe_b17_up_compact_ep_kernel<4><<<dim3((MINTER + 3) / 4, total_slots), 128, 0, stream>>>(
                         up_exps.dev->p, pf.ep_local_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.latent, MINTER, cfg.top_k,
                         cfg.expert_clamp);
                     moe_b17_down_compact_ep_kernel<4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.ep_local_ids->p, pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent);
+                        dn_exps.original_down(), pf.ep_local_ids->p, pf.moe_act->p, pf.moe_slots->p, MINTER, cfg.latent);
                 }
                 moe_combine_partial_batch_kernel<<<T, 256, 0, stream>>>(
-                    pf.moe_slots->p, nullptr, ids_ptr, pf.moe_weights->p,
+                    pf.moe_slots->p, nullptr, combine_ids_ptr, pf.moe_weights->p,
                     pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale);
                 const size_t n_ep = size_t(T) * cfg.latent;
                 if (tp2_shexp) {
@@ -13287,9 +16778,16 @@ struct NanoRunner {
             } else
 #endif
             {
+            const auto pair_down = [&](unsigned first, unsigned count) {
+                const bool ok = launch_pair_down(stream, dn_exps, T, cfg.experts, cfg.latent,
+                                        pf.moe_ids->p + first, count, pf.moe_act->p + size_t(first) * INTER,
+                                        pf.moe_slots->p + size_t(first) * cfg.latent);
+                if (!ok && !dn_exps.dev) throw std::logic_error("pair-only W2 dispatch rejected");
+                return ok;
+            };
 #ifdef __HIPCC__
             if (T >= 2 && T <= 4 && total_slots <= 64U) {
-                moe_dedup_slots_kernel<<<1, 1, 0, stream>>>(
+                moe_dedup_slots_kernel<<<1, 64, 0, stream>>>(
                     pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
                 if (up_exps.dtype == GgmlType::MXFP4_SOA) {
                     moe_mxfp4_soa_up_compact_dedup_kernel<4, 4><<<dim3((INTER + 3) / 4, total_slots), 128, 0, stream>>>(
@@ -13300,36 +16798,149 @@ struct NanoRunner {
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                 }
-                if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-                    moe_mxfp4_soa_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                        pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
-                } else {
-                    moe_b17_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                        pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                if (!pair_down(0, total_slots)) {
+                    if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+                        moe_mxfp4_soa_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
+                            dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                    } else {
+                        moe_b17_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
+                            dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                    }
                 }
-            } else if (multislot && T >= 2 && T <= 8 && total_slots <= 128U) {
-                const unsigned dedup_grid_y = (total_slots < 16U) ? total_slots : 16U;
-                strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
-                    pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
-                if (up_exps.dtype == GgmlType::MXFP4_SOA) {
-                    strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<4, 8><<<dim3((INTER + 3) / 4, dedup_grid_y), 128, 0, stream>>>(
-                        up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                        pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
+            } else if ((multislot && T >= 2U && T <= 8U && total_slots <= 128U) ||
+                       (!multislot && nano_launch::hip_single_dedup128(
+                           T, cfg.top_k, cfg.experts, q8_fast_capable, pf.cap, pf.moe_ids->n,
+                           pf.d_uniq_eid->n, pf.d_uniq_mask->n)) ||
+                       hip_ms_moe_q8_1) {
+                const bool use_moe_q8_1 = moe_q8_1_enabled();
+                if (use_moe_q8_1 &&
+                    (cfg.latent & 63U) == 0U && (INTER & 63U) == 0U) {
+                    namespace q8 = strix::moe_core::q8_1;
+                    const bool full_batch = T <= 64U && total_slots <= 640U;
+                    const unsigned capacity = full_batch ? T : 16U;
+                    const unsigned max_slots = capacity * cfg.top_k;
+                    const size_t qz_bytes = size_t(capacity) * cfg.latent;
+                    const size_t sz_bytes = size_t(capacity) * (cfg.latent >> 6) * sizeof(float);
+                    const size_t qact_bytes = size_t(max_slots) * INTER;
+                    const size_t sact_bytes = size_t(max_slots) * (INTER >> 6) * sizeof(float);
+                    const size_t need_bytes = std::max(qz_bytes + sz_bytes, qact_bytes + sact_bytes);
+                    if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                        pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
+                    }
+                    auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
+                    auto *sz_buf = reinterpret_cast<float *>(q_buf + qz_bytes);
+                    auto *sact_buf = reinterpret_cast<float *>(q_buf + qact_bytes);
+                    auto launch = [&](auto words, unsigned off, unsigned tc, auto wide_tile) {
+                        constexpr int MW = decltype(words)::value;
+                        constexpr int tile = decltype(wide_tile)::value ? 16 : q8::decode_tile_tokens<MW>;
+                        const unsigned slot_count = tc * cfg.top_k;
+                        const unsigned dedup_grid_y = std::min(slot_count, 16U);
+                        const unsigned *ids_p = pf.moe_ids->p + size_t(off) * cfg.top_k;
+                        const float *z_p = pf.moe_z->p + size_t(off) * cfg.latent;
+                        float *act_p = pf.moe_act->p + size_t(off) * cfg.top_k * INTER;
+                        float *slots_p = pf.moe_slots->p + size_t(off) * cfg.top_k * cfg.latent;
+                        // Select the mask producer and all consumers together, before chunking.
+                        const bool narrow = T <= 8U && total_slots <= 128U;
+                        // Both projections are multiples of 64, so every eight-row
+                        // block participates in the full-hit transpose barriers.
+                        static const bool enable_full16 = strix::envcfg::flag("STRIX_NANO_B17_FULLHIT16", false);
+                        const bool full16 = enable_full16 && MW == 4 && T == 16U && tc == 16U &&
+                            cfg.top_k > 0U && cfg.top_k <= 16U &&
+                            up_exps.dtype == GgmlType::MXFP4 && dn_exps.dtype == GgmlType::MXFP4;
+                        if (full16) {
+                            q8::launch_moe_dedup_slots256_q8_1<4, true>(
+                                ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p, stream);
+                        } else if (narrow) {
+                            strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
+                                ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                        } else {
+                            q8::launch_moe_dedup_slots256_q8_1<MW>(
+                                ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p, stream);
+                        }
+                        q8::launch_quantize_moe_act_q8_1_g64(
+                            z_p, q_buf, sz_buf, tc, cfg.latent, stream);
+                        if (up_exps.dtype == GgmlType::MXFP4_SOA) {
+                            const auto project = narrow
+                                ? q8::launch_moe_mxfp4_soa_up_dedup128_q8_1<16, nano_launch::dedup128_rows>
+                                : q8::launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal<8, tile, MW>;
+                            project(
+                                up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                                q_buf, sz_buf, act_p, cfg.experts, cfg.latent, INTER, cfg.top_k,
+                                cfg.expert_clamp, dedup_grid_y, stream);
+                        } else {
+                            const auto project = narrow
+                                ? q8::launch_moe_b17_up_dedup128_q8_1<16, nano_launch::dedup128_rows>
+                                : full16 ? q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, 16, 4, true>
+                                : q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, tile, MW>;
+                            project(
+                                up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                                q_buf, sz_buf, act_p, cfg.latent, INTER, cfg.top_k,
+                                cfg.expert_clamp, dedup_grid_y, stream, cfg.experts);
+                        }
+                        if (narrow && full_batch && !dn_exps.dev && dn_exps.dtype == GgmlType::MXFP4) {
+                            pair_down(0U, total_slots);
+                        } else {
+                            q8::launch_quantize_moe_act_q8_1_g64(
+                                act_p, q_buf, sact_buf, slot_count, INTER, stream);
+                            if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+                                const auto project = narrow
+                                    ? q8::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, nano_launch::dedup128_rows>
+                                    : q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, tile, MW>;
+                                project(
+                                    dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                                    q_buf, sact_buf, slots_p, cfg.experts, INTER, cfg.latent,
+                                    dedup_grid_y, stream);
+                            } else {
+                                const auto project = narrow
+                                    ? (dn_exps.dev ? q8::launch_moe_b17_down_dedup128_q8_1<16, nano_launch::dedup128_rows>
+                                                   : q8::launch_moe_b17_down_dedup128_q8_1<16, nano_launch::dedup128_rows, true>)
+                                    : full16 ? q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 16, 4, true>
+                                    : q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, tile, MW>;
+                                project(
+                                    nano_w2_pair_sparse::down_source(dn_exps, narrow), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                                    q_buf, sact_buf, slots_p, INTER, cfg.latent,
+                                    dedup_grid_y, stream, cfg.experts);
+                            }
+                        }
+                    };
+                    if (full_batch) {
+                        if (total_slots <= 256U) launch(std::integral_constant<int, 4>{}, 0U, T, std::false_type{});
+                        else if (total_slots <= 384U) {
+                            static const bool tile16 = strix::envcfg::flag("STRIX_NANO_MOE_MASK6_TILE16", false);
+                            if (tile16) launch(std::integral_constant<int, 6>{}, 0U, T, std::true_type{});
+                            else launch(std::integral_constant<int, 6>{}, 0U, T, std::false_type{});
+                        }
+                        else launch(std::integral_constant<int, 10>{}, 0U, T, std::false_type{});
+                    } else {
+                        for (unsigned off = 0U; off < T; off += 16U)
+                            launch(std::integral_constant<int, 4>{}, off, std::min(16U, T - off), std::false_type{});
+                    }
                 } else {
-                    strix::hip::core::nano_slot::moe_b17_up_compact_dedup128_kernel<4, 8><<<dim3((INTER + 3) / 4, dedup_grid_y), 128, 0, stream>>>(
-                        up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                        pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
-                }
-                if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-                    strix::hip::core::nano_slot::moe_mxfp4_soa_down_compact_dedup128_kernel<4, 8><<<dim3((cfg.latent + 3) / 4, dedup_grid_y), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                        pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
-                } else {
-                    strix::hip::core::nano_slot::moe_b17_down_compact_dedup128_kernel<4, 8><<<dim3((cfg.latent + 3) / 4, dedup_grid_y), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                        pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                    const unsigned dedup_grid_y = (total_slots < 16U) ? total_slots : 16U;
+                    strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
+                        pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                    if (up_exps.dtype == GgmlType::MXFP4_SOA) {
+                        strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
+                            up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
+                    } else {
+                        strix::hip::core::nano_slot::moe_b17_up_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
+                            up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
+                    }
+                    if (!pair_down(0, total_slots)) {
+                        if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+                            strix::hip::core::nano_slot::moe_mxfp4_soa_down_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((cfg.latent + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
+                                dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                                pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                        } else {
+                            strix::hip::core::nano_slot::moe_b17_down_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((cfg.latent + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
+                                dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                                pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                        }
+                    }
                 }
             } else {
                 if (up_exps.dtype == GgmlType::MXFP4_SOA) {
@@ -13337,16 +16948,18 @@ struct NanoRunner {
                         up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k,
                         cfg.expert_clamp);
                 } else {
-                    moe_b17_up_compact_kernel<4><<<dim3((INTER + 3) / 4, total_slots), 128, 0, stream>>>(
+                    launch_b17_up_compact(stream, total_slots,
                         up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k,
                         cfg.expert_clamp);
                 }
-                if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-                    moe_mxfp4_soa_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
-                } else {
-                    moe_b17_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                if (!pair_down(0, total_slots)) {
+                    if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+                        moe_mxfp4_soa_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
+                            dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                    } else {
+                        launch_b17_down_compact(stream, total_slots,
+                            dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                    }
                 }
             }
 #else
@@ -13356,32 +16969,111 @@ struct NanoRunner {
                                     (moe_pair_bf16 ||
                                      store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::IU4_G64_SOA ||
                                      store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::Q8_0_SOA));
-            const bool use_dedup128 = (T == 8U && total_slots <= 128U && cfg.experts <= 512U &&
+            const bool use_dedup128 = ((dedup_t5_to_7 || T == 8U) && total_slots <= 128U && cfg.experts <= 512U &&
                                        up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA &&
                                        cfg.latent == 768U && INTER == 4096U &&
                                        (moe_pair_bf16 ||
                                         store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::IU4_G64_SOA ||
                                         store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::Q8_0_SOA));
-            if (use_dedup) {
+            const bool use_dedup256 = (T > 8U && cfg.top_k <= 16U && cfg.experts <= 512U &&
+                                       up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA &&
+                                       cfg.latent == 768U && INTER == 4096U);
+            if (rot_lut_loaded && T <= 4U && l < rot_lut_layers.size() && rot_lut_layers[l].ready) {
+                namespace hrl = strix::cuda::core::hybrid_rot_lut;
+                const auto &rl = rot_lut_layers[l];
+                hrl::DecodeDp4aArgs<hrl::DirectSlot> up_args{};
+                up_args.arenas[0] = {rl.up_dev->p, rl.up_stride};
+                up_args.lookup = hrl::DirectSlot{cfg.experts};
+                up_args.fp32_x = pf.moe_z->p;
+                up_args.experts = pf.moe_ids->p;
+                up_args.out = pf.moe_act->p;
+                up_args.out_rows = INTER;
+                up_args.cols = cfg.latent;
+                up_args.lane_shift = 2U;
+                up_args.n_tokens = T;
+                gpu::check(hrl::launch_decode_dp4a<275U, RotLutLinearEpilogue, hrl::DirectSlot, 4U, true>(
+                    up_args, total_slots, stream));
+                prof_dec_mark(&dec_prof.moe_b17_up_ms);
+                hrl::DecodeDp4aArgs<hrl::DirectSlot> dn_args{};
+                dn_args.arenas[0] = {rl.dn_dev->p, rl.dn_stride};
+                dn_args.lookup = hrl::DirectSlot{cfg.experts};
+                dn_args.fp32_x = pf.moe_act->p;
+                dn_args.experts = pf.moe_ids->p;
+                dn_args.out = pf.moe_slots->p;
+                dn_args.out_rows = cfg.latent;
+                dn_args.cols = INTER;
+                dn_args.lane_shift = 2U;
+                dn_args.n_tokens = T;
+                gpu::check(hrl::launch_decode_dp4a<275U, RotLutLinearEpilogue, hrl::DirectSlot, 4U, true>(
+                    dn_args, total_slots, stream));
+                prof_dec_mark(&dec_prof.moe_b17_dn_ms);
+            } else if (use_dedup) {
                 moe_mxfp4_soa_up_sub4_dedup_ih2_kernel<64, 4><<<dim3((INTER + 63) / 64, total_slots), 256, 0, stream>>>(
                     up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                     pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                 prof_dec_mark(&dec_prof.moe_b17_up_ms);
-                moe_mxfp4_soa_down_sub16_dedup_ih2_kernel<16, 4><<<dim3((cfg.latent + 15) / 16, total_slots), 256, 0, stream>>>(
-                    dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                    pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                if (!pair_down(0, total_slots)) {
+                    moe_mxfp4_soa_down_sub16_dedup_ih2_kernel<16, 4><<<dim3((cfg.latent + 15) / 16, total_slots), 256, 0, stream>>>(
+                        dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                }
                 prof_dec_mark(&dec_prof.moe_b17_dn_ms);
             } else if (use_dedup128) {
                 moe_mxfp4_soa_up_sub4_dedup128_ih2_kernel<64, 8><<<dim3((INTER + 63) / 64, total_slots), 256, 0, stream>>>(
                     up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                     pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                 prof_dec_mark(&dec_prof.moe_b17_up_ms);
+                if (env_w2_sparsity_stats_enabled() && d_w2_stats) {
+                    moe_w2_sparsity_stats_kernel<<<total_slots, 256, 0, stream>>>(
+                        pf.moe_act->p, INTER, d_w2_stats->p);
+                    moe_w2_dedup128_sparsity_stats_kernel<<<total_slots, 256, 0, stream>>>(
+                        pf.d_uniq_mask->p, pf.d_uniq_count->p, pf.moe_act->p, INTER, d_w2_stats->p);
+                }
                 const unsigned dn_smem = 8U * 128U * 17U * unsigned(sizeof(__half2));
-                ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, dn_smem);
-                moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8><<<dim3((cfg.latent + 63) / 64, total_slots), 1024, dn_smem, stream>>>(
-                    dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                    pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                if (!pair_down(0, total_slots)) {
+                    if (env_w2_skip_zero_enabled()) {
+                        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_skip_kernel<64, 8>, dn_smem);
+                        moe_mxfp4_soa_down_sub16_dedup128_ih2_skip_kernel<64, 8><<<dim3((cfg.latent + 63) / 64, total_slots), 1024, dn_smem, stream>>>(
+                            dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                    } else {
+                        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, dn_smem);
+                        moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8><<<dim3((cfg.latent + 63) / 64, total_slots), 1024, dn_smem, stream>>>(
+                            dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                    }
+                }
                 prof_dec_mark(&dec_prof.moe_b17_dn_ms);
+            } else if (use_dedup256) {
+                const unsigned dn_smem = 8U * 128U * 17U * unsigned(sizeof(__half2));
+                const auto launch = [&](auto width, unsigned off, unsigned tc) {
+                    constexpr int words = decltype(width)::value;
+                    ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8, words>, dn_smem);
+                    const unsigned cs = tc * cfg.top_k;
+                    moe_build_uniq_kernel<words><<<1, 256, 0, stream>>>(
+                        pf.moe_ids->p + size_t(off) * cfg.top_k, cs,
+                        pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                    moe_mxfp4_soa_up_sub4_dedup256_ih2_kernel<64, 8, words><<<dim3((INTER + 63) / 64, cs), 256, 0, stream>>>(
+                        up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_z->p + size_t(off) * cfg.latent, pf.moe_act->p + size_t(off) * cfg.top_k * INTER,
+                        cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
+                    prof_dec_mark(&dec_prof.moe_b17_up_ms);
+                    if (!pair_down(off * cfg.top_k, cs)) {
+                        moe_mxfp4_soa_down_sub16_dedup256_ih2_kernel<64, 8, words><<<dim3((cfg.latent + 63) / 64, cs), 1024, dn_smem, stream>>>(
+                            dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            pf.moe_act->p + size_t(off) * cfg.top_k * INTER, pf.moe_slots->p + size_t(off) * cfg.top_k * cfg.latent,
+                            cfg.experts, INTER, cfg.latent);
+                    }
+                    prof_dec_mark(&dec_prof.moe_b17_dn_ms);
+                };
+                if (cfg.top_k <= 10U && total_slots <= 640U) {
+                    if (total_slots <= 256U) launch(std::integral_constant<int, 4>{}, 0U, T);
+                    else if (total_slots <= 384U) launch(std::integral_constant<int, 6>{}, 0U, T);
+                    else launch(std::integral_constant<int, 10>{}, 0U, T);
+                } else {
+                    for (unsigned off = 0U; off < T; off += 16U)
+                        launch(std::integral_constant<int, 4>{}, off, std::min(16U, T - off));
+                }
             } else {
                 if (up_exps.dtype == GgmlType::MXFP4_SOA && cfg.latent == 768U) {
                     moe_mxfp4_soa_up_sub4_ih2_kernel<64><<<dim3((INTER + 63) / 64, total_slots), 256, 0, stream>>>(
@@ -13397,22 +17089,32 @@ struct NanoRunner {
                         (T > 1) ? cfg.top_k : 0U);
                 }
                 prof_dec_mark(&dec_prof.moe_b17_up_ms);
-                if (dn_exps.dtype == GgmlType::MXFP4_SOA && INTER == 4096U) {
-                    moe_mxfp4_soa_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, total_slots), 256, 0, stream>>>(
-                        dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
-                } else if (INTER == 4096U) {
-                    moe_b17_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, total_slots), 256, 0, stream>>>(
-                        dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
-                } else {
-                    moe_b17_down_fast_kernel<8><<<dim3((cfg.latent + 7) / 8, total_slots), 256, 0, stream>>>(
-                        dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                if (!pair_down(0, total_slots)) {
+                    if (dn_exps.dtype == GgmlType::MXFP4_SOA && INTER == 4096U) {
+                        if (env_w2_sparsity_stats_enabled() && d_w2_stats) {
+                            moe_w2_sparsity_stats_kernel<<<total_slots, 256, 0, stream>>>(
+                                pf.moe_act->p, INTER, d_w2_stats->p);
+                        }
+                        if (env_w2_skip_zero_enabled()) {
+                            moe_mxfp4_soa_down_sub16_ih2_skip_kernel<16><<<dim3((cfg.latent + 15) / 16, total_slots), 256, 0, stream>>>(
+                                dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                        } else {
+                            moe_mxfp4_soa_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, total_slots), 256, 0, stream>>>(
+                                dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                        }
+                    } else if (INTER == 4096U) {
+                        moe_b17_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, total_slots), 256, 0, stream>>>(
+                            dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                    } else {
+                        moe_b17_down_fast_kernel<8><<<dim3((cfg.latent + 7) / 8, total_slots), 256, 0, stream>>>(
+                            dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                    }
                 }
                 prof_dec_mark(&dec_prof.moe_b17_dn_ms);
             }
 #endif
-            moe_combine_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                pf.moe_slots->p, nullptr, pf.moe_weights->p, store.f32(p + "ffn_routed_norm.weight"),
-                pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+            launch_combine(T, stream, pf.moe_slots->p, nullptr, pf.moe_weights->p,
+                           store.f32(p + "ffn_routed_norm.weight"), pf.moe_mixed->p);
             prof_dec_mark(&dec_prof.moe_comb_ms);
             }
             if (dec_prof_active) {
@@ -13421,17 +17123,34 @@ struct NanoRunner {
             }
         }
 
+        // Join before latent-up can reuse the shared FFN's verify_q8 scratch.
+        if (shexp_async) {
+#if defined(__HIPCC__) && defined(STRIX_NANO_HAS_BLAS)
+            const auto done = T == 4U ? cublas.moe_join_ev[0] : cublas.shexp_join;
+            gpu::check(hipStreamWaitEvent(stream, done, 0));
+#elif defined(STRIX_NANO_HAS_BLAS)
+            gpu::check(STRIX_GN_API(EventRecord)(cublas.moe_join_ev[0], cublas.moe_streams[0]));
+            gpu::check(STRIX_GN_API(StreamWaitEvent)(stream, cublas.moe_join_ev[0], 0));
+#endif
+        }
         prof_start();
         launch_matmat(p + "ffn_latent_up.weight", pf.moe_mixed->p, pf.moe_up->p, T, cfg.latent, cfg.hidden);
         prof_dec_mark(&dec_prof.moe_lat_up_ms);
-        if (!shexp_done_pre_ep) {
+        if (!shexp_async && !shexp_done_pre_ep) {
 #ifdef __HIPCC__
         static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
         static const bool use_dense_a4w4 = dense_iu4a4_enabled();
+        const bool use_t8_q8_1 = t8_q8_1_enabled();
         const auto &su_t = store.req(p + "ffn_up_shexp.weight");
         const auto &sd_t = store.req(p + "ffn_down_shexp.weight");
         const unsigned SINTER = local_shexp_inter;
-        if (!force_dense_bf16 && !use_dense_a4w4 && T >= 16U && (cfg.hidden % 128U) == 0U &&
+#ifdef STRIX_NANO_HAS_BLAS
+        if (shexp_q8 && su_t.dtype == GgmlType::IU4_G64_SOA && sd_t.dtype == GgmlType::IU4_G64_SOA) {
+            launch_shexp_q8(su_t, sd_t, stream);
+        } else
+#endif
+        if (!masked_decode_bm && !force_dense_bf16 && !use_dense_a4w4 && !(use_t8_q8_1 && (T == 8U || T == 16U)) &&
+            T >= 8U && (cfg.hidden % 128U) == 0U &&
             (SINTER % 128U) == 0U &&
             su_t.dtype == GgmlType::IU4_G64_SOA && sd_t.dtype == GgmlType::IU4_G64_SOA) {
             const size_t x_need = size_t(T) * cfg.hidden;
@@ -13451,7 +17170,7 @@ struct NanoRunner {
             flash_w4a16::RmIu4View v_sd{
                 sd_b, reinterpret_cast<const std::uint16_t *>(sd_b + (size_t(cfg.hidden) * SINTER) / 2U),
                 nullptr, pf.shexp_out->p, SINTER, cfg.hidden, cfg.hidden, T, cfg.hidden, 0U, 0U};
-            flash_w4a16::enqueue_rm_iu4_x16(v_sd, pf.hip_x16_act->p, stream, -1.0f);
+            enqueue_dense_x16(v_sd, pf.hip_x16_act->p, stream, -1.0f);
         } else
 #endif
         {
@@ -13460,16 +17179,7 @@ struct NanoRunner {
         }
         }
         prof_dec_mark(&dec_prof.moe_shexp_ms);
-        if (next_wr0 && next_gn0 && next_dst0) {
-            hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
-                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
-                pf.moe_up->p, pf.shexp_out->p, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
-                cfg.hidden, cfg.hc_count, cfg.rms_eps);
-        } else {
-            hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
-                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
-                pf.moe_up->p, pf.shexp_out->p, cfg.hidden, cfg.hc_count);
-        }
+        finish_moe(p, T, pf.moe_up->p, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1);
         pf_prof.moe_shexp_ms += prof_mark();
         prof_dec_mark(&dec_prof.hc_write_ms);
         if (dec_prof_active) {
@@ -13513,9 +17223,10 @@ struct NanoRunner {
         const bool a4_mtp_reuse = false;
 #endif
         launch_matmat_from(mtp_drafter->store, p + "attn_k.weight", pf.x->p, pf.attn_k->p, t_warm, H, cfg.head_dim, -1.f, false, a4_mtp_reuse);
-        launch_matmat_from(mtp_drafter->store, p + "attn_v.weight", pf.x->p, pf.attn_v->p, t_warm, H, cfg.head_dim, -1.f, x_cast, a4_mtp_reuse);
-        if (!skip_indexer) {
-            launch_matmat_from(mtp_drafter->store, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, t_warm, H, cfg.idx_dim, -1.f, x_cast, a4_mtp_reuse);
+        launch_matmat_from(mtp_drafter->store, p + "attn_v.weight", pf.x->p, pf.attn_v->p, t_warm, H, cfg.head_dim, -1.f, x_cast, a4_mtp_reuse, true);
+        const bool skip_draft_idx = skip_indexer || drafter_skip_indexer;
+        if (!skip_draft_idx) {
+            launch_matmat_from(mtp_drafter->store, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, t_warm, H, cfg.idx_dim, -1.f, x_cast, a4_mtp_reuse, true);
             layernorm_batch_kernel<<<t_warm, 256, 0, stream>>>(
                 pf.idx_k->p, pf.idx_k->p,
                 mtp_drafter->store.f32(p + "indexer.k_norm.weight"),
@@ -13523,42 +17234,241 @@ struct NanoRunner {
                 cfg.idx_dim, cfg.ln_eps);
         }
         auto &ac = *mtp_drafter->attn_cache;
-        attn_cache_append_batch_dev_kernel<<<t_warm, 96, 0, stream>>>(
+        attn_cache_append_batch_dev_kernel<<<t_warm, strix::attn::append_threads(skip_draft_idx ? 0U : ac.m), 0, stream>>>(
             ac.kv.p, ac.kv_scales.p, ac.index.p, ac.index_scales.p,
             pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_pos0, ac.d,
-            skip_indexer ? 0U : ac.m);
+            skip_draft_idx ? 0U : ac.m);
+    }
+
+    struct PackedScratch {
+        gpu::Buffer<strix::serve::PackedSegment> segments;
+        gpu::Buffer<strix::serve::TileEntry> tiles;
+        gpu::Buffer<float> hidden;
+
+        PackedScratch(unsigned lanes, unsigned rows, unsigned width)
+            : segments(lanes), tiles(rows), hidden(size_t(lanes) * width) {}
+    };
+    std::unique_ptr<PackedScratch> packed_scratch;
+
+    void forward_packed_prefill(const strix::serve::PackedSegments &pack,
+                                std::vector<unsigned> &ids, std::vector<unsigned> &positions) {
+        pack.validate(std::min(prefill_chunk, pf.cap), capacity);
+        std::vector<unsigned> finals;
+        for (const auto &seg : pack.segments) {
+            if (seg.lane >= concurrency || positions.at(seg.lane) != seg.start_pos || seg.lane >= ids.size())
+                throw std::invalid_argument("packed prefill lane or continuation mismatch");
+            if (seg.final) finals.push_back(seg.lane);
+        }
+        if (finals.size() > argmax_batch_cap) throw std::invalid_argument("packed head capacity exceeded");
+
+        // A nonempty tile consumes at least one row, even with one-token lanes.
+        if (!packed_scratch || packed_scratch->segments.n < concurrency ||
+            packed_scratch->tiles.n < pack.tiles.size())
+            packed_scratch = std::make_unique<PackedScratch>(concurrency, pf.cap, cfg.hidden);
+        auto &[segments, tiles, hidden] = *packed_scratch;
+        auto upload = [&](auto *dst, const auto &src) {
+            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, src.data(), src.size() * sizeof(*dst),
+                                                STRIX_GN_API(MemcpyHostToDevice), stream));
+        };
+        upload(segments.p, pack.segments);
+        upload(tiles.p, pack.tiles);
+        upload(pf.d_tok_ids->p, pack.tokens);
+        for (const auto &seg : pack.segments) {
+            if (!seg.first) continue;
+            for (const auto &[l, st] : gdp_state) {
+                auto clear = [&](float *ptr, size_t stride) {
+                    gpu::check(STRIX_GN_API(MemsetAsync)(ptr + size_t(seg.lane) * stride, 0,
+                                                        stride * sizeof(float), stream));
+                };
+                clear(gdp_mem_slots.at(l)->p, st->memory.n);
+                clear(gdp_hist_slots.at(l)->p, st->history.n);
+            }
+        }
+        const PackedPass pass{pack, segments.p, tiles.p};
+        forward_batch_device_impl(unsigned(pack.tokens.size()), d_pos.p, false, false, false, nullptr, &pass);
+
+        size_t row = 0;
+        for (const auto &seg : pack.segments) {
+            if (!seg.final) continue;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(hidden.p + row++ * cfg.hidden,
+                pf.h_all->p + size_t(seg.last_row()) * cfg.hidden, cfg.hidden * sizeof(float),
+                STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        }
+        std::vector<unsigned> top(finals.size());
+        unsigned bad = 0;
+        if (!top.empty()) {
+            argmax_batch_device(hidden.p, unsigned(top.size()));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(top.data(), d_batch_best_id.p, top.size() * sizeof(unsigned),
+                                                STRIX_GN_API(MemcpyDeviceToHost), stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, bad_flag.p, sizeof(unsigned),
+                                                STRIX_GN_API(MemcpyDeviceToHost), stream));
+        }
+        gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+        if (bad) throw std::runtime_error("non-finite logits on packed prefill");
+        for (size_t i = 0; i < finals.size(); ++i) ids[finals[i]] = top[i];
+        for (const auto &seg : pack.segments) positions[seg.lane] = seg.start_pos + seg.rows;
+    }
+
+    enum class LastLayerMode : unsigned char { full, tail_only, skip_tail };
+    static constexpr unsigned kLastLayerTailRows = 128U;
+
+    [[nodiscard]] bool can_slice_last_layer(unsigned l, unsigned T, bool save_gdp_snaps,
+                                            bool multislot, bool multislot_verify2,
+                                            bool local_full_width, const PackedPass *pack,
+                                            bool untapped) const noexcept {
+#ifndef __HIPCC__
+        (void)l; (void)T; (void)save_gdp_snaps; (void)multislot; (void)multislot_verify2;
+        (void)local_full_width; (void)pack; (void)untapped;
+        return false;
+#else
+        if (l + 1U != cfg.n_layers || T == 0U || save_gdp_snaps || multislot || multislot_verify2 ||
+            pack || !untapped || mtp_drafter != nullptr || eagle != nullptr)
+            return false;
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const bool has_dense_ffn = store.map.count(p + "ffn_up.weight") != 0;
+        const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
+        const bool has_attn_or_gdp = (gdp_state.count(l) != 0) || (attn_cache.count(l) != 0);
+        if (!has_dense_ffn || has_moe || !has_attn_or_gdp) return false;
+#ifdef STRIX_ROW_EP2
+        if (!local_full_width && (tp2_dense || tp2_attn || tp2_gdp)) return false;
+#else
+        (void)local_full_width;
+#endif
+        return true;
+#endif
     }
 
     // Graph-safe batched forward using device pointer d_pos0 and token IDs already in pf.d_tok_ids->p.
-    void forward_batch_device(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps) {
-        forward_batch_device_impl(T, d_pos0, save_gdp_snaps, false, false);
+    void forward_batch_device(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
+                              const unsigned *prefill_pos = nullptr,
+                              LastLayerMode last_layer_mode = LastLayerMode::full) {
+        forward_batch_device_impl(T, d_pos0, save_gdp_snaps, false, false, nullptr, nullptr, prefill_pos, last_layer_mode);
     }
 
-    void forward_multislot_device(unsigned C, const unsigned *d_pos_per_slot) {
-        forward_batch_device_impl(C, d_pos_per_slot, false, true, false);
+    struct PrefillPromptOptions {
+        bool warm_mtp = false;
+        bool mtp_pre_norm = false;
+        bool mtp_h_first = false;
+        bool apply_overrides = false;
+        bool tail_only_last = false;
+        bool use_eagle_last = false;
+        std::function<bool()> cancel = {};
+        std::function<void(std::size_t off, unsigned t, double chunk_ms)> on_chunk = {};
+    };
+
+    struct PrefillPromptResult {
+        unsigned pos = 0U;
+        bool cancelled = false;
+    };
+
+    // Shared non-ring chunked prefill loop for CLI and HTTP server so upload,
+    // position tracking, DSA prefill_pos forwarding, and MTP warm-up cannot drift.
+    template <typename Token>
+    PrefillPromptResult prefill_prompt(const Token *tokens, std::size_t count, unsigned chunk,
+                                       const PrefillPromptOptions &opts) {
+        static_assert(sizeof(Token) == sizeof(unsigned), "prefill_prompt expects 32-bit token IDs");
+        struct OverrideGuard {
+            bool &flag;
+            bool active;
+            ~OverrideGuard() { if (active) flag = false; }
+        };
+        PrefillPromptResult res{};  // res.pos outlives the per-chunk async H2D copy (same role as ring_pos0).
+        const unsigned eff_chunk = std::max(1U, chunk);
+        for (std::size_t off = 0; off < count; off += eff_chunk) {
+            if (opts.cancel && opts.cancel()) {
+                res.cancelled = true;
+                return res;
+            }
+            const unsigned t = static_cast<unsigned>(std::min<std::size_t>(eff_chunk, count - off));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(pf.d_tok_ids->p, tokens + off,
+                                                 t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
+                                                 stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(d_pos.p, &res.pos, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyHostToDevice), stream));
+            const auto t0 = opts.on_chunk ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
+            {
+                OverrideGuard ov_guard{override_active, opts.apply_overrides};
+                if (opts.apply_overrides) {
+                    override_active = !embed_overrides.empty();
+                    active_override_pos0 = res.pos;
+                }
+                const bool is_last = (off + t == count);
+                if (opts.use_eagle_last && is_last) {
+                    forward_eagle(t, d_pos.p, false, &res.pos);
+                } else {
+                    const LastLayerMode llm = opts.tail_only_last
+                        ? (is_last ? LastLayerMode::tail_only : LastLayerMode::skip_tail)
+                        : LastLayerMode::full;
+                    forward_batch_device(t, d_pos.p, false, &res.pos, llm);
+                }
+            }
+            if (opts.on_chunk) {
+                gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                opts.on_chunk(off, t, ms);
+            }
+            if (opts.warm_mtp) warm_mtp_chunk(res.pos, t, opts.mtp_pre_norm, opts.mtp_h_first);
+            res.pos += t;
+        }
+        return res;
     }
-#ifndef __HIPCC__
-    void forward_multislot_verify2_device(unsigned C, const unsigned *d_pos_per_slot) {
-        forward_batch_device_impl(C * 2U, d_pos_per_slot, false, true, true);
-    }
+
+    void forward_multislot_impl(unsigned C, const unsigned *d_pos_per_slot, bool verify2) {
+#ifdef __HIPCC__
+        struct ResetWidth {
+            unsigned &bm;
+            bool &t16;
+            ~ResetWidth() { bm = 0U; t16 = false; }
+        } reset{masked_decode_bm, dense_t16_decode};
+        // Only eight slots fill a single T16 verify tile. Keep masked decode AR-only.
+        dense_t16_decode = strix::nemochonk::nano_launch::dense_t16_multislot(C, verify2);
+        masked_decode_bm = !verify2 && t8_q8_1_enabled() ? masked_width(C) : 0U;
 #endif
+        forward_batch_device_impl(verify2 ? C * 2U : C, d_pos_per_slot, false, true, verify2);
+    }
+    void forward_multislot_device(unsigned C, const unsigned *d_pos_per_slot) {
+        forward_multislot_impl(C, d_pos_per_slot, false);
+    }
+    void forward_multislot_verify2_device(unsigned C, const unsigned *d_pos_per_slot) {
+        forward_multislot_impl(C, d_pos_per_slot, true);
+    }
 
     void embed_batch_device(unsigned T) {
         const auto &emb = store.req("token_embd.weight");
         embed_replicate_batch_kernel<<<T, 256, 0, stream>>>(
             reinterpret_cast<const std::uint16_t *>(emb.dev->p), pf.d_tok_ids->p, pf.lanes->p, T, cfg.hidden,
             cfg.hc_count);
+        if (override_active && !embed_overrides.empty()) {
+            const unsigned chunk_start = active_override_pos0;
+            const unsigned chunk_end = chunk_start + T;
+            for (const auto &ov : embed_overrides) {
+                const unsigned ov_start = ov.prompt_pos;
+                const unsigned ov_end = ov.prompt_pos + ov.count;
+                const unsigned lo = std::max(ov_start, chunk_start);
+                const unsigned hi = std::min(ov_end, chunk_end);
+                if (lo >= hi || !ov.d_bf16_rows) continue;
+                const unsigned local_pos = lo - chunk_start;
+                const unsigned src_row = lo - ov_start;
+                const unsigned n_rows = hi - lo;
+                embed_replicate_batch_kernel<<<n_rows, 256, 0, stream>>>(
+                    ov.d_bf16_rows + size_t(src_row) * cfg.hidden,
+                    nullptr, pf.lanes->p, n_rows, cfg.hidden, cfg.hc_count, local_pos);
+            }
+        }
         prof_dec_mark(&dec_prof.embed_ms);
     }
 
-    void head_norm_batch_device(unsigned T) {
+    void head_norm_batch_device(unsigned T, size_t lane_row_off = 0U) {
         prof_start();
+        const float *lanes_p = pf.lanes->p + lane_row_off * cfg.hc_count * cfg.hidden;
         if (mtp_drafter) {
             hc_read_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T), 256, 0, stream>>>(
-                pf.lanes->p, store.f32("hc_head_read.weight"), pf.h_raw_all->p, cfg.hidden, cfg.hc_count);
+                lanes_p, store.f32("hc_head_read.weight"), pf.h_raw_all->p, cfg.hidden, cfg.hc_count);
         }
         hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-            pf.lanes->p, store.f32("hc_head_read.weight"), store.f32("output_norm.weight"), pf.h_all->p,
+            lanes_p, store.f32("hc_head_read.weight"), store.f32("output_norm.weight"), pf.h_all->p,
             cfg.hidden, cfg.hc_count, cfg.rms_eps);
         gpu::check(STRIX_GN_API(MemcpyAsync)(x_buf.p, pf.h_all->p + size_t(T - 1) * cfg.hidden,
                                              cfg.hidden * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice),
@@ -13567,12 +17477,114 @@ struct NanoRunner {
         prof_dec_mark(&dec_prof.head_norm_ms);
     }
 
+    using Overlap = shortcut::ShortcutOverlapRunner;
+    std::unique_ptr<Overlap> shortcut_runner;
+
+    // Only the ordinary eager decode entry points call this. Probe once after
+    // prefill, when the final mixer allocations are known and capture is off.
+    void forward_eager_decode() {
+        if (!shortcut_runner) return forward_batch_device(1, d_pos.p, false);
+        if (!shortcut_runner->ready()) {
+            exec::ShortcutScratch staging{pf.x_bf16->p, pf.x_bf16->n * sizeof(std::uint16_t)};
+#ifdef __HIPCC__
+            if (pf.hip_x16_tmp)
+                staging = {pf.hip_x16_tmp->p, pf.hip_x16_tmp->n * sizeof(_Float16)};
+#endif
+            if (!shortcut_runner->init(stream, {pf.x->p, pf.x->n * sizeof(float)}, staging)) {
+                shortcut_runner.reset();
+                return forward_batch_device(1, d_pos.p, false);
+            }
+        }
+        forward_batch_device_impl<true>(1, d_pos.p, false, false);
+    }
+
+    template<class Mixer, class Finish>
+    struct ShortcutOps : Overlap::EventOps {
+        using Stream = STRIX_GN_API(Stream_t);
+        using Scratch = exec::ShortcutScratch;
+        using Arena = shortcut::SideArena;
+        NanoRunner &r;
+        const std::string &p;
+        Mixer &mix;
+        Finish &finish;
+
+        static Arena &arena(Scratch s) { return *static_cast<Arena *>(s.data); }
+        static void check_launch() { gpu::check(STRIX_GN_API(GetLastError)()); }
+
+        void router(Stream side, const float *input, Scratch s) {
+            r.single_row_router(side, p, input, arena(s).logits, arena(s).latent);
+            check_launch();
+        }
+        void latent_down(Stream, const float *, Scratch) {} // fused with router
+        void route(Stream side, Scratch s) {
+            auto &a = arena(s);
+            r.launch_route(1, side, a.logits, r.store.f32(p + "exp_probs_b.bias"), a.ids, a.weights);
+            check_launch();
+        }
+        void experts(Stream side, Scratch s) {
+            auto &a = arena(s);
+            single_row_experts(r.store, r.cfg, p, side, a.ids, a.latent, a.act, a.slots);
+            check_launch();
+        }
+        void combine(Stream side, Scratch s) {
+            auto &a = arena(s);
+            r.launch_combine(1, side, a.slots, nullptr, a.weights, r.store.f32(p + "ffn_routed_norm.weight"), a.mixed);
+            check_launch();
+        }
+        void latent_up(Stream side, Scratch s) {
+            // Admitted single-row projections consume float directly, with no staging.
+            auto &a = arena(s);
+            const auto &w = r.store.req(p + "ffn_latent_up.weight");
+            const unsigned k = r.cfg.latent, rows = r.cfg.hidden;
+            if (w.dtype == GgmlType::BF16) {
+                matvec_bf16_kernel<8><<<(rows + 7) / 8, 256, k * sizeof(float), side>>>(
+                    reinterpret_cast<const std::uint16_t *>(w.dev->p), a.mixed, a.up, k, rows, -1.f);
+            } else {
+#ifdef __HIPCC__
+                dispatch_matmat_iu4_g64_soa_hip(w.dev->p, a.mixed, a.up, 1, k, rows, -1.f, side);
+#else
+                if (use_iu4_retile(1, k))
+                    strix::core::iu4_retile::launch<1>(side, a.mixed, k, {w.dev->p, a.up, rows});
+                else
+                    matmat_iu4_g64_soa_cuda_kernel<4, 1><<<(rows + 3) / 4, 128, iu4_h2_smem_bytes(1, k), side>>>(
+                        w.dev->p, a.mixed, a.up, k, rows, -1.f);
+#endif
+            }
+            check_launch();
+        }
+        void mixer(Stream, Scratch) { mix(); check_launch(); }
+        void shared_ffn(Stream, Scratch) {
+            r.launch_matmat(p + "ffn_up_shexp.weight", r.pf.x->p, r.pf.shexp_act->p,
+                            1, r.cfg.hidden, r.local_shexp_inter, r.cfg.expert_clamp);
+            r.launch_matmat(p + "ffn_down_shexp.weight", r.pf.shexp_act->p, r.pf.shexp_out->p,
+                            1, r.local_shexp_inter, r.cfg.hidden);
+            check_launch();
+        }
+        void hc_write_add(Stream, Scratch, Scratch s) { finish(arena(s).up); check_launch(); }
+    };
+
+    bool shortcut_layout(const std::string &p) const {
+        static_assert(shortcut::params::moe::expert_hidden_dim == 4096);
+        const auto gate = store.req(p + "ffn_gate_inp.weight").dtype;
+        const auto up = store.req(p + "ffn_latent_up.weight").dtype;
+        const auto expert = store.req(p + "ffn_up_exps.weight").dtype;
+        return (gate == GgmlType::IU4_G64_SOA || gate == GgmlType::BF16) &&
+               store.req(p + "ffn_latent_down.weight").dtype == gate &&
+               (up == GgmlType::IU4_G64_SOA || up == GgmlType::BF16) &&
+               (expert == GgmlType::MXFP4_SOA || expert == GgmlType::MXFP4) &&
+               store.req(p + "ffn_down_exps.weight").dtype == expert;
+    }
+
     // Resident per-layer forward step factored out of forward_batch_device_impl's layer loop.
     // Preserves exact fused cross-layer HC reads via skip_next_layer_hc and exact bits when
     // STRIX_NANO_PF_WINDOW_RING is off.
+    template<bool OverlapDecode = false>
     void forward_layer_batch_device(unsigned l, unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
                                     bool multislot, bool multislot_verify2, bool &skip_next_layer_hc,
-                                    bool local_full_width = false) {
+                                    bool local_full_width = false, const PackedPass *pack = nullptr,
+                                    [[maybe_unused]] const unsigned *prefill_pos = nullptr,
+                                    [[maybe_unused]] bool untapped = false,
+                                    LastLayerMode last_layer_mode = LastLayerMode::full) {
         const std::string p = "blk." + std::to_string(l) + ".";
         const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
         const bool has_dense_ffn = store.map.count(p + "ffn_up.weight") != 0;
@@ -13585,6 +17597,9 @@ struct NanoRunner {
             skip_attn_hc = true;
             skip_next_layer_hc = false;
         } else if (!no_hc_fuse && has_moe && has_attn_or_gdp && store.map.count(p + "hc_moe_read.weight")) {
+#ifdef __HIPCC__
+            pf.hip_shortcut_x16_t = 0U;
+#endif
             hc_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p,
                 store.f32(p + "hc_moe_read.weight"), store.f32(p + "ffn_pre_exp_norm.weight"), pf.shortcut->p,
@@ -13593,6 +17608,9 @@ struct NanoRunner {
             prof_dec_mark(&dec_prof.hc_read_ms);
             skip_attn_hc = true;
         } else if (has_moe && store.map.count(p + "hc_moe_read.weight")) {
+#ifdef __HIPCC__
+            pf.hip_shortcut_x16_t = 0U;
+#endif
             hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_moe_read.weight"), store.f32(p + "ffn_pre_exp_norm.weight"),
                 pf.shortcut->p, cfg.hidden, cfg.hc_count, cfg.rms_eps);
@@ -13603,9 +17621,135 @@ struct NanoRunner {
         const float *next_gn = fuse_wr_rd ? store.f32(p + "ffn_norm.weight") : nullptr;
         float *next_dst = fuse_wr_rd ? pf.x->p : nullptr;
         if (fuse_wr_rd) skip_ffn_hc = true;
+        bool defer_hc = false;
+        auto run_mixer = [&] {
+            if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, defer_hc, local_full_width, pack);
+            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, defer_hc, local_full_width, pack, prefill_pos);
+        };
+        const bool slice_last_ok = (last_layer_mode != LastLayerMode::full) &&
+                                   can_slice_last_layer(l, T, save_gdp_snaps, multislot, multislot_verify2,
+                                                        local_full_width, pack, untapped);
+        if (slice_last_ok && last_layer_mode == LastLayerMode::skip_tail) {
+            // Target-only non-final window: update GDP/KV state for all rows, skip dead FFN/HC/head tail.
+            defer_hc = true;
+            run_mixer();
+            if (gdp_state.count(l)) pf_prof.gdp_out_ms += prof_mark();
+            else pf_prof.attn_out_ms += prof_mark();
+            return;
+        }
+        const bool tail_slice = slice_last_ok && last_layer_mode == LastLayerMode::tail_only && T > kLastLayerTailRows;
+        const unsigned ffn_T = tail_slice ? kLastLayerTailRows : T;
+        const size_t ffn_row_off = tail_slice ? size_t(T - ffn_T) : 0U;
+
+        // Fuse end-of-layer hc_write_add with next layer's hc_read_rmsnorm (pair if next is MoE!)
+        const float *nwr0 = nullptr, *ngn0 = nullptr, *nwr1 = nullptr, *ngn1 = nullptr;
+        float *ndst0 = nullptr, *ndst1 = nullptr;
+        if (!no_hc_fuse && has_ffn && (l + 1U) < cfg.n_layers) {
+            const std::string np = "blk." + std::to_string(l + 1U) + ".";
+            const bool n_moe = (store.map.count(np + "ffn_up_exps.weight") != 0) && (store.map.count(np + "hc_moe_read.weight") != 0);
+            const bool n_attn = (gdp_state.count(l + 1U) != 0) || (attn_cache.count(l + 1U) != 0);
+            if (n_attn) {
+                nwr0 = store.f32(np + "hc_attn_read.weight");
+                ngn0 = store.f32(np + "attn_norm.weight");
+                ndst0 = pf.x->p;
+                if (n_moe) {
+                    nwr1 = store.f32(np + "hc_moe_read.weight");
+                    ngn1 = store.f32(np + "ffn_pre_exp_norm.weight");
+                    ndst1 = pf.shortcut->p;
+                }
+                skip_next_layer_hc = true;
+            }
+        }
+#ifdef __HIPCC__
+        // A mixer without an FFN otherwise stores all three lanes only for
+        // the next MoE layer to reload them immediately. No EP exchange or
+        // caller tap may intervene. Keep the standalone reader's stream order.
+        if (!has_ffn && has_attn_or_gdp && !no_hc_fuse && untapped && T >= 16U &&
+            cfg.hc_count == 3U && cfg.hidden == 3072U && l + 1U < cfg.n_layers &&
+            !save_gdp_snaps && !multislot && !multislot_verify2 && !pack && !local_full_width &&
+            ep_world == 1U && !tp2_attn && !tp2_gdp && is_gfx1151_wave32()) {
+            const std::string np = "blk." + std::to_string(l + 1U) + ".";
+            if ((gdp_state.count(l + 1U) || attn_cache.count(l + 1U)) &&
+                store.map.count(np + "ffn_up_exps.weight") && store.map.count(np + "hc_moe_read.weight")) {
+                defer_hc = true;
+                run_mixer();
+                _Float16 *fp16_dst1 = ensure_hip_shortcut_x16(T);
+                pf.hip_shortcut_x16_t = fp16_dst1 ? T : 0U;
+                hc_write_add_read_rmsnorm_pair_batch_kernel<true><<<T, 256, 0, stream>>>(
+                    pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                    pf.y->p, nullptr,
+                    store.f32(np + "hc_attn_read.weight"), store.f32(np + "attn_norm.weight"), pf.x->p,
+                    store.f32(np + "hc_moe_read.weight"), store.f32(np + "ffn_pre_exp_norm.weight"), pf.shortcut->p,
+                    cfg.hidden, cfg.hc_count, cfg.rms_eps, hc_one_barrier, fp16_dst1);
+                if (gdp_state.count(l)) pf_prof.gdp_out_ms += prof_mark();
+                else pf_prof.attn_out_ms += prof_mark();
+                prof_dec_mark(&dec_prof.hc_write_ms);
+                skip_next_layer_hc = true;
+                return;
+            }
+        }
+        // Static three-stream mixes only. No pending state crosses a layer,
+        // snapshot, exchange, speculative branch or caller-visible read.
+        if (has_dense_ffn && !has_moe && fuse_wr_rd && T >= 16U &&
+            cfg.hc_count == 3U && cfg.hidden == 3072U && !save_gdp_snaps &&
+            !multislot && !multislot_verify2 && !pack && !local_full_width &&
+            ep_world == 1U && !tp2_dense && !tp2_attn && !tp2_gdp &&
+            strix::envcfg::nano_hc_x16_deferred() && is_gfx1151_wave32() &&
+            static_hc_pair(p) && dense_x16_admitted(p, T)) {
+            namespace hc = strix::hip::core::hc;
+            // Both widths are K64 multiples. Reserve before preview so neither
+            // projection can invalidate the tiled input or the pending row.
+            const size_t x_need = size_t(T) * cfg.hidden;
+            const size_t h_need = size_t(T) * local_dinter;
+            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
+                pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
+            if (!pf.hip_x16_act || pf.hip_x16_act->n < h_need)
+                pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(h_need);
+            const float *mix = store.f32(p + "hc_attn_mix.weight");
+            const float *write = store.f32(p + "hc_attn_write.weight");
+            const float *ffn_mix = store.f32(p + "hc_ffn_mix.weight");
+            const float *ffn_write = store.f32(p + "hc_ffn_write.weight");
+            defer_hc = true;
+            run_mixer();
+            if (gdp_state.count(l)) pf_prof.gdp_out_ms += prof_mark();
+            else pf_prof.attn_out_ms += prof_mark();
+            hc::deferred_rms_kernel<3072, 3, false><<<ffn_T, 256, 0, stream>>>(
+                pf.lanes->p + ffn_row_off * cfg.hc_count * cfg.hidden, mix, write,
+                pf.y->p + ffn_row_off * cfg.hidden, hc::DeferredRead{next_wr, next_gn, nullptr},
+                cfg.rms_eps, pf.hip_x16_tmp->p);
+            // Preview writes x16 only. Reuse x for the down projection,
+            // keeping y intact until both updates commit on this stream.
+            dense_x16_pair(p, ffn_T, pf.x->p);
+            prof_dec_mark(&dec_prof.dense_ffn_ms);
+            if (dec_prof_active)
+                dec_prof.dense_ffn_bytes += mat_bytes_of(p + "ffn_up.weight") + mat_bytes_of(p + "ffn_down.weight");
+            hc::deferred_rms_kernel<3072, 3, true><<<ffn_T, 256, 0, stream>>>(
+                pf.lanes->p + ffn_row_off * cfg.hc_count * cfg.hidden, mix, write,
+                pf.y->p + ffn_row_off * cfg.hidden, hc::DeferredRead{nwr0, ngn0, ndst0},
+                cfg.rms_eps, nullptr, ffn_mix, ffn_write, pf.x->p, hc::DeferredRead{nwr1, ngn1, ndst1});
+            pf.hip_shortcut_x16_t = 0U;
+            pf_prof.dense_ffn_ms += prof_mark();
+            prof_dec_mark(&dec_prof.hc_write_ms);
+            return;
+        }
+#endif
+        if constexpr (OverlapDecode) {
+            if (T == 1U && !multislot && !multislot_verify2 && !save_gdp_snaps && !pack &&
+                (!local_full_width || (active_full_width() && has_full_width_weights())) &&
+                (ep_world == 1U || (active_full_width() && has_full_width_weights())) && !capture_expert_stats &&
+                has_moe && !has_dense_ffn && fuse_wr_rd && skip_attn_hc &&
+                store.map.count(p + "hc_moe_read.weight") && shortcut_layout(p)) {
+                auto finish = [&](float *up) {
+                    finish_moe(p, T, up, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1);
+                };
+                ShortcutOps<decltype(run_mixer), decltype(finish)> ops{{}, *this, p, run_mixer, finish};
+                if (shortcut_runner->try_layer(l, 1U, T, pf.shortcut->p, ops)) return;
+            }
+        }
+
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         const bool is_gdp_l = (gdp_state.count(l) != 0);
-        const bool can_mixer_overlap = !local_full_width && can_mixer_overlap_layer(l, T) && has_moe && !has_dense_ffn && fuse_wr_rd;
+        const bool can_mixer_overlap = !pack && !local_full_width && can_mixer_overlap_layer(l, T) && has_moe && !has_dense_ffn && fuse_wr_rd;
         Ep2Hooks::SplitExchange mixer_split;
         std::function<void()> finish_mixer_cb;
         if (can_mixer_overlap) {
@@ -13637,7 +17781,7 @@ struct NanoRunner {
                                              : nullptr;
                     hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                         pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
-                        pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst);
+                        pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst, hc_one_barrier);
                     if (is_gdp_l) pf_prof.gdp_out_ms += prof_mark();
                     else pf_prof.attn_out_ms += prof_mark();
                 };
@@ -13645,44 +17789,54 @@ struct NanoRunner {
                 ep2_exchange_i8_prefill(pf.y->p, n_ep_mix, mix_tag, next_ep_bytes(l, T, 0));
                 hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                     pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
-                    pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
+                    pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, nullptr, hc_one_barrier);
                 if (is_gdp_l) pf_prof.gdp_out_ms += prof_mark();
                 else pf_prof.attn_out_ms += prof_mark();
             }
         } else
 #endif
-        if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width);
-        else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width);
-
-        // Fuse end-of-layer hc_write_add with next layer's hc_read_rmsnorm (pair if next is MoE!)
-        const float *nwr0 = nullptr, *ngn0 = nullptr, *nwr1 = nullptr, *ngn1 = nullptr;
-        float *ndst0 = nullptr, *ndst1 = nullptr;
-        if (!no_hc_fuse && has_ffn && (l + 1U) < cfg.n_layers) {
-            const std::string np = "blk." + std::to_string(l + 1U) + ".";
-            const bool n_moe = (store.map.count(np + "ffn_up_exps.weight") != 0) && (store.map.count(np + "hc_moe_read.weight") != 0);
-            const bool n_attn = (gdp_state.count(l + 1U) != 0) || (attn_cache.count(l + 1U) != 0);
-            if (n_attn) {
-                nwr0 = store.f32(np + "hc_attn_read.weight");
-                ngn0 = store.f32(np + "attn_norm.weight");
-                ndst0 = pf.x->p;
-                if (n_moe) {
-                    nwr1 = store.f32(np + "hc_moe_read.weight");
-                    ngn1 = store.f32(np + "ffn_pre_exp_norm.weight");
-                    ndst1 = pf.shortcut->p;
-                }
-                skip_next_layer_hc = true;
+        if (tail_slice && fuse_wr_rd) {
+            // Defer HC write+read to the tail slice so RMSNorm keeps the fused kernel's summation order.
+            defer_hc = true;
+            run_mixer();
+#ifdef __HIPCC__
+            _Float16 *fp16_dst = nullptr;
+            const auto up_it = store.map.find(p + "ffn_up.weight");
+            const auto dn_it = store.map.find(p + "ffn_down.weight");
+            if (hc_f16_out_enabled() && ffn_T >= 16U && next_dst == pf.x->p && (cfg.hidden & 63U) == 0U &&
+                up_it != store.map.end() && up_it->second.dtype == GgmlType::IU4_G64_SOA &&
+                dn_it != store.map.end() && dn_it->second.dtype == GgmlType::IU4_G64_SOA &&
+                pf.hip_x16_tmp && pf.hip_x16_tmp->n >= size_t(ffn_T) * cfg.hidden) {
+                fp16_dst = pf.hip_x16_tmp->p;
             }
+            hc_write_add_read_rmsnorm_batch_kernel<<<ffn_T, 256, 0, stream>>>(
+                pf.lanes->p + ffn_row_off * cfg.hc_count * cfg.hidden,
+                store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                pf.y->p + ffn_row_off * cfg.hidden, next_wr, next_gn, next_dst,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst, hc_one_barrier);
+#else
+            hc_write_add_read_rmsnorm_batch_kernel<<<ffn_T, 256, 0, stream>>>(
+                pf.lanes->p + ffn_row_off * cfg.hc_count * cfg.hidden,
+                store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                pf.y->p + ffn_row_off * cfg.hidden, next_wr, next_gn, next_dst,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps);
+#endif
+            if (gdp_state.count(l)) pf_prof.gdp_out_ms += prof_mark();
+            else pf_prof.attn_out_ms += prof_mark();
+        } else {
+            run_mixer();
         }
-        if (has_dense_ffn) dense_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width);
+
+        if (has_dense_ffn) dense_ffn_batch(l, ffn_T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width, ffn_row_off);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         else if (has_moe && mixer_split) {
-            moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, &mixer_split, &finish_mixer_cb, local_full_width, multislot);
+            moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, &mixer_split, &finish_mixer_cb, local_full_width, multislot, multislot_verify2);
             if (!mixer_split.is_done || !mixer_split.is_done())
                 throw std::logic_error("split_allreduce: mixer split exchange did not finish inside moe_ffn_batch");
         }
-        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, nullptr, nullptr, local_full_width, multislot);
+        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, nullptr, nullptr, local_full_width, multislot, multislot_verify2);
 #else
-        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width, multislot);
+        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width, multislot, multislot_verify2);
 #endif
     }
 
@@ -13692,10 +17846,88 @@ struct NanoRunner {
     // Reset all GDP recurrent state (S + conv history) to zero on `stream`.
     // Required on rank 0 before `window_ring::prefill`, because window 0 never calls `load`.
     void reset_recurrent_state() {
+        enqueue_recurrent_reset();
+        gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+    }
+
+    void enqueue_recurrent_reset() {
         for (auto &[l, st] : gdp_state) {
             (void)l;
             gpu::check(STRIX_GN_API(MemsetAsync)(st->memory.p, 0, st->memory.n * sizeof(float), stream));
+            st->reset_phase(stream);
             gpu::check(STRIX_GN_API(MemsetAsync)(st->history.p, 0, st->history.n * sizeof(float), stream));
+        }
+    }
+
+    // Shared attention-cache window handoff helpers (reused by target layers and virtual MTP layer).
+    static std::size_t attn_cache_state_bytes(const DeviceAttnCache &ac, unsigned win_start, unsigned win_rows) {
+        if (std::size_t(win_start) + std::size_t(win_rows) > std::size_t(ac.capacity))
+            throw std::out_of_range("layer_state_bytes: attention window exceeds cache capacity");
+        const std::size_t d_groups = (ac.d + 127U) >> 7U;
+        const std::size_t m_groups = (ac.m + 127U) >> 7U;
+        std::size_t total = std::size_t(win_rows) * 2U * ac.d;
+        total += std::size_t(win_rows) * 2U * d_groups * sizeof(float);
+        if (ac.m > 0U) {
+            total += std::size_t(win_rows) * ac.m;
+            total += std::size_t(win_rows) * m_groups * sizeof(float);
+        }
+        return total;
+    }
+
+    void export_attn_cache_state(const DeviceAttnCache &ac, unsigned win_start, unsigned win_rows,
+                                 std::span<std::byte> out) {
+        const std::size_t want = attn_cache_state_bytes(ac, win_start, win_rows);
+        if (out.size() != want)
+            throw std::invalid_argument("export_layer_state: buffer size mismatch");
+        if (want == 0U) return;
+        std::byte *dst = out.data();
+        const std::size_t d_groups = (ac.d + 127U) >> 7U;
+        const std::size_t m_groups = (ac.m + 127U) >> 7U;
+        const std::size_t kv_off = std::size_t(win_start) * 2U * ac.d;
+        const std::size_t kv_b = std::size_t(win_rows) * 2U * ac.d;
+        const std::size_t kv_sc_off = std::size_t(win_start) * 2U * d_groups;
+        const std::size_t kv_sc_b = std::size_t(win_rows) * 2U * d_groups * sizeof(float);
+        gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.kv.p + kv_off, kv_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+        dst += kv_b;
+        gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.kv_scales.p + kv_sc_off, kv_sc_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+        dst += kv_sc_b;
+        if (ac.m > 0U) {
+            const std::size_t idx_off = std::size_t(win_start) * ac.m;
+            const std::size_t idx_b = std::size_t(win_rows) * ac.m;
+            const std::size_t idx_sc_off = std::size_t(win_start) * m_groups;
+            const std::size_t idx_sc_b = std::size_t(win_rows) * m_groups * sizeof(float);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.index.p + idx_off, idx_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+            dst += idx_b;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.index_scales.p + idx_sc_off, idx_sc_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+        }
+        gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+    }
+
+    void import_attn_cache_state(DeviceAttnCache &ac, unsigned win_start, unsigned win_rows,
+                                 std::span<const std::byte> in) {
+        const std::size_t want = attn_cache_state_bytes(ac, win_start, win_rows);
+        if (in.size() != want)
+            throw std::invalid_argument("import_layer_state: buffer size mismatch");
+        if (want == 0U) return;
+        const std::byte *src = in.data();
+        const std::size_t d_groups = (ac.d + 127U) >> 7U;
+        const std::size_t m_groups = (ac.m + 127U) >> 7U;
+        const std::size_t kv_off = std::size_t(win_start) * 2U * ac.d;
+        const std::size_t kv_b = std::size_t(win_rows) * 2U * ac.d;
+        const std::size_t kv_sc_off = std::size_t(win_start) * 2U * d_groups;
+        const std::size_t kv_sc_b = std::size_t(win_rows) * 2U * d_groups * sizeof(float);
+        gpu::check(STRIX_GN_API(MemcpyAsync)(ac.kv.p + kv_off, src, kv_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+        src += kv_b;
+        gpu::check(STRIX_GN_API(MemcpyAsync)(ac.kv_scales.p + kv_sc_off, src, kv_sc_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+        src += kv_sc_b;
+        if (ac.m > 0U) {
+            const std::size_t idx_off = std::size_t(win_start) * ac.m;
+            const std::size_t idx_b = std::size_t(win_rows) * ac.m;
+            const std::size_t idx_sc_off = std::size_t(win_start) * m_groups;
+            const std::size_t idx_sc_b = std::size_t(win_rows) * m_groups * sizeof(float);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(ac.index.p + idx_off, src, idx_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+            src += idx_b;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(ac.index_scales.p + idx_sc_off, src, idx_sc_b, STRIX_GN_API(MemcpyHostToDevice), stream));
         }
         gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
     }
@@ -13709,18 +17941,7 @@ struct NanoRunner {
             return (st.memory.n + st.history.n) * sizeof(float);
         }
         if (auto it = attn_cache.find(l); it != attn_cache.end()) {
-            const auto &ac = *it->second;
-            if (std::size_t(win_start) + std::size_t(win_rows) > std::size_t(ac.capacity))
-                throw std::out_of_range("layer_state_bytes: attention window exceeds cache capacity");
-            const std::size_t d_groups = (ac.d + 127U) >> 7U;
-            const std::size_t m_groups = (ac.m + 127U) >> 7U;
-            std::size_t total = std::size_t(win_rows) * 2U * ac.d;
-            total += std::size_t(win_rows) * 2U * d_groups * sizeof(float);
-            if (ac.m > 0U) {
-                total += std::size_t(win_rows) * ac.m;
-                total += std::size_t(win_rows) * m_groups * sizeof(float);
-            }
-            return total;
+            return attn_cache_state_bytes(*it->second, win_start, win_rows);
         }
         return 0U;
     }
@@ -13737,32 +17958,13 @@ struct NanoRunner {
             const std::size_t mem_b = st.memory.n * sizeof(float);
             const std::size_t hist_b = st.history.n * sizeof(float);
             gpu::check(STRIX_GN_API(MemcpyAsync)(dst, st.memory.p, mem_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+            st.canonicalize(stream);
             gpu::check(STRIX_GN_API(MemcpyAsync)(dst + mem_b, st.history.p, hist_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
             return;
         }
         if (auto it = attn_cache.find(l); it != attn_cache.end()) {
-            const auto &ac = *it->second;
-            const std::size_t d_groups = (ac.d + 127U) >> 7U;
-            const std::size_t m_groups = (ac.m + 127U) >> 7U;
-            const std::size_t kv_off = std::size_t(win_start) * 2U * ac.d;
-            const std::size_t kv_b = std::size_t(win_rows) * 2U * ac.d;
-            const std::size_t kv_sc_off = std::size_t(win_start) * 2U * d_groups;
-            const std::size_t kv_sc_b = std::size_t(win_rows) * 2U * d_groups * sizeof(float);
-            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.kv.p + kv_off, kv_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
-            dst += kv_b;
-            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.kv_scales.p + kv_sc_off, kv_sc_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
-            dst += kv_sc_b;
-            if (ac.m > 0U) {
-                const std::size_t idx_off = std::size_t(win_start) * ac.m;
-                const std::size_t idx_b = std::size_t(win_rows) * ac.m;
-                const std::size_t idx_sc_off = std::size_t(win_start) * m_groups;
-                const std::size_t idx_sc_b = std::size_t(win_rows) * m_groups * sizeof(float);
-                gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.index.p + idx_off, idx_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
-                dst += idx_b;
-                gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.index_scales.p + idx_sc_off, idx_sc_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
-            }
-            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            export_attn_cache_state(*it->second, win_start, win_rows, out);
         }
     }
 
@@ -13779,32 +17981,13 @@ struct NanoRunner {
             const std::size_t mem_b = st.memory.n * sizeof(float);
             const std::size_t hist_b = st.history.n * sizeof(float);
             gpu::check(STRIX_GN_API(MemcpyAsync)(st.memory.p, src, mem_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+            st.reset_phase(stream);
             gpu::check(STRIX_GN_API(MemcpyAsync)(st.history.p, src + mem_b, hist_b, STRIX_GN_API(MemcpyHostToDevice), stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
             return;
         }
         if (auto it = attn_cache.find(l); it != attn_cache.end()) {
-            auto &ac = *it->second;
-            const std::size_t d_groups = (ac.d + 127U) >> 7U;
-            const std::size_t m_groups = (ac.m + 127U) >> 7U;
-            const std::size_t kv_off = std::size_t(win_start) * 2U * ac.d;
-            const std::size_t kv_b = std::size_t(win_rows) * 2U * ac.d;
-            const std::size_t kv_sc_off = std::size_t(win_start) * 2U * d_groups;
-            const std::size_t kv_sc_b = std::size_t(win_rows) * 2U * d_groups * sizeof(float);
-            gpu::check(STRIX_GN_API(MemcpyAsync)(ac.kv.p + kv_off, src, kv_b, STRIX_GN_API(MemcpyHostToDevice), stream));
-            src += kv_b;
-            gpu::check(STRIX_GN_API(MemcpyAsync)(ac.kv_scales.p + kv_sc_off, src, kv_sc_b, STRIX_GN_API(MemcpyHostToDevice), stream));
-            src += kv_sc_b;
-            if (ac.m > 0U) {
-                const std::size_t idx_off = std::size_t(win_start) * ac.m;
-                const std::size_t idx_b = std::size_t(win_rows) * ac.m;
-                const std::size_t idx_sc_off = std::size_t(win_start) * m_groups;
-                const std::size_t idx_sc_b = std::size_t(win_rows) * m_groups * sizeof(float);
-                gpu::check(STRIX_GN_API(MemcpyAsync)(ac.index.p + idx_off, src, idx_b, STRIX_GN_API(MemcpyHostToDevice), stream));
-                src += idx_b;
-                gpu::check(STRIX_GN_API(MemcpyAsync)(ac.index_scales.p + idx_sc_off, src, idx_sc_b, STRIX_GN_API(MemcpyHostToDevice), stream));
-            }
-            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            import_attn_cache_state(*it->second, win_start, win_rows, in);
         }
     }
 
@@ -13818,17 +18001,16 @@ struct NanoRunner {
     }
 
     [[nodiscard]] bool has_full_width_weights() const noexcept {
-        return !tp2_shexp && !tp2_dense && !tp2_gdp && !tp2_attn && !tp2_moe &&
-               local_gdp_heads == cfg.gdp_heads && local_attn_heads == cfg.attn_heads &&
-               local_shexp_inter == 4096U && local_dinter == 12288U &&
-               (ep_world <= 1U || ep_exp_count == cfg.experts);
+        return store_full_width && (ep_world <= 1U || ep_exp_count == cfg.experts);
     }
 
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     // Opt-in wavefront prefill binding over strix::pair::ring::prefill + LinkMux.
-    // Requires full-width weights resident on both ranks (enabled automatically by window_ring_mode).
+    // Requires full-width weights resident on both ranks (enabled automatically by prefill_mode == ring).
     strix::pair::ring::Stats prefill_window_ring(const std::vector<unsigned> &prompt, unsigned window_width,
-                                                 std::uint64_t identity) {
+                                                 std::uint64_t identity, bool mtp_pre_norm = false,
+                                                 bool mtp_h_first = false,
+                                                 std::function<bool()> cancelled = {}) {
         namespace layers = strix::pair::layers;
         namespace ring = strix::pair::ring;
         if (ep_world != 2U)
@@ -13853,12 +18035,25 @@ struct NanoRunner {
         // Precondition from window_ring.hpp: window 0 never calls load, so reset rank 0 recurrent state.
         reset_recurrent_state();
 
+        const bool ring_mtp = (mtp_drafter != nullptr);
+        const std::uint32_t ring_layers = cfg.n_layers + (ring_mtp ? 1U : 0U);
         const auto ws = layers::windows(prompt.size(), window_width);
         bool skip_next_layer_hc = false;
         unsigned ring_pos0 = 0U;  // Outlives async H2D copy inside ops.run.
+        auto ring_warm_rows = [&](const layers::Window &w) -> unsigned {
+            const auto r = static_cast<unsigned>(w.rows);
+            return (w.start + w.rows < prompt.size()) ? r : (r > 0U ? r - 1U : 0U);
+        };
         ring::Ops ops;
         ops.run = [&](std::size_t k, const layers::Window &w, std::uint32_t l) {
             (void)k;
+            if (l == cfg.n_layers) {
+                const bool has_next = (w.start + w.rows < prompt.size());
+                warm_mtp_window(static_cast<unsigned>(w.start), static_cast<unsigned>(w.rows),
+                                prompt.data() + w.start + 1U, has_next, mtp_pre_norm, mtp_h_first);
+                gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+                return;
+            }
             const auto t = static_cast<unsigned>(w.rows);
             if (l == 0U) {
                 ring_pos0 = static_cast<unsigned>(w.start);
@@ -13869,27 +18064,61 @@ struct NanoRunner {
                 embed_batch_device(t);
                 skip_next_layer_hc = false;
             }
-            forward_layer_batch_device(l, t, d_pos.p, false, false, false, skip_next_layer_hc, /*local_full_width=*/true);
-            if (l + 1U == cfg.n_layers) head_norm_batch_device(t);
+            const bool is_last_win = (k + 1U == ws.size());
+            const LastLayerMode ll_mode = (!ring_mtp && l + 1U == cfg.n_layers)
+                ? (is_last_win ? LastLayerMode::tail_only : LastLayerMode::skip_tail)
+                : LastLayerMode::full;
+            forward_layer_batch_device(l, t, d_pos.p, false, false, false, skip_next_layer_hc,
+                                       /*local_full_width=*/true, /*pack=*/nullptr, &ring_pos0,
+                                       /*untapped=*/true, ll_mode);
+            if (l + 1U == cfg.n_layers) {
+                const bool slice_ok = (ll_mode != LastLayerMode::full) &&
+                    can_slice_last_layer(l, t, false, false, false, true, nullptr, true);
+                if (slice_ok && ll_mode == LastLayerMode::skip_tail) {
+                    // Non-final window in target-only ring prefill: head_norm output is never read.
+                } else if (slice_ok && ll_mode == LastLayerMode::tail_only && t > kLastLayerTailRows) {
+                    head_norm_batch_device(kLastLayerTailRows, size_t(t - kLastLayerTailRows));
+                } else {
+                    head_norm_batch_device(t);
+                }
+            }
             // Attribute GPU layer compute to ring::Stats::run_ms rather than save_ms.
             gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
         };
-        ops.bytes = [this](const layers::Window &w, std::uint32_t l) {
+        ops.bytes = [&](const layers::Window &w, std::uint32_t l) -> std::size_t {
+            if (l == cfg.n_layers) {
+                return ring_mtp ? attn_cache_state_bytes(*mtp_drafter->attn_cache,
+                                                         static_cast<unsigned>(w.start), ring_warm_rows(w)) : 0U;
+            }
             return layer_state_bytes(l, static_cast<unsigned>(w.start), static_cast<unsigned>(w.rows));
         };
-        ops.save = [this](const layers::Window &w, std::uint32_t l, std::span<std::byte> out) {
+        ops.save = [&](const layers::Window &w, std::uint32_t l, std::span<std::byte> out) {
+            if (l == cfg.n_layers) {
+                if (ring_mtp)
+                    export_attn_cache_state(*mtp_drafter->attn_cache,
+                                            static_cast<unsigned>(w.start), ring_warm_rows(w), out);
+                return;
+            }
             export_layer_state(l, static_cast<unsigned>(w.start), static_cast<unsigned>(w.rows), out);
         };
-        ops.load = [this](const layers::Window &w, std::uint32_t l, std::span<const std::byte> in) {
+        ops.load = [&](const layers::Window &w, std::uint32_t l, std::span<const std::byte> in) {
+            if (l == cfg.n_layers) {
+                if (ring_mtp)
+                    import_attn_cache_state(*mtp_drafter->attn_cache,
+                                            static_cast<unsigned>(w.start), ring_warm_rows(w), in);
+                return;
+            }
             import_layer_state(l, static_cast<unsigned>(w.start), static_cast<unsigned>(w.rows), in);
         };
 
+        ops.cancelled = std::move(cancelled);
         strix::pair::LinkMux mux(ep_hooks.host_send, ep_hooks.host_receive, ep_hooks.host_abort, 1U, std::size_t{16} << 20U);
         const ring::Link lk{[&mux](std::span<const std::byte> d) { mux.send(0U, d); },
                             [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
                             [&mux](const std::string &why) { mux.abort(why); }};
-        const auto st = ring::prefill(ws, cfg.n_layers, ep_rank, identity, lk, ops);
+        const auto st = ring::prefill(ws, ring_layers, ep_rank, identity, lk, ops);
         mux.close();
+        if (st.cancelled) return st;
         // Sync final anchor hidden row (x_buf) from the last window's owner to peer so
         // argmax_single_device scores the exact same position on both ranks.
         const std::size_t last_w = ws.size() - 1U;
@@ -13907,18 +18136,60 @@ struct NanoRunner {
                                                  STRIX_GN_API(MemcpyHostToDevice), stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
         }
+        // Set mtp_prev_h on both ranks: reuse x_buf for default post-norm, or exchange one
+        // extra 12,288 B row from h_raw_all when --mtp-pre-norm is set.
+        if (ring_mtp) {
+            if (mtp_pre_norm) {
+                std::vector<float> pre_h(cfg.hidden);
+                if (ep_rank == ring::owner(last_w)) {
+                    const auto &lw = ws[last_w];
+                    const float *src = pf.h_raw_all->p + size_t(lw.rows - 1U) * cfg.hidden;
+                    gpu::check(STRIX_GN_API(MemcpyAsync)(mtp_prev_h.p, src,
+                                                         pre_h.size() * sizeof(float),
+                                                         STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                    gpu::check(STRIX_GN_API(MemcpyAsync)(pre_h.data(), src,
+                                                         pre_h.size() * sizeof(float),
+                                                         STRIX_GN_API(MemcpyDeviceToHost), stream));
+                    gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+                    ep_hooks.host_send(std::as_bytes(std::span(pre_h)));
+                } else {
+                    ep_hooks.host_receive(std::as_writable_bytes(std::span(pre_h)));
+                    gpu::check(STRIX_GN_API(MemcpyAsync)(mtp_prev_h.p, pre_h.data(),
+                                                         pre_h.size() * sizeof(float),
+                                                         STRIX_GN_API(MemcpyHostToDevice), stream));
+                    gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+                }
+            } else {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(mtp_prev_h.p, x_buf.p,
+                                                     cfg.hidden * sizeof(float),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            }
+        }
         return st;
     }
 #endif
 
+    template <bool OverlapDecode = false, class Tap = std::nullptr_t>
     void forward_batch_device_impl(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
-                                   bool multislot, bool multislot_verify2 = false) {
+                                   bool multislot, bool multislot_verify2 = false, Tap tap = nullptr,
+                                   const PackedPass *pack = nullptr,
+                                   [[maybe_unused]] const unsigned *prefill_pos = nullptr,
+                                   LastLayerMode last_layer_mode = LastLayerMode::full) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        const bool use_ep_graph = (ep_world > 1U && !window_ring_mode && use_graph && T >= 1U && T <= kEpMaxGraphT &&
+        const bool ep_decode_active = (decode_mode == DecodeMode::tp2) && (!hybrid_ring_tp2() || active_phase_is_decode);
+        const bool use_ep_graph = (ep_decode_active && use_graph && T >= 1U && T <= (ep_graph_t8 ? kEpMaxGraphT : 4U) &&
                                    !multislot && !(profile_decode && dec_prof_active) && !capture_expert_stats);
         if (use_ep_graph) {
+            last_layer_mode = LastLayerMode::full;
             auto &seq = ep_fwd_graphs[T][save_gdp_snaps ? 1 : 0];
-            if (seq.captured && seq.d_pos0 == d_pos0) {
+            // EP admits one active sequence and a fixed floating-point router.
+            const strix::core::Ep2GraphCacheKey key{
+                T, ep_rank, 1U, unsigned(tp2_moe) | (unsigned(ep_route_filter) << 1U),
+                gdp_fp16_enabled(), ep_buffer_epoch, false, unsigned(save_gdp_snaps),
+                reinterpret_cast<std::uintptr_t>(d_pos0)};
+            if (!key.valid()) throw std::logic_error("invalid EP2 graph binding");
+            if (seq.captured && seq.key == key) {
                 gpu::check(hipGraphLaunch(seq.pre_graph.exec, stream));
                 for (auto &ex : seq.exchanges) {
                     ep2_do_decode_join(ex->d_mixed, ex->n_floats, ex->d_ids, ex->n_ids,
@@ -13928,24 +18199,43 @@ struct NanoRunner {
                 return;
             }
             seq.reset();
-            seq.d_pos0 = d_pos0;
+            seq.key = key;
             seq.capturing = true;
             seq.cur_graph = &seq.pre_graph;
             ep_active_seq = &seq;
             gpu::check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
         }
 #endif
+#ifndef __HIPCC__
+        verifying_iu4 = verify_q8 && save_gdp_snaps && !multislot && (T == 3U || T == 4U);
+#endif
         embed_batch_device(T);
         bool skip_next_layer_hc = false;
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
-            forward_layer_batch_device(l, T, d_pos0, save_gdp_snaps, multislot, multislot_verify2,
-                                       skip_next_layer_hc, /*local_full_width=*/window_ring_mode);
+            forward_layer_batch_device<OverlapDecode>(l, T, d_pos0, save_gdp_snaps, multislot, multislot_verify2,
+                                       skip_next_layer_hc, /*local_full_width=*/(ep_world > 1U && active_full_width()), pack, prefill_pos,
+                                       std::is_same_v<Tap, std::nullptr_t>,
+                                       (l + 1U == cfg.n_layers) ? last_layer_mode : LastLayerMode::full);
+            if constexpr (!std::is_same_v<Tap, std::nullptr_t>) tap(l);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (T > 8U && ep_world > 1U && !window_ring_mode && ep_hooks.has_direct && ep_hooks.direct_quiesce)
+        if (T > 8U && prefill_mode == PrefillMode::tp2 && ep_hooks.has_direct && ep_hooks.direct_quiesce)
             ep_hooks.direct_quiesce(stream);
 #endif
-        head_norm_batch_device(T);
+#ifndef __HIPCC__
+        verifying_iu4 = false;
+#endif
+        const bool slice_last_ok = (last_layer_mode != LastLayerMode::full) && cfg.n_layers > 0U &&
+            can_slice_last_layer(cfg.n_layers - 1U, T, save_gdp_snaps, multislot, multislot_verify2,
+                                 (ep_world > 1U && active_full_width()), pack,
+                                 std::is_same_v<Tap, std::nullptr_t>);
+        if (slice_last_ok && last_layer_mode == LastLayerMode::skip_tail) {
+            // Target-only non-final chunk: skip dead head norm.
+        } else if (slice_last_ok && last_layer_mode == LastLayerMode::tail_only && T > kLastLayerTailRows) {
+            head_norm_batch_device(kLastLayerTailRows, size_t(T - kLastLayerTailRows));
+        } else {
+            head_norm_batch_device(T);
+        }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (ep_active_seq && ep_active_seq->capturing) {
             DecodeGraph *g = ep_active_seq->cur_graph;
@@ -13961,6 +18251,189 @@ struct NanoRunner {
 #endif
     }
 
+    // Same post-layer HC readout as dump_draft_captures. Prefill only
+    // needs its final row. Verification retains every possible rollback row.
+    void forward_eagle(unsigned T, const unsigned *base, bool verify, const unsigned *prefill_pos = nullptr) {
+        forward_batch_device_impl(T, base, verify, false, false, [&](unsigned l) {
+            if (l != 2 && l != 20 && l != 39) return;
+            const unsigned tap = l == 2 ? 0 : l == 20 ? 1 : 2;
+            const unsigned first = verify ? 0U : T - 1U;
+            float *dst = verify ? eagle->rows.p : eagle->seed.p;
+            hc_read_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T - first), 256, 0, stream>>>(
+                pf.lanes->p + size_t(first) * cfg.hc_count * cfg.hidden,
+                store.f32("hc_head_read.weight"), dst + tap * cfg.hidden, cfg.hidden, cfg.hc_count, gru::taps, !eagle->legacy);
+        }, nullptr, prefill_pos);
+    }
+
+    // DFlash v13 was trained on taps[t] and token[t] predicting t+1..t+4.
+    // Consume pending once and keep its target ID and rollback row before
+    // running the block. GRU instead uses taps[t-1] and both tokens.
+    void dflash_anchor() {
+        auto body = [&]() {
+            gpu::check(STRIX_GN_API(MemcpyAsync)(pf.d_tok_ids->p, d_token_id.p, sizeof(unsigned),
+                                       STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[5].p, 1U);
+            forward_eagle(1, d_mtp_pos[5].p, true);
+            // GDP only snapshots non-final rows. The single anchor is final
+            // here but is the rollback point for a rejected first proposal.
+            for (const auto& [l, st] : gdp_state) {
+                const auto& sn = gdp_snaps.at(l);
+                gpu::check(STRIX_GN_API(MemcpyAsync)(sn.mem->p, st->memory.p, st->memory.n * sizeof(float),
+                                           STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                st->canonicalize(stream);
+                gpu::check(STRIX_GN_API(MemcpyAsync)(sn.hist->p, st->history.p, st->history.n * sizeof(float),
+                                           STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            }
+            argmax_single_device(x_buf.p, d_batch_best_id.p);
+        };
+        if (use_graph) eagle->anchor_graph.launch(stream, body);
+        else body();
+    }
+
+#ifndef __HIPCC__
+    void reset_capture_state() {
+        // Single-slot forward reads these caches and GDP memory/history only.
+        // All clears precede position zero on the same stream.
+        reset_single_gdp();
+        auto clear = [&](auto &buf) {
+            gpu::check(cudaMemsetAsync(buf.p, 0, buf.n * sizeof(*buf.p), stream));
+        };
+        for (auto &entry : attn_cache) {
+            auto &ac = *entry.second;
+            clear(ac.kv);
+            clear(ac.kv_scales);
+            clear(ac.index);
+            clear(ac.index_scales);
+        }
+    }
+
+    // One offline sequence. Each row predicts t+1, including the last prefix row.
+    void dump_draft_captures(const std::filesystem::path &dir, std::vector<unsigned> ids,
+                             bool on_policy = false, unsigned continuation = 0, bool fast = false) {
+        if (ids.empty() || ids.size() > capacity || continuation > capacity - ids.size() ||
+            cfg.n_layers != 40 || cfg.hidden != 3072 || cfg.vocab != 262144)
+            throw std::invalid_argument("draft capture requires Nano and a prompt fitting --ctx");
+        for (unsigned id : ids)
+            if (id >= cfg.vocab) throw std::invalid_argument("draft capture token outside vocabulary");
+        if (!std::filesystem::create_directories(dir))
+            throw std::runtime_error("draft capture requires a new directory");
+        auto open_bin = [&](const char *name) {
+            std::ofstream out(dir / name, std::ios::binary);
+            out.exceptions(std::ios::badbit | std::ios::failbit);
+            return out;
+        };
+        auto hidden = open_bin("hidden.bin");
+        std::ofstream top, scores, greedy;
+        if (fast) greedy = open_bin("greedy_ids.bin");
+        else {
+            top = open_bin("top_ids.bin");
+            scores = open_bin("top_logits.bin");
+        }
+        const auto &w = store.req("output.weight");
+        const unsigned logit_count = fast ? 0U : cfg.vocab;
+        gpu::Buffer<float> raw(fast ? 3U * cfg.hidden : cfg.vocab);
+        std::vector<float> logits(logit_count), h(fast ? 3U * cfg.hidden : cfg.hidden);
+        std::vector<__half> half_h(cfg.hidden);
+        std::vector<int32_t> order(logit_count);
+        for (unsigned i = 0; i < logit_count; ++i) order[i] = int32_t(i);
+        auto read = [&](std::vector<float> &dst, const float *src) {
+            gpu::check(cudaMemcpyAsync(dst.data(), src, dst.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            gpu::check(cudaStreamSynchronize(stream));
+        };
+        const size_t prefix = ids.size();
+        ids.resize(prefix + continuation);
+        // Only generated rows discard prompt taps. Keep the final prompt
+        // token as the anchor and preserve every teacher-forced position.
+        const unsigned start = fast && on_policy ? unsigned(prefix - 1) : 0U;
+        unsigned pos = 0;
+        while (pos < start) {
+            const unsigned t = std::min(prefill_chunk, start - pos);
+            gpu::check(cudaMemcpyAsync(pf.d_tok_ids->p, ids.data() + pos, t * sizeof(unsigned),
+                                       cudaMemcpyHostToDevice, stream));
+            gpu::check(cudaMemcpyAsync(d_pos.p, &pos, sizeof(unsigned), cudaMemcpyHostToDevice, stream));
+            forward_batch_device(t, d_pos.p, false);
+            pos += t;
+        }
+        for (; pos < ids.size(); ++pos) {
+            gpu::check(cudaMemcpyAsync(pf.d_tok_ids->p, &ids[pos], sizeof(unsigned), cudaMemcpyHostToDevice, stream));
+            gpu::check(cudaMemcpyAsync(d_pos.p, &pos, sizeof(unsigned), cudaMemcpyHostToDevice, stream));
+            forward_batch_device_impl(1, d_pos.p, false, false, false, [&](unsigned l) {
+                if (l != 2 && l != 20 && l != 39) return;
+                // Collapse post-layer HC lanes with the model's pre-norm head readout.
+                const unsigned tap = l == 2 ? 0U : l == 20 ? 1U : 2U;
+                float *dst = fast ? raw.p + tap * cfg.hidden : pf.h_raw_all->p;
+                hc_read_batch_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(
+                    pf.lanes->p, store.f32("hc_head_read.weight"), dst, cfg.hidden, cfg.hc_count);
+                if (fast) return;
+                read(h, pf.h_raw_all->p);
+                for (unsigned j = 0; j < cfg.hidden; ++j) half_h[j] = __float2half_rn(h[j]);
+                hidden.write(reinterpret_cast<const char *>(half_h.data()), cfg.hidden * sizeof(__half));
+            });
+            if (fast) {
+                const bool generate = pos + 1U >= prefix && pos + 1U < ids.size();
+                unsigned bad = 0;
+                if (generate) {
+                    argmax_single_device(x_buf.p, d_batch_best_id.p);
+                    gpu::check(cudaMemcpyAsync(&ids[pos + 1U], d_batch_best_id.p, sizeof(unsigned),
+                                               cudaMemcpyDeviceToHost, stream));
+                    gpu::check(cudaMemcpyAsync(&bad, bad_flag.p, sizeof(unsigned), cudaMemcpyDeviceToHost, stream));
+                }
+                read(h, raw.p); // Fence taps and the optional greedy result together.
+                if (generate) {
+                    if (bad || ids[pos + 1U] >= cfg.vocab) throw std::runtime_error("invalid teacher prediction");
+                    greedy.write(reinterpret_cast<const char *>(&ids[pos + 1U]), sizeof(unsigned));
+                }
+                for (unsigned tap = 0; tap < 3; ++tap) {
+                    for (unsigned j = 0; j < cfg.hidden; ++j) {
+                        const float v = h[tap * cfg.hidden + j];
+                        if (!(std::abs(v) <= 65504.f)) throw std::runtime_error("invalid draft tap");
+                        half_h[j] = __float2half_rn(v);
+                    }
+                    hidden.write(reinterpret_cast<const char *>(half_h.data()), cfg.hidden * sizeof(__half));
+                }
+                continue;
+            }
+            gpu::check(cudaMemsetAsync(bad_flag.p, 0, sizeof(unsigned), stream));
+            if (w.dtype == GgmlType::BF16)
+                argmax_bf16_batch_partial_kernel<8, 1, true><<<argmax_blocks, 256, 0, stream>>>(
+                    reinterpret_cast<const std::uint16_t *>(w.dev->p), pf.h_all->p, raw.p, nullptr,
+                    bad_flag.p, 1, cfg.hidden, cfg.vocab);
+            else if (w.dtype == GgmlType::IU4_G64_SOA)
+                argmax_soa_batch_partial_cuda_kernel<true, 8, 1, true>
+                    <<<soa_argmax_blocks, 256, iu4_h2_smem_bytes(1, cfg.hidden), stream>>>(
+                        w.dev->p, pf.h_all->p, raw.p, nullptr, bad_flag.p, cfg.hidden, cfg.vocab);
+            else if (w.dtype == GgmlType::Q8_0_SOA)
+                argmax_soa_batch_partial_cuda_kernel<false, 8, 1, true><<<soa_argmax_blocks, 256, 0, stream>>>(
+                    w.dev->p, pf.h_all->p, raw.p, nullptr, bad_flag.p, cfg.hidden, cfg.vocab);
+            else throw std::runtime_error("unsupported draft capture head");
+            read(logits, raw.p);
+            for (float v : logits)
+                if (!std::isfinite(v)) throw std::runtime_error("nonfinite teacher logits");
+            std::partial_sort(order.begin(), order.begin() + 16, order.end(), [&](int a, int b) {
+                return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+            });
+            if (pos + 1U >= prefix && pos + 1U < ids.size())
+                ids[pos + 1U] = static_cast<unsigned>(order.front());
+            top.write(reinterpret_cast<const char *>(order.data()), 16 * sizeof(int32_t));
+            for (unsigned i = 0; i < 16; ++i)
+                scores.write(reinterpret_cast<const char *>(&logits[order[i]]), sizeof(float));
+        }
+        hidden.close();
+        if (fast) greedy.close();
+        else {
+            top.close();
+            scores.close();
+        }
+        static_assert(sizeof(unsigned) == sizeof(int32_t));
+        auto tokens = open_bin("tokens.bin");
+        tokens.write(reinterpret_cast<const char *>(ids.data()), ids.size() * sizeof(unsigned));
+        tokens.close();
+        auto policy = open_bin("on_policy.bin");
+        policy.put(on_policy ? 1 : 0);
+        policy.close();
+    }
+#endif
+
     void argmax_iu4_device(const Byte *w_iu4, const float *h_batch, unsigned M, unsigned *out_ids,
                            unsigned vocab_n = 0U, unsigned grid_blocks = 0U) {
 #ifdef __HIPCC__
@@ -13971,14 +18444,71 @@ struct NanoRunner {
         const unsigned vn = vocab_n ? vocab_n : cfg.vocab;
         const unsigned gb = grid_blocks ? grid_blocks : argmax_blocks;
         gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+        if ((masked_decode_bm || masked_width(M)) && cfg.hidden % 64U == 0U && gb == (vn + 7U) / 8U) {
+            const auto tile = strix::core::plan_lm_head_tiles(M, {8, 16}).last;
+            auto partial = [&](const auto *x, const float *scales) {
+                if (tile.physical_bm == 16)
+                    strix::core::lm_head_masked_argmax_partial<16><<<gb, 256, 0, stream>>>(
+                        w_iu4, x, scales, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, vn, tile);
+                else
+                    strix::core::lm_head_masked_argmax_partial<8><<<gb, 256, 0, stream>>>(
+                        w_iu4, x, scales, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, vn, tile);
+            };
+            if (t8_q8_1_enabled()) {
+                auto [q, scales] = q8_scratch(M, cfg.hidden);
+                const unsigned groups = M * (cfg.hidden >> 6);
+                strix::core::act_q8_1::quantize_f32_to_q8_1_g64_kernel<<<(groups + 3U) / 4U, 128, 0, stream>>>(
+                    h_batch, q, scales, M, cfg.hidden);
+                partial(q, scales);
+            } else {
+                partial(h_batch, nullptr);
+            }
+            strix::core::lm_head_masked_argmax_final<<<M, 256, 0, stream>>>(
+                d_batch_part_val.p, d_batch_part_id.p, gb, out_ids, d_batch_best_val.p);
+            return;
+        }
         for (unsigned off = 0U; off < M;) {
             const unsigned rem = M - off;
             const float *ho = h_batch + size_t(off) * cfg.hidden;
             float *pvo = d_batch_part_val.p + size_t(off) * gb;
             unsigned *pio = d_batch_part_id.p + size_t(off) * gb;
-            if (rem >= 8U) {
-                argmax_iu4_g64_soa_batch_partial_kernel<8, 8><<<gb, 256, 0, stream>>>(
-                    w_iu4, ho, pvo, pio, bad_flag.p, cfg.hidden, vn);
+            if (rem >= 16U && t8_q8_1_enabled() && (cfg.hidden & 63U) == 0U) {
+                const unsigned n_groups = cfg.hidden >> 6;
+                const size_t q_bytes = size_t(16U) * cfg.hidden;
+                const size_t s_elems = size_t(16U) * n_groups;
+                const size_t need_bytes = q_bytes + s_elems * sizeof(float);
+                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                    pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
+                }
+                auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
+                auto *s_buf = reinterpret_cast<float *>(q_buf + q_bytes);
+                const unsigned total_groups = 16U * n_groups;
+                strix::core::act_q8_1::quantize_f32_to_q8_1_g64_kernel<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(
+                    ho, q_buf, s_buf, 16U, cfg.hidden);
+                argmax_iu4_g64_soa_batch_q8_1_partial_kernel<8, 16><<<gb, 256, 0, stream>>>(
+                    w_iu4, q_buf, s_buf, pvo, pio, bad_flag.p, cfg.hidden, vn);
+                off += 16U;
+            } else if (rem >= 8U) {
+                const bool use_t8_q8_1 = t8_q8_1_enabled();
+                if (use_t8_q8_1 && (cfg.hidden & 63U) == 0U) {
+                    const unsigned n_groups = cfg.hidden >> 6;
+                    const size_t q_bytes = size_t(8U) * cfg.hidden;
+                    const size_t s_elems = size_t(8U) * n_groups;
+                    const size_t need_bytes = q_bytes + s_elems * sizeof(float);
+                    if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                        pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
+                    }
+                    auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
+                    auto *s_buf = reinterpret_cast<float *>(q_buf + q_bytes);
+                    const unsigned total_groups = 8U * n_groups;
+                    strix::core::act_q8_1::quantize_f32_to_q8_1_g64_kernel<<<(total_groups + 3U) / 4U, 128, 0, stream>>>(
+                        ho, q_buf, s_buf, 8U, cfg.hidden);
+                    argmax_iu4_g64_soa_batch_q8_1_partial_kernel<8, 8><<<gb, 256, 0, stream>>>(
+                        w_iu4, q_buf, s_buf, pvo, pio, bad_flag.p, cfg.hidden, vn);
+                } else {
+                    argmax_iu4_g64_soa_batch_partial_kernel<8, 8><<<gb, 256, 0, stream>>>(
+                        w_iu4, ho, pvo, pio, bad_flag.p, cfg.hidden, vn);
+                }
                 off += 8U;
             } else if (rem >= 6U) {
                 argmax_iu4_g64_soa_batch_partial_kernel<8, 6><<<gb, 256, 0, stream>>>(
@@ -14011,7 +18541,7 @@ struct NanoRunner {
 
     void argmax_draft_device(const float *h, unsigned *out_id) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world > 1U && !window_ring_mode) {
+        if (active_vocab_half()) {
             if (draft_shortlist_enabled) {
                 if (draft_shortlist_replicated && draft_head_shortlist_iu4 && draft_shortlist_to_vocab &&
                     draft_shortlist_k > 0U) {
@@ -14074,15 +18604,87 @@ struct NanoRunner {
         argmax_single_device(h, out_id);
     }
 
+#ifndef __HIPCC__
+    void argmax_soa_batch_device(const Byte *weights, bool is_iu4, const float *h_batch, unsigned M,
+                                 unsigned rows, unsigned blocks, unsigned *out_ids) {
+        if (M == 0U || M > argmax_batch_cap)
+            throw std::invalid_argument("argmax_soa_batch_device: unsupported batch width M=" + std::to_string(M));
+        gpu::check(cudaMemsetAsync(bad_flag.p, 0, sizeof(unsigned), stream));
+        auto dispatch = [&](auto iu4_tag) {
+            constexpr bool IU4 = decltype(iu4_tag)::value;
+            unsigned off = 0U;
+            auto launch = [&](auto bm_tag) {
+                constexpr int BM = decltype(bm_tag)::value;
+                const unsigned smem = IU4 ? iu4_h2_smem_bytes(BM, cfg.hidden) : 0U;
+                // Keep the split if a wider IU4 tile would switch from half to float inputs.
+                const unsigned min_m = BM == 8 && (!IU4 || smem != 0U) ? 5U : BM;
+                if (M - off < min_m) return;
+                if constexpr (IU4)
+                    ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, BM>, smem);
+                do {
+                    const unsigned valid_m = std::min<unsigned>(BM, M - off);
+                    const float *x = h_batch + size_t(off) * cfg.hidden;
+                    if constexpr (BM == 8) {
+                        // Pad only the final 5..7 rows so all SoA dot paths can read a full tile.
+                        if (valid_m < BM) {
+                            const size_t n = size_t(valid_m) * cfg.hidden;
+                            gpu::check(cudaMemcpyAsync(d_argmax_tail.p, x, n * sizeof(float),
+                                                       cudaMemcpyDeviceToDevice, stream));
+                            gpu::check(cudaMemsetAsync(d_argmax_tail.p + n, 0,
+                                                       (BM - valid_m) * cfg.hidden * sizeof(float), stream));
+                            x = d_argmax_tail.p;
+                        }
+                    }
+                    const size_t part = size_t(off) * blocks;
+                    argmax_soa_batch_partial_cuda_kernel<IU4, 8, BM><<<blocks, 256, smem, stream>>>(
+                        weights, x, d_batch_part_val.p + part,
+                        d_batch_part_id.p + part, bad_flag.p, cfg.hidden, rows, valid_m);
+                    off += valid_m;
+                } while (M - off >= min_m);
+            };
+            launch(std::integral_constant<int, 8>{});
+            launch(std::integral_constant<int, 4>{});
+            launch(std::integral_constant<int, 3>{});
+            launch(std::integral_constant<int, 2>{});
+            launch(std::integral_constant<int, 1>{});
+        };
+        if (is_iu4) dispatch(std::true_type{});
+        else dispatch(std::false_type{});
+        argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, blocks,
+                                                         out_ids, d_batch_best_val.p);
+    }
+#endif
+
     void argmax_batch_device(const float *h_batch, unsigned M) {
         if (M == 0U || M > argmax_batch_cap) {
             throw std::invalid_argument("argmax_batch_device: unsupported batch width M=" + std::to_string(M) +
                                         " (expected 1.." + std::to_string(argmax_batch_cap) + ")");
         }
+        // Preserve the batch scorer, including TURBO T8 Q8_1 activation rounding.
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world > 1U && !window_ring_mode) {
+        if (active_vocab_half()) {
             const auto &out_w = store.req("output.weight");
-            if (use_iu4_head) {
+            if (rotated_half && M >= 1U && M <= rot::max_batch) {
+                const auto verify = [&]<unsigned N>() {
+                    gpu::check(rot::launch_batch<N>(rotated_half->index.p, rotated_half->scratch.p,
+                                                    rotated_half->head, h_batch, bad_flag.p,
+                                                    d_batch_part_val.p, d_batch_part_id.p,
+                                                    rotated_half->sigma, stream));
+                };
+                switch (M) {
+                    case 1: verify.template operator()<1>(); break;
+                    case 2: verify.template operator()<2>(); break;
+                    case 3: verify.template operator()<3>(); break;
+                    case 4: verify.template operator()<4>(); break;
+                    case 5: verify.template operator()<5>(); break;
+                    case 6: verify.template operator()<6>(); break;
+                    case 7: verify.template operator()<7>(); break;
+                    case 8: verify.template operator()<8>(); break;
+                }
+                argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
+                                                                 rot::partials, d_batch_best_id.p,
+                                                                 d_batch_best_val.p);
+            } else if (use_iu4_head) {
                 if (out_w.dtype != GgmlType::IU4_G64_SOA) {
                     throw std::invalid_argument("argmax_batch_device: use_iu4_head set but output.weight is not IU4_G64_SOA");
                 }
@@ -14145,64 +18747,8 @@ struct NanoRunner {
         const auto &out_w = store.req("output.weight");
 #ifndef __HIPCC__
         if (out_w.dtype == GgmlType::IU4_G64_SOA || out_w.dtype == GgmlType::Q8_0_SOA) {
-            gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
-            const bool is_iu4 = (out_w.dtype == GgmlType::IU4_G64_SOA);
-            auto launch = [&](auto iu4_tag, auto bm_tag) {
-                const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(M, cfg.hidden) : 0U;
-                if constexpr (decltype(iu4_tag)::value)
-                    ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, decltype(bm_tag)::value>, h2_smem);
-                argmax_soa_batch_partial_cuda_kernel<decltype(iu4_tag)::value, 8, decltype(bm_tag)::value><<<soa_argmax_blocks, 256, h2_smem, stream>>>(
-                    out_w.dev->p, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, cfg.vocab);
-            };
-            if (is_iu4) {
-                if (M == 1) launch(std::true_type{}, std::integral_constant<int, 1>{});
-                else if (M == 2) launch(std::true_type{}, std::integral_constant<int, 2>{});
-                else if (M == 3) launch(std::true_type{}, std::integral_constant<int, 3>{});
-                else if (M == 4) launch(std::true_type{}, std::integral_constant<int, 4>{});
-                else if (M == 8) launch(std::true_type{}, std::integral_constant<int, 8>{});
-                else if (M >= 16U && (M % 8U) == 0U) {
-                    const unsigned s8 = iu4_h2_smem_bytes(8U, cfg.hidden);
-                    ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 8>, s8);
-                    for (unsigned off = 0U; off < M; off += 8U) {
-                        argmax_soa_batch_partial_cuda_kernel<true, 8, 8><<<soa_argmax_blocks, 256, s8, stream>>>(
-                            out_w.dev->p, h_batch + size_t(off) * cfg.hidden,
-                            d_batch_part_val.p + size_t(off) * soa_argmax_blocks,
-                            d_batch_part_id.p + size_t(off) * soa_argmax_blocks,
-                            bad_flag.p, cfg.hidden, cfg.vocab);
-                    }
-                } else {
-                    for (unsigned m = 0; m < M; ++m)
-                        argmax_soa_batch_partial_cuda_kernel<true, 8, 1><<<soa_argmax_blocks, 256, iu4_h2_smem_bytes(1U, cfg.hidden), stream>>>(
-                            out_w.dev->p, h_batch + size_t(m) * cfg.hidden,
-                            d_batch_part_val.p + size_t(m) * soa_argmax_blocks,
-                            d_batch_part_id.p + size_t(m) * soa_argmax_blocks,
-                            bad_flag.p, cfg.hidden, cfg.vocab);
-                }
-            } else {
-                if (M == 1) launch(std::false_type{}, std::integral_constant<int, 1>{});
-                else if (M == 2) launch(std::false_type{}, std::integral_constant<int, 2>{});
-                else if (M == 3) launch(std::false_type{}, std::integral_constant<int, 3>{});
-                else if (M == 4) launch(std::false_type{}, std::integral_constant<int, 4>{});
-                else if (M == 8) launch(std::false_type{}, std::integral_constant<int, 8>{});
-                else if (M >= 16U && (M % 8U) == 0U) {
-                    for (unsigned off = 0U; off < M; off += 8U) {
-                        argmax_soa_batch_partial_cuda_kernel<false, 8, 8><<<soa_argmax_blocks, 256, 0, stream>>>(
-                            out_w.dev->p, h_batch + size_t(off) * cfg.hidden,
-                            d_batch_part_val.p + size_t(off) * soa_argmax_blocks,
-                            d_batch_part_id.p + size_t(off) * soa_argmax_blocks,
-                            bad_flag.p, cfg.hidden, cfg.vocab);
-                    }
-                } else {
-                    for (unsigned m = 0; m < M; ++m)
-                        argmax_soa_batch_partial_cuda_kernel<false, 8, 1><<<soa_argmax_blocks, 256, 0, stream>>>(
-                            out_w.dev->p, h_batch + size_t(m) * cfg.hidden,
-                            d_batch_part_val.p + size_t(m) * soa_argmax_blocks,
-                            d_batch_part_id.p + size_t(m) * soa_argmax_blocks,
-                            bad_flag.p, cfg.hidden, cfg.vocab);
-                }
-            }
-            argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, soa_argmax_blocks,
-                                                             d_batch_best_id.p, d_batch_best_val.p);
+            argmax_soa_batch_device(out_w.dev->p, out_w.dtype == GgmlType::IU4_G64_SOA, h_batch, M,
+                                    cfg.vocab, soa_argmax_blocks, d_batch_best_id.p);
             return;
         }
         if (screened_head && M <= 4U) {
@@ -14235,11 +18781,76 @@ struct NanoRunner {
                                                          d_batch_best_id.p, d_batch_best_val.p);
     }
 
+    std::unique_ptr<gpu::Buffer<double>> iu4_sums;
+    std::unique_ptr<gpu::Buffer<unsigned>> iu4_mask;
+
     void argmax_single_device(const float *h, unsigned *out_id) {
+        if (rotated) {
+            gpu::check(rot::launch(rotated->index.p, rotated->scratch.p, rotated->head, h, bad_flag.p,
+                                   d_batch_part_val.p, d_batch_part_id.p, rotated->sigma, stream));
+            argmax_batch_final_kernel<<<1, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
+                                                             rot::partials, out_id, d_batch_best_val.p);
+            prof_dec_mark(&dec_prof.output_head_ms);
+            return;
+        }
+        if (iu4_mask) {
+            const auto &head = store.req("output.weight");
+            const auto *w = head.dev->p;
+            const unsigned k = cfg.hidden, rows = cfg.vocab, groups = k / 64U;
+            const auto *scales = reinterpret_cast<const std::uint16_t *>(w + size_t(rows) * (k / 2U));
+            auto *mask = iu4_mask->p;
+            auto *values = d_batch_part_val.p;
+            auto *ids = d_batch_part_id.p;
+            gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+#ifdef __HIPCC__
+            const unsigned blocks = argmax_blocks;
+            const bool half_acc = false;
+            if (iu4_greedy) {
+                gpu::check(STRIX_GN_API(MemsetAsync)(mask, 0, (size_t(rows) + 2U) * sizeof(unsigned), stream));
+                gpu::check(iu4_device::launch<3072, true>(iu4_greedy->index.p, iu4_greedy->scratch.p,
+                    h, 1U, nullptr, stream, {}, true, mask));
+            }
+#else
+            const unsigned blocks = soa_argmax_blocks, smem = iu4_h2_smem_bytes(1U, k);
+            const bool half_acc = smem != 0;
+#endif
+            if (!iu4_greedy) {
+                // Sample the first eight rows with the same arithmetic and full scale offset.
+#ifdef __HIPCC__
+                argmax_iu4_g64_soa_batch_partial_kernel<8, 1><<<1, 256, 0, stream>>>(
+                    w, h, values, ids, bad_flag.p, k, rows);
+#else
+                argmax_soa_batch_partial_cuda_kernel<true, 8, 1, false, true><<<1, 256, smem, stream>>>(
+                    w, h, values, ids, bad_flag.p, k, rows);
+#endif
+                iu4_screen::prepare<<<(groups + 127U) / 128U, 128, 0, stream>>>(
+                    h, groups, half_acc, iu4_sums->p, mask);
+                iu4_screen::screen<<<(rows + 127U) / 128U, 128, 0, stream>>>(
+                    iu4_sums->p, groups, scales, rows, values, mask);
+            }
+#ifdef __HIPCC__
+            argmax_iu4_g64_soa_batch_partial_kernel<8, 1, true><<<blocks, 256, 0, stream>>>(
+                w, h, values, ids, bad_flag.p, k, rows, mask);
+#else
+            argmax_soa_batch_partial_cuda_kernel<true, 8, 1, false, false, true><<<blocks, 256, smem, stream>>>(
+                w, h, values, ids, bad_flag.p, k, rows, 1U, mask);
+#endif
+            argmax_batch_final_kernel<<<1, 256, 0, stream>>>(values, ids, blocks, out_id, d_batch_best_val.p);
+            prof_dec_mark(&dec_prof.output_head_ms);
+            if (dec_prof_active) dec_prof.output_head_bytes += head.dev->n;
+            return;
+        }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world > 1U && !window_ring_mode) {
+        if (active_vocab_half()) {
             const auto &out_w = store.req("output.weight");
-            if (use_iu4_head) {
+            if (rotated_half) {
+                gpu::check(rot::launch(rotated_half->index.p, rotated_half->scratch.p,
+                                       rotated_half->head, h, bad_flag.p,
+                                       d_batch_part_val.p, d_batch_part_id.p,
+                                       rotated_half->sigma, stream));
+                argmax_batch_final_kernel<<<1, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
+                                                                 rot::partials, out_id, d_batch_best_val.p);
+            } else if (use_iu4_head) {
                 if (out_w.dtype != GgmlType::IU4_G64_SOA) {
                     throw std::invalid_argument("argmax_single_device: use_iu4_head set but output.weight is not IU4_G64_SOA");
                 }
@@ -14331,10 +18942,104 @@ struct NanoRunner {
         if (dec_prof_active) dec_prof.output_head_bytes += out_w.dev->n;
     }
 
-    // Entire MTP draft+verify round for fixed K in [1..3] (100% CUDA Graph capturable!)
-    void mtp_round_body(unsigned K, bool h_first) {
+    // Pair each hidden row with the following token, including across chunk boundaries.
+    void warm_mtp_boundary(unsigned pos, bool h_first) {
+        if (pos) {
+            const unsigned prev = pos - 1U;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(d_mtp_pos[0].p, &prev, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyHostToDevice), stream));
+            warm_mtp_kv_batch(1U, pf.d_tok_ids->p, mtp_prev_h.p, d_mtp_pos[0].p, h_first);
+        }
+    }
+
+    // The pending token is already in pf.d_tok_ids and d_pos holds its target position.
+    void forward_mtp_ar(unsigned pos, unsigned pending, strix::lookup::HistoryCopyRing *history,
+                        bool pre_norm, bool h_first, bool graph = false) {
+        // Stage the changing position outside capture. Host history advances on every replay.
+        if (graph) {
+            const unsigned prev = pos - 1U;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(d_mtp_pos[0].p, &prev, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyHostToDevice), stream));
+        }
+        auto body = [&]() {
+            if (graph)
+                warm_mtp_kv_batch(1U, pf.d_tok_ids->p, mtp_prev_h.p, d_mtp_pos[0].p, h_first);
+            else
+                warm_mtp_boundary(pos, h_first);
+            forward_batch_device(1, d_pos.p, false);
+            const float *h = pre_norm ? pf.h_raw_all->p : pf.h_all->p;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(mtp_prev_h.p, h, cfg.hidden * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        };
+        if (graph) mtp_ar_graph.launch(stream, body);
+        else body();
+        if (history) history->append(pending);
+    }
+
+    void warm_mtp_chunk(unsigned pos, unsigned t, bool pre_norm = false, bool h_first = false) {
+        const float *h = pre_norm ? pf.h_raw_all->p : pf.h_all->p;
+        warm_mtp_boundary(pos, h_first);
+        if (t > 1U) warm_mtp_kv_batch(t - 1U, pf.d_tok_ids->p + 1U, h, d_pos.p, h_first);
+        gpu::check(STRIX_GN_API(MemcpyAsync)(mtp_prev_h.p, h + size_t(t - 1U) * cfg.hidden,
+                                             cfg.hidden * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
+    }
+
+    // Ring window variant: both ranks know the full prompt, so the owner warms all rows
+    // whose next token exists (the final prompt window warms rows - 1).
+    void warm_mtp_window(unsigned start, unsigned rows, const unsigned *next_tokens_host,
+                         bool has_next, bool pre_norm = false, bool h_first = false) {
+        const unsigned t_warm = has_next ? rows : (rows > 0U ? rows - 1U : 0U);
+        if (t_warm == 0U || !mtp_drafter) return;
+        (void)start;
+        const float *h = pre_norm ? pf.h_raw_all->p : pf.h_all->p;
+        gpu::check(STRIX_GN_API(MemcpyAsync)(pf.d_tok_ids->p, next_tokens_host,
+                                             t_warm * sizeof(unsigned),
+                                             STRIX_GN_API(MemcpyHostToDevice), stream));
+        warm_mtp_kv_batch(t_warm, pf.d_tok_ids->p, h, d_pos.p, h_first);
+    }
+
+    // Entire MTP draft+verify round for fixed K in [1..5] (100% CUDA Graph capturable!)
+    void mtp_round_body(unsigned K, bool h_first, unsigned copied = 0U) {
         const auto *emb_p = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
         const float *prev_h_ptr = mtp_prev_h.p;
+#ifdef __HIPCC__
+        if (eagle && eagle->block) {
+            eagle->device_block->propose(eagle->proposal_taps(), d_token_id.p, d_draft_ids.p, stream);
+#else
+        if (eagle && (eagle->flash || eagle->host)) {
+            if (eagle->flash)
+                eagle->flash->launch(eagle->proposal_taps(), d_token_id.p, d_draft_ids.p, K, stream);
+            if (spec_timing) spec_timing->mark(1, stream);
+#endif
+            if (eagle->needs_anchor()) {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(pf.d_tok_ids->p, d_draft_ids.p, K * sizeof(unsigned),
+                                           STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[5].p, 2U);
+                eagle->verifying_block = true;
+                forward_batch_device(K, d_mtp_pos[5].p, true);
+                eagle->verifying_block = false;
+                argmax_batch_device(pf.h_all->p, K);
+#ifndef __HIPCC__
+                if (spec_timing) spec_timing->mark(2, stream);
+#endif
+            } else {
+                verify_draft(K);
+            }
+            return;
+        }
+#ifndef __HIPCC__
+        if (spec_timing) spec_timing->mark(0, stream);
+#endif
+        if (eagle && eagle->factorized) {
+            auto& draft = *eagle->factorized;
+            FactorizedGru::Kernel::draft(draft.weights, draft.state.p, eagle->seed.p, eagle->d_prev_token.p,
+                                         reinterpret_cast<const int*>(d_token_id.p),
+                                         reinterpret_cast<int*>(d_draft_ids.p), K, stream);
+        } else if (eagle) {
+            gru::draft_round(eagle->legacy->weights, eagle->legacy->workspace.p, eagle->seed.p,
+                             eagle->d_prev_token.p, reinterpret_cast<const int*>(d_token_id.p),
+                             reinterpret_cast<int*>(d_draft_ids.p), K, stream);
+        } else
         for (unsigned k = 0; k < K; ++k) {
             const unsigned *tok_ptr = (k == 0) ? d_token_id.p : (d_draft_ids.p + (k - 1));
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -14346,7 +19051,7 @@ struct NanoRunner {
                     embed_replicate_device_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(
                         emb_p, tok_ptr, mtp_emb_buf.p, nullptr, cfg.hidden, 0);
                     mtp_drafter->draft_step_ep2_pre(mtp_emb_buf.p, prev_h_ptr, d_mtp_pos[k].p, stream,
-                                                    h_first, skip_indexer);
+                                                    h_first, skip_indexer || drafter_skip_indexer, draft_scratch());
                 };
                 if (use_mg) mg.pre_graph.launch(stream, emit_pre);
                 else emit_pre();
@@ -14400,22 +19105,120 @@ struct NanoRunner {
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_dense_ms); } : std::function<void()>{},
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_moe_ms); } : std::function<void()>{},
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_other_ms); } : std::function<void()>{},
-                                    skip_indexer);
-            argmax_draft_device(mtp_h_out.p, d_draft_ids.p + k);
+                                    skip_indexer || drafter_skip_indexer, draft_scratch());
+            // Advance KV and hidden state through copied inputs so a learned tail
+            // conditions on the actual prefix. Only skip the copied output heads.
+            if (k >= copied) argmax_draft_device(mtp_h_out.p, d_draft_ids.p + k);
             prof_dec_mark(&dec_prof.draft_head_ms);
             prev_h_ptr = mtp_h_out.p;
         }
+#ifndef __HIPCC__
+        if (spec_timing) spec_timing->mark(1, stream);
+#endif
+        verify_draft(K);
+    }
+
+    // Only the predictor changes on a history hit. Keep its KV current and run
+    // the same target verification, snapshot rollback and acceptance checks.
+    bool try_history_copy(strix::lookup::HistoryCopyRing &history, unsigned pending, unsigned K, bool h_first,
+                          const strix::lookup::HistoryCopyProposal *candidate) {
+        const auto proposal = candidate ? *candidate : strix::lookup::propose_history_copy(history, pending, K);
+        history.append(pending);
+        if (!proposal.count) return false;
+        gpu::check(STRIX_GN_API(MemcpyAsync)(d_draft_ids.p, proposal.tokens, proposal.count * sizeof(unsigned),
+                                             STRIX_GN_API(MemcpyHostToDevice), stream));
+        auto body = [&]() {
+            if (candidate) {
+                verify_draft(K);
+            } else if (K == 1U) {
+                warm_mtp_kv_batch(1U, d_token_id.p, mtp_prev_h.p, d_pos.p, h_first);
+                verify_draft(1U);
+            } else {
+                mtp_round_body(K, h_first, proposal.count);
+            }
+        };
+        // TP2 verifies via forward_batch_device's split EP graphs (ep_fwd_graphs[T][1], T<=kEpMaxGraphT).
+        if (use_graph && ep_world == 1U) mtp_copy_graphs[candidate ? 0U : K][proposal.count].launch(stream, body);
+        else body();
+        return true;
+    }
+
+    // Verification leaves d_pos at pending_pos - 1. Pair the pending token
+    // with the previous hidden state and each accepted token with its predecessor.
+    void warm_verified_copy(unsigned accepted, const float *hidden, bool h_first) {
+        const size_t bytes = cfg.hidden * sizeof(float);
+        gpu::check(STRIX_GN_API(MemcpyAsync)(pf.x->p, mtp_prev_h.p, bytes, STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        if (accepted)
+            gpu::check(STRIX_GN_API(MemcpyAsync)(pf.x->p + cfg.hidden, hidden, accepted * bytes,
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        // The concat kernel consumes x before warmup reuses it as norm scratch.
+        warm_mtp_kv_batch(accepted + 1U, pf.d_tok_ids->p, pf.x->p, d_pos.p, h_first);
+    }
+
+    void verify_draft(unsigned K) {
         // Build verify batch V = [next_id, draft[0..K-1]] at target pos = *d_pos + 1
         mtp_build_verify_ids_kernel<<<1, K + 1, 0, stream>>>(d_token_id.p, d_draft_ids.p, pf.d_tok_ids->p, K);
-        mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[3].p, 1U);
+        mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[5].p, 1U);
         prof_dec_mark(&dec_prof.draft_other_ms);
-        forward_batch_device(K + 1, d_mtp_pos[3].p, true);
-        argmax_batch_device(pf.h_all->p, K + 1);
+#ifdef __HIPCC__
+        // W12-8: route single-slot K=4..6 (T=5..7) through masked BM8 Q8_1 dense + head (-14 to -17 ms/pass).
+        struct RestoreBM {
+            unsigned &bm;
+            unsigned old;
+            ~RestoreBM() { bm = old; }
+        } restore_bm{masked_decode_bm,
+                     std::exchange(masked_decode_bm,
+                                   !eagle && K >= 4U && K <= 6U && t8_q8_1_turbo_default() &&
+                                           t8_q8_1_enabled() && is_gfx1151_wave32()
+                                       ? 8U
+                                       : 0U)};
+#endif
+        if (eagle) forward_eagle(K + 1, d_mtp_pos[5].p, true);
+        else
+            forward_batch_device(K + 1, d_mtp_pos[5].p, true);
+        if (rotated && K >= 1U && K < rot::max_batch) {
+            const auto verify = [&]<unsigned N>() {
+                gpu::check(rot::launch_batch<N>(rotated->index.p, rotated->scratch.p, rotated->head, pf.h_all->p,
+                                                bad_flag.p, d_batch_part_val.p, d_batch_part_id.p, rotated->sigma, stream));
+            };
+            switch (K) {
+                case 1: verify.template operator()<2>(); break;
+                case 2: verify.template operator()<3>(); break;
+                case 3: verify.template operator()<4>(); break;
+                case 4: verify.template operator()<5>(); break;
+                case 5: verify.template operator()<6>(); break;
+                case 6: verify.template operator()<7>(); break;
+                case 7: verify.template operator()<8>(); break;
+            }
+            argmax_batch_final_kernel<<<K + 1, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
+                                                                 rot::partials, d_batch_best_id.p, d_batch_best_val.p);
+        } else
+            argmax_batch_device(pf.h_all->p, K + 1);
+#ifndef __HIPCC__
+        if (spec_timing) spec_timing->mark(2, stream);
+#endif
         prof_dec_mark(&dec_prof.output_head_ms);
     }
 
-#ifndef __HIPCC__
     void argmax_draft_batch_device(const float *h_batch, unsigned M, unsigned *out_ids) {
+#ifdef __HIPCC__
+        const bool use_sl = (draft_head_shortlist_iu4 && draft_shortlist_to_vocab && draft_shortlist_k > 0U);
+        if (use_sl) {
+            argmax_iu4_device(draft_head_shortlist_iu4->p, h_batch, M, out_ids,
+                              draft_shortlist_k, draft_shortlist_blocks);
+            strix::hip::core::nano_slot::map_shortlist_ids_batch_kernel<<<1, M, 0, stream>>>(
+                out_ids, draft_shortlist_to_vocab->p, M);
+        } else if (draft_head_iu4) {
+            argmax_iu4_device(draft_head_iu4->p, h_batch, M, out_ids);
+        } else {
+            const auto &ow = store.req("output.weight");
+            if (ow.dtype == GgmlType::IU4_G64_SOA) {
+                argmax_iu4_device(ow.dev->p, h_batch, M, out_ids);
+            } else {
+                throw std::runtime_error("argmax_draft_batch_device on HIP requires IU4 draft head or IU4 output.weight");
+            }
+        }
+#else
         const bool use_sl = (draft_head_shortlist_iu4 && draft_shortlist_to_vocab && draft_shortlist_k > 0U);
         const Byte *w_ptr = use_sl ? draft_head_shortlist_iu4->p
                                    : (draft_head_iu4 ? draft_head_iu4->p : store.req("output.weight").dev->p);
@@ -14423,67 +19226,196 @@ struct NanoRunner {
         const unsigned blocks = use_sl ? draft_shortlist_blocks : soa_argmax_blocks;
         const bool is_iu4 = use_sl || (draft_head_iu4 != nullptr) ||
                             (store.req("output.weight").dtype == GgmlType::IU4_G64_SOA);
-        gpu::check(cudaMemsetAsync(bad_flag.p, 0, sizeof(unsigned), stream));
-        auto launch = [&](auto iu4_tag, auto bm_tag) {
-            const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(M, cfg.hidden) : 0U;
-            if constexpr (decltype(iu4_tag)::value)
-                ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, decltype(bm_tag)::value>, h2_smem);
-            argmax_soa_batch_partial_cuda_kernel<decltype(iu4_tag)::value, 8, decltype(bm_tag)::value><<<blocks, 256, h2_smem, stream>>>(
-                w_ptr, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, rows);
-        };
-        if (is_iu4) {
-            if (M == 2) launch(std::true_type{}, std::integral_constant<int, 2>{});
-            else if (M == 4) launch(std::true_type{}, std::integral_constant<int, 4>{});
-            else if (M == 8) launch(std::true_type{}, std::integral_constant<int, 8>{});
-            else {
-                for (unsigned m = 0; m < M; ++m)
-                    argmax_soa_batch_partial_cuda_kernel<true, 8, 1><<<blocks, 256, iu4_h2_smem_bytes(1U, cfg.hidden), stream>>>(
-                        w_ptr, h_batch + size_t(m) * cfg.hidden,
-                        d_batch_part_val.p + size_t(m) * blocks, d_batch_part_id.p + size_t(m) * blocks,
-                        bad_flag.p, cfg.hidden, rows);
-            }
-        } else {
-            if (M == 2) launch(std::false_type{}, std::integral_constant<int, 2>{});
-            else if (M == 4) launch(std::false_type{}, std::integral_constant<int, 4>{});
-            else if (M == 8) launch(std::false_type{}, std::integral_constant<int, 8>{});
-            else {
-                for (unsigned m = 0; m < M; ++m)
-                    argmax_soa_batch_partial_cuda_kernel<false, 8, 1><<<blocks, 256, 0, stream>>>(
-                        w_ptr, h_batch + size_t(m) * cfg.hidden,
-                        d_batch_part_val.p + size_t(m) * blocks, d_batch_part_id.p + size_t(m) * blocks,
-                        bad_flag.p, cfg.hidden, rows);
-            }
-        }
-        argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, blocks,
-                                                         out_ids, d_batch_best_val.p);
+        argmax_soa_batch_device(w_ptr, is_iu4, h_batch, M, rows, blocks, out_ids);
         if (use_sl)
             map_shortlist_ids_batch_kernel<<<1, M, 0, stream>>>(out_ids, draft_shortlist_to_vocab->p, M);
+#endif
     }
 
     void draft_step_multislot(unsigned C, const float *emb_b, const float *prev_h_b,
-                              const unsigned *d_mtp_pos_per_slot, float *out_h_b, bool h_first) {
+                              const unsigned *d_mtp_pos_per_slot, float *out_h_b, bool h_first,
+                              const unsigned *warm_accept = nullptr) {
         const std::string p = "blk." + std::to_string(mtp_drafter->layer_idx) + ".";
         auto &ms = mtp_drafter->store;
         auto &mc = mtp_drafter->cfg;
         const unsigned H = cfg.hidden;
+#ifdef __HIPCC__
+        strix::hip::core::nano_slot::mtp_concat_norm_batch_kernel<<<C, 256, 0, stream>>>(
+            emb_b, prev_h_b, ms.f32(p + "nextn.enorm.weight"), ms.f32(p + "nextn.hnorm.weight"),
+            mtp_eh_cat_slots->p, H, mc.rms_eps, h_first);
+        launch_matmat_from(ms, p + "nextn.eh_proj.weight", mtp_eh_cat_slots->p, pf.h_all->p, C, H * 2U, H);
+        strix::hip::core::nano_slot::rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+            pf.h_all->p, pf.x->p, ms.f32(p + "attn_norm.weight"), H, mc.rms_eps);
+        const unsigned rq = mc.attn_heads * mc.head_dim, rk = mc.head_dim, rv = mc.head_dim;
+        const unsigned ri = skip_indexer ? 0U : mc.idx_dim;
+        if (!warm_accept) launch_matmat_from(ms, p + "attn_q.weight", pf.x->p, pf.attn_q->p, C, H, rq);
+        launch_matmat_from(ms, p + "attn_k.weight", pf.x->p, pf.attn_k->p, C, H, rk, -1.f, false, false, warm_accept == nullptr);
+        launch_matmat_from(ms, p + "attn_v.weight", pf.x->p, pf.attn_v->p, C, H, rv, -1.f, false, false, true);
+        if (!skip_indexer) launch_matmat_from(ms, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, C, H, ri, -1.f, false, false, true);
+        if (!skip_indexer)
+            layernorm_batch_kernel<<<C, 256, 0, stream>>>(
+                pf.idx_k->p, pf.idx_k->p, ms.f32(p + "indexer.k_norm.weight"), ms.f32(p + "indexer.k_norm.bias"), ri, mc.ln_eps);
+        auto &as = *mtp_drafter->attn_cache_slots;
+        strix::hip::core::nano_slot::attn_cache_append_multislot_dev_kernel<<<C, 96, 0, stream>>>(
+            as.kv.p, as.kv_scales.p, as.index.p, as.index_scales.p,
+            pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_mtp_pos_per_slot, as.d,
+            skip_indexer ? 0U : as.m,
+            as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride, warm_accept);
+        if (warm_accept) return;
+        strix::hip::core::nano_slot::attn_decode_mqa_multislot_dev_kernel<<<dim3(mc.attn_heads, C), 256, as.d * sizeof(float), stream>>>(
+            as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_mtp_pos_per_slot, mc.attn_heads, as.d,
+            as.kv_stride, as.kv_sc_stride);
+        launch_matmat_from(ms, p + "attn_output.weight", pf.attn_out->p, pf.y->p, C, rq, H);
+        strix::hip::core::nano_slot::mtp_add2_batch_kernel<<<(C * H + 255U) / 256U, 256, 0, stream>>>(pf.h_all->p, pf.y->p, nullptr, C * H);
+        strix::hip::core::nano_slot::rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+            pf.h_all->p, pf.shortcut->p, ms.f32(p + "ffn_pre_exp_norm.weight"), H, mc.rms_eps);
+        strix::hip::core::nano_slot::rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+            pf.h_all->p, pf.x->p, ms.f32(p + "ffn_norm.weight"), H, mc.rms_eps);
+        launch_matmat_from(ms, p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, C, H, mc.experts);
+        launch_matmat_from(ms, p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, C, H, mc.latent, -1.f, false, false, true);
+        const unsigned total_slots = C * mc.top_k;
+        const auto &up_exps = ms.req(p + "ffn_up_exps.weight");
+        const auto &dn_exps = ms.req(p + "ffn_down_exps.weight");
+        route_fast_batch_kernel<kScoreBias><<<C, 32, 0, stream>>>(
+            pf.moe_logits->p, ms.f32(p + "exp_probs_b.bias"), mc.experts, mc.top_k,
+            pf.moe_ids->p, pf.moe_weights->p);
+        const bool narrow = C >= 2U && C <= 8U && total_slots <= 128U;
+        const bool use_q8 = (mc.latent & 63U) == 0U && moe_q8_1_enabled();
+        const bool wide = C > 8U && C <= 16U && mc.top_k <= 16U && total_slots <= 160U && use_q8;
+        if (narrow || wide) {
+            namespace q8 = strix::moe_core::q8_1;
+            const unsigned dedup_grid_y = std::min(total_slots, 16U);
+            if (wide) {
+                q8::launch_moe_dedup_slots256_q8_1<4>(
+                    pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p, stream);
+            } else {
+                strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
+                    pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+            }
+            if (use_q8) {
+                const size_t qz_bytes = size_t(C) * mc.latent;
+                const size_t sz_bytes = size_t(C) * (mc.latent >> 6) * sizeof(float);
+                const size_t qact_bytes = size_t(total_slots) * 4096U;
+                const size_t sact_bytes = size_t(total_slots) * (4096U >> 6) * sizeof(float);
+                const size_t need_bytes = std::max(qz_bytes + sz_bytes, qact_bytes + sact_bytes);
+                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                    pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
+                }
+                auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
+                auto *sz_buf = reinterpret_cast<float *>(q_buf + qz_bytes);
+                auto *sact_buf = reinterpret_cast<float *>(q_buf + qact_bytes);
+                strix::moe_core::q8_1::launch_quantize_moe_act_q8_1_g64(
+                    pf.moe_z->p, q_buf, sz_buf, C, mc.latent, stream);
+                if (up_exps.dtype == GgmlType::MXFP4_SOA) {
+                    const auto project = wide
+                        ? q8::launch_moe_mxfp4_soa_up_dedup256_q8_1_nolocal<8, 16, 4>
+                        : q8::launch_moe_mxfp4_soa_up_dedup128_q8_1<16, 8>;
+                    project(
+                        up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        q_buf, sz_buf, pf.moe_act->p, mc.experts, mc.latent, 4096U, mc.top_k,
+                        mc.expert_clamp, dedup_grid_y, stream);
+                } else {
+                    const auto project = wide
+                        ? q8::launch_moe_b17_up_dedup256_q8_1_nolocal<8, 16, 4>
+                        : q8::launch_moe_b17_up_dedup128_q8_1<16, 8>;
+                    project(
+                        up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        q_buf, sz_buf, pf.moe_act->p, mc.latent, 4096U, mc.top_k,
+                        mc.expert_clamp, dedup_grid_y, stream, wide ? mc.experts : 0U);
+                }
+                strix::moe_core::q8_1::launch_quantize_moe_act_q8_1_g64(
+                    pf.moe_act->p, q_buf, sact_buf, total_slots, 4096U, stream);
+                if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+                    const auto project = wide
+                        ? q8::launch_moe_mxfp4_soa_down_dedup256_q8_1_nolocal<8, 16, 4>
+                        : q8::launch_moe_mxfp4_soa_down_dedup128_q8_1<16, 8>;
+                    project(
+                        dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        q_buf, sact_buf, pf.moe_slots->p, mc.experts, 4096U, mc.latent,
+                        dedup_grid_y, stream);
+                } else {
+                    const auto project = wide
+                        ? q8::launch_moe_b17_down_dedup256_q8_1_nolocal<8, 16, 4>
+                        : q8::launch_moe_b17_down_dedup128_q8_1<16, 8>;
+                    project(
+                        dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        q_buf, sact_buf, pf.moe_slots->p, 4096U, mc.latent,
+                        dedup_grid_y, stream, wide ? mc.experts : 0U);
+                }
+            } else {
+                if (up_exps.dtype == GgmlType::MXFP4_SOA) {
+                    strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<16, 8><<<dim3((4096U + 15U) / 16U, dedup_grid_y), 512, 0, stream>>>(
+                        up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_z->p, pf.moe_act->p, mc.experts, mc.latent, 4096U, mc.top_k, mc.expert_clamp);
+                } else {
+                    strix::hip::core::nano_slot::moe_b17_up_compact_dedup128_kernel<16, 8><<<dim3((4096U + 15U) / 16U, dedup_grid_y), 512, 0, stream>>>(
+                        up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_z->p, pf.moe_act->p, mc.latent, 4096U, mc.top_k, mc.expert_clamp);
+                }
+                if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+                    strix::hip::core::nano_slot::moe_mxfp4_soa_down_compact_dedup128_kernel<16, 8><<<dim3((mc.latent + 15U) / 16U, dedup_grid_y), 512, 0, stream>>>(
+                        dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096U, mc.latent);
+                } else {
+                    strix::hip::core::nano_slot::moe_b17_down_compact_dedup128_kernel<16, 8><<<dim3((mc.latent + 15U) / 16U, dedup_grid_y), 512, 0, stream>>>(
+                        dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_act->p, pf.moe_slots->p, 4096U, mc.latent);
+                }
+            }
+        } else {
+            if (up_exps.dtype == GgmlType::MXFP4_SOA) {
+                moe_mxfp4_soa_up_compact_kernel<4><<<dim3((4096U + 3U) / 4U, total_slots), 128, 0, stream>>>(
+                    up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, mc.experts, mc.latent, 4096U, mc.top_k,
+                    mc.expert_clamp);
+            } else {
+                launch_b17_up_compact(stream, total_slots,
+                    up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, mc.latent, 4096U, mc.top_k,
+                    mc.expert_clamp);
+            }
+            if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+                moe_mxfp4_soa_down_compact_kernel<4><<<dim3((mc.latent + 3U) / 4U, total_slots), 128, 0, stream>>>(
+                    dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096U, mc.latent);
+            } else {
+                launch_b17_down_compact(stream, total_slots,
+                    dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, 4096U, mc.latent);
+            }
+        }
+        moe_combine_rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
+            pf.moe_slots->p, nullptr, pf.moe_weights->p, ms.f32(p + "ffn_routed_norm.weight"), pf.moe_mixed->p,
+            mc.latent, mc.top_k, mc.expert_scale, mc.rms_eps);
+        launch_matmat_from(ms, p + "ffn_latent_up.weight", pf.moe_mixed->p, pf.moe_up->p, C, mc.latent, H);
+        launch_matmat_from(ms, p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, C, H, 4096, mc.expert_clamp);
+        launch_matmat_from(ms, p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, C, 4096, H);
+        strix::hip::core::nano_slot::mtp_add2_batch_kernel<<<(C * H + 255U) / 256U, 256, 0, stream>>>(pf.h_all->p, pf.moe_up->p, pf.shexp_out->p, C * H);
+        strix::hip::core::nano_slot::rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+            pf.h_all->p, out_h_b, ms.f32(p + "nextn.shared_head_norm.weight"), H, mc.rms_eps);
+#else
         mtp_concat_norm_batch_kernel<<<C, 256, 0, stream>>>(
             emb_b, prev_h_b, ms.f32(p + "nextn.enorm.weight"), ms.f32(p + "nextn.hnorm.weight"),
             mtp_eh_cat_slots->p, H, mc.rms_eps, h_first);
         launch_matmat_from(ms, p + "nextn.eh_proj.weight", mtp_eh_cat_slots->p, pf.h_all->p, C, H * 2U, H);
-        rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+        rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
             pf.h_all->p, pf.x->p, ms.f32(p + "attn_norm.weight"), H, mc.rms_eps);
         const unsigned rq = mc.attn_heads * mc.head_dim, rk = mc.head_dim, rv = mc.head_dim;
         const unsigned ri = skip_indexer ? 0U : mc.idx_dim;
-        const auto &tq = ms.req(p + "attn_q.weight");
-        if ((tq.dtype == GgmlType::IU4_G64_SOA || tq.dtype == GgmlType::Q8_0_SOA) && (C == 2U || C == 4U || C == 8U)) {
-            const bool is_iu4 = (tq.dtype == GgmlType::IU4_G64_SOA);
-            if (is_iu4 && C == 8U && (H & 31U) == 0U) {
+        // A zero first span routes row zero directly to K in both fused kernels.
+        const unsigned q_rows = warm_accept ? 0U : rq;
+        const auto &tk = ms.req(p + "attn_k.weight");
+        const auto &tv = ms.req(p + "attn_v.weight");
+        const auto *tq = warm_accept ? nullptr : &ms.req(p + "attn_q.weight");
+        const auto *ti = skip_indexer ? nullptr : &ms.req(p + "indexer.attn_k.weight");
+        const bool same_dtype = (!tq || tq->dtype == tk.dtype) && tv.dtype == tk.dtype &&
+                                (!ti || ti->dtype == tk.dtype);
+        const bool is_iu4_attn = tk.dtype == GgmlType::IU4_G64_SOA;
+        if (same_dtype && (is_iu4_attn || tk.dtype == GgmlType::Q8_0_SOA) &&
+            (C == 2U || C == 4U || C == 8U)) {
+            if (is_iu4_attn && C == 8U && (H & 31U) == 0U) {
                 constexpr unsigned s8k = 8U * 64U * 17U * unsigned(sizeof(__half2));
-                matmat_soa_attn4_iu4_ktiled_cuda_kernel<16, 8, 64><<<(rq + rk + rv + ri + 15) / 16, 512, s8k, stream>>>(
-                    tq.dev->p, pf.attn_q->p, rq,
-                    ms.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
-                    ms.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
-                    ms.req(p + "indexer.attn_k.weight").dev->p, pf.idx_k->p, ri,
+                matmat_soa_attn4_iu4_ktiled_cuda_kernel<16, 8, 64><<<(q_rows + rk + rv + ri + 15) / 16, 512, s8k, stream>>>(
+                    tq ? tq->dev->p : nullptr, pf.attn_q->p, q_rows,
+                    tk.dev->p, pf.attn_k->p, rk,
+                    tv.dev->p, pf.attn_v->p, rv,
+                    ti ? ti->dev->p : nullptr, pf.idx_k->p, ri,
                     pf.x->p, H);
             } else {
                 auto launch = [&](auto iu4_tag, auto bm_tag) {
@@ -14491,14 +19423,14 @@ struct NanoRunner {
                     constexpr int kRpb = decltype(iu4_tag)::value ? 16 : 8;
                     if constexpr (decltype(iu4_tag)::value)
                         ensure_cuda_dyn_smem(matmat_soa_attn4_cuda_kernel<true, kRpb, decltype(bm_tag)::value>, h2_smem);
-                    matmat_soa_attn4_cuda_kernel<decltype(iu4_tag)::value, kRpb, decltype(bm_tag)::value><<<(rq + rk + rv + ri + kRpb - 1) / kRpb, kRpb * 32, h2_smem, stream>>>(
-                        tq.dev->p, pf.attn_q->p, rq,
-                        ms.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
-                        ms.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
-                        ms.req(p + "indexer.attn_k.weight").dev->p, pf.idx_k->p, ri,
+                    matmat_soa_attn4_cuda_kernel<decltype(iu4_tag)::value, kRpb, decltype(bm_tag)::value><<<(q_rows + rk + rv + ri + kRpb - 1) / kRpb, kRpb * 32, h2_smem, stream>>>(
+                        tq ? tq->dev->p : nullptr, pf.attn_q->p, q_rows,
+                        tk.dev->p, pf.attn_k->p, rk,
+                        tv.dev->p, pf.attn_v->p, rv,
+                        ti ? ti->dev->p : nullptr, pf.idx_k->p, ri,
                         pf.x->p, H);
                 };
-                if (is_iu4) {
+                if (is_iu4_attn) {
                     if (C == 2U) launch(std::true_type{}, std::integral_constant<int, 2>{});
                     else launch(std::true_type{}, std::integral_constant<int, 4>{});
                 } else {
@@ -14508,10 +19440,10 @@ struct NanoRunner {
                 }
             }
         } else {
-            launch_matmat_from(ms, p + "attn_q.weight", pf.x->p, pf.attn_q->p, C, H, rq);
-            launch_matmat_from(ms, p + "attn_k.weight", pf.x->p, pf.attn_k->p, C, H, rk);
-            launch_matmat_from(ms, p + "attn_v.weight", pf.x->p, pf.attn_v->p, C, H, rv);
-            if (!skip_indexer) launch_matmat_from(ms, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, C, H, ri);
+            if (!warm_accept) launch_matmat_from(ms, p + "attn_q.weight", pf.x->p, pf.attn_q->p, C, H, rq);
+            launch_matmat_from(ms, p + "attn_k.weight", pf.x->p, pf.attn_k->p, C, H, rk, -1.f, false, false, true);
+            launch_matmat_from(ms, p + "attn_v.weight", pf.x->p, pf.attn_v->p, C, H, rv, -1.f, false, false, true);
+            if (!skip_indexer) launch_matmat_from(ms, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, C, H, ri, -1.f, false, false, true);
         }
         if (!skip_indexer)
             layernorm_batch_kernel<<<C, 256, 0, stream>>>(
@@ -14521,33 +19453,44 @@ struct NanoRunner {
             as.kv.p, as.kv_scales.p, as.index.p, as.index_scales.p,
             pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_mtp_pos_per_slot, as.d,
             skip_indexer ? 0U : as.m,
-            as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
+            as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride, warm_accept);
+        if (warm_accept) return;
         attn_decode_mqa_multislot_dev_kernel<<<dim3(mc.attn_heads, C), 256, as.d * sizeof(float), stream>>>(
             as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_mtp_pos_per_slot, mc.attn_heads, as.d,
             as.kv_stride, as.kv_sc_stride);
         launch_matmat_from(ms, p + "attn_output.weight", pf.attn_out->p, pf.y->p, C, rq, H);
-        mtp_add2_batch_kernel<<<(C * H + 255U) / 256U, 256, 0, stream>>>(pf.h_all->p, pf.y->p, nullptr, C * H);
-        rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+        mtp_add2_kernel<<<(C * H + 255U) / 256U, 256, 0, stream>>>(pf.h_all->p, pf.y->p, nullptr, C * H);
+        rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
             pf.h_all->p, pf.shortcut->p, ms.f32(p + "ffn_pre_exp_norm.weight"), H, mc.rms_eps);
-        rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+        rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
             pf.h_all->p, pf.x->p, ms.f32(p + "ffn_norm.weight"), H, mc.rms_eps);
         const auto &tg = ms.req(p + "ffn_gate_inp.weight");
-        if ((tg.dtype == GgmlType::IU4_G64_SOA || tg.dtype == GgmlType::Q8_0_SOA) && (C == 2U || C == 4U || C == 8U)) {
+        const auto &td = ms.req(p + "ffn_latent_down.weight");
+        if (tg.dtype == td.dtype && (tg.dtype == GgmlType::IU4_G64_SOA || tg.dtype == GgmlType::Q8_0_SOA) &&
+            (C == 2U || C == 4U || C == 8U)) {
             const bool is_iu4 = (tg.dtype == GgmlType::IU4_G64_SOA);
             if (is_iu4 && C == 8U && (H & 31U) == 0U) {
                 constexpr unsigned s8k = 8U * 64U * 17U * unsigned(sizeof(__half2));
                 matmat_soa_pair_iu4_ktiled_cuda_kernel<8, 8, 64><<<(mc.experts + mc.latent + 7) / 8, 256, s8k, stream>>>(
                     tg.dev->p, pf.moe_logits->p, mc.experts,
-                    ms.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, mc.latent,
+                    td.dev->p, pf.moe_z->p, mc.latent,
                     pf.shortcut->p, H);
             } else {
                 auto launch = [&](auto iu4_tag, auto bm_tag) {
+                    if constexpr (decltype(iu4_tag)::value && decltype(bm_tag)::value == 4) {
+                        if (use_iu4_retile(4, H)) {
+                            strix::core::iu4_retile::launch<4>(stream, pf.shortcut->p, H,
+                                {tg.dev->p, pf.moe_logits->p, mc.experts},
+                                {td.dev->p, pf.moe_z->p, mc.latent});
+                            return;
+                        }
+                    }
                     const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(C, H) : 0U;
                     if constexpr (decltype(iu4_tag)::value)
                         ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 8, decltype(bm_tag)::value>, h2_smem);
                     matmat_soa_pair_cuda_kernel<decltype(iu4_tag)::value, 8, decltype(bm_tag)::value><<<(mc.experts + mc.latent + 7) / 8, 256, h2_smem, stream>>>(
                         tg.dev->p, pf.moe_logits->p, mc.experts,
-                        ms.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, mc.latent,
+                        td.dev->p, pf.moe_z->p, mc.latent,
                         pf.shortcut->p, H);
                 };
                 if (is_iu4) {
@@ -14561,7 +19504,7 @@ struct NanoRunner {
             }
         } else {
             launch_matmat_from(ms, p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, C, H, mc.experts);
-            launch_matmat_from(ms, p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, C, H, mc.latent);
+            launch_matmat_from(ms, p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, C, H, mc.latent, -1.f, false, false, true);
         }
         const unsigned total_slots = C * mc.top_k;
         const auto &up_exps = ms.req(p + "ffn_up_exps.weight");
@@ -14573,7 +19516,7 @@ struct NanoRunner {
                                  up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA &&
                                  mc.latent == 768U);
         if (can_dedup4) {
-            route_dedup_fast_batch_kernel<<<1, 32U * C, 0, stream>>>(
+            route_dedup_fast_batch_kernel<kScoreBias><<<1, 32U * C, 0, stream>>>(
                 pf.moe_logits->p, ms.f32(p + "exp_probs_b.bias"), mc.experts, mc.top_k, C,
                 pf.moe_ids->p, pf.moe_weights->p,
                 pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
@@ -14581,10 +19524,10 @@ struct NanoRunner {
                 up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                 pf.moe_z->p, pf.moe_act->p, mc.experts, mc.latent, 4096, mc.top_k, mc.expert_clamp);
             moe_mxfp4_soa_down_sub16_dedup_ih2_kernel<16, 4><<<dim3((mc.latent + 15) / 16, total_slots), 256, 0, stream>>>(
-                dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                 pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096, mc.latent);
         } else if (can_dedup8) {
-            route_dedup_fast_batch128_kernel<<<1, 32U * 8U, 0, stream>>>(
+            route_dedup_fast_batch128_kernel<kScoreBias><<<1, 32U * 8U, 0, stream>>>(
                 pf.moe_logits->p, ms.f32(p + "exp_probs_b.bias"), mc.experts, mc.top_k, C,
                 pf.moe_ids->p, pf.moe_weights->p,
                 pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
@@ -14594,17 +19537,17 @@ struct NanoRunner {
             const unsigned dn_smem = 8U * 128U * 17U * unsigned(sizeof(__half2));
             ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, dn_smem);
             moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8><<<dim3((mc.latent + 63) / 64, total_slots), 1024, dn_smem, stream>>>(
-                dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                 pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096, mc.latent);
         } else {
-            route_fast_batch_kernel<<<C, 32, 0, stream>>>(
+            route_fast_batch_kernel<kScoreBias><<<C, 32, 0, stream>>>(
                 pf.moe_logits->p, ms.f32(p + "exp_probs_b.bias"), mc.experts, mc.top_k,
                 pf.moe_ids->p, pf.moe_weights->p);
             moe_mxfp4_soa_up_sub4_ih2_kernel<64><<<dim3((4096 + 63) / 64, total_slots), 256, 0, stream>>>(
                 up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, mc.experts, mc.latent, 4096,
                 mc.expert_clamp, mc.top_k);
             moe_mxfp4_soa_down_sub16_ih2_kernel<16><<<dim3((mc.latent + 15) / 16, total_slots), 256, 0, stream>>>(
-                dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096, mc.latent);
+                dn_exps.original_down(), pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096, mc.latent);
         }
         moe_combine_rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
             pf.moe_slots->p, nullptr, pf.moe_weights->p, ms.f32(p + "ffn_routed_norm.weight"), pf.moe_mixed->p,
@@ -14612,28 +19555,196 @@ struct NanoRunner {
         launch_matmat_from(ms, p + "ffn_latent_up.weight", pf.moe_mixed->p, pf.moe_up->p, C, mc.latent, H);
         launch_matmat_from(ms, p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, C, H, 4096, mc.expert_clamp);
         launch_matmat_from(ms, p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, C, 4096, H);
-        mtp_add2_batch_kernel<<<(C * H + 255U) / 256U, 256, 0, stream>>>(pf.h_all->p, pf.moe_up->p, pf.shexp_out->p, C * H);
-        rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+        mtp_add2_kernel<<<(C * H + 255U) / 256U, 256, 0, stream>>>(pf.h_all->p, pf.moe_up->p, pf.shexp_out->p, C * H);
+        rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
             pf.h_all->p, out_h_b, ms.f32(p + "nextn.shared_head_norm.weight"), H, mc.rms_eps);
+#endif
     }
 
-    void multislot_mtp_round_body(unsigned C, bool h_first) {
+    // Verify row 0 predicts the draft. Pair it with that token at the original
+    // target position, before the next draft appends at the advanced pos - 1.
+    void warm_mtp_multislot(unsigned C, const float *verify_h, bool h_first) {
+        const size_t row = size_t(cfg.hidden) * sizeof(float);
+        gpu::check(STRIX_GN_API(Memcpy2DAsync)(
+            mtp_h_out_slots->p, row, verify_h, 2U * row, row, C,
+            STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        const auto *emb = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
+        embed_replicate_batch_kernel<<<C, 256, 0, stream>>>(
+            emb, d_slot_draft_ids->p, mtp_emb_slots->p, C, cfg.hidden, 1U);
+        draft_step_multislot(C, mtp_emb_slots->p, mtp_h_out_slots->p, d_pos_slots->p,
+                             nullptr, h_first, d_slot_accept->p);
+    }
+
+    // Write drafter KV entry pos-1 from (mtp_prev_h_slots, d_tok_slots) for lanes where d_mask[s] != 0.
+    // Used for non-proposing lanes so drafter KV never develops holes.
+    void warm_mtp_prev_multislot(unsigned C, const unsigned *d_tok_slots, const unsigned *d_pos_in,
+                                 const unsigned *d_mask, bool h_first) {
         const auto *emb_p = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
+#ifdef __HIPCC__
+        strix::hip::core::nano_slot::mtp_dec_pos_slots_kernel<<<1, C, 0, stream>>>(d_pos_in, d_mtp_pos_slots->p, C);
+#else
+        mtp_dec_pos_slots_kernel<<<1, C, 0, stream>>>(d_pos_in, d_mtp_pos_slots->p, C);
+#endif
+        embed_replicate_batch_kernel<<<C, 256, 0, stream>>>(
+            emb_p, d_tok_slots, mtp_emb_slots->p, C, cfg.hidden, 1U);
+        draft_step_multislot(C, mtp_emb_slots->p, mtp_prev_h_slots->p, d_mtp_pos_slots->p,
+                             nullptr, h_first, d_mask);
+    }
+
+    void multislot_mtp_draft_body(unsigned C, bool h_first) {
+        const auto *emb_p = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
+#ifdef __HIPCC__
+        strix::hip::core::nano_slot::mtp_dec_pos_slots_kernel<<<1, C, 0, stream>>>(d_pos_slots->p, d_mtp_pos_slots->p, C);
+        embed_replicate_batch_kernel<<<C, 256, 0, stream>>>(
+            emb_p, d_slot_tok_ids->p, mtp_emb_slots->p, C, cfg.hidden, 1U);
+        draft_step_multislot(C, mtp_emb_slots->p, mtp_prev_h_slots->p, d_mtp_pos_slots->p, mtp_h_out_slots->p, h_first);
+        argmax_draft_batch_device(mtp_h_out_slots->p, C, d_slot_draft_ids->p);
+#else
         mtp_dec_pos_slots_kernel<<<1, C, 0, stream>>>(d_pos_slots->p, d_mtp_pos_slots->p, C);
         embed_replicate_batch_kernel<<<C, 256, 0, stream>>>(
             emb_p, d_slot_tok_ids->p, mtp_emb_slots->p, C, cfg.hidden, 1U);
         draft_step_multislot(C, mtp_emb_slots->p, mtp_prev_h_slots->p, d_mtp_pos_slots->p, mtp_h_out_slots->p, h_first);
         argmax_draft_batch_device(mtp_h_out_slots->p, C, d_slot_draft_ids->p);
+#endif
+    }
+
+    void multislot_mtp_verify_body(unsigned C) {
+#ifdef __HIPCC__
+        strix::hip::core::nano_slot::mtp_interleave_verify_ids_kernel<<<1, C, 0, stream>>>(d_slot_tok_ids->p, d_slot_draft_ids->p, pf.d_tok_ids->p, C);
+#else
         mtp_interleave_verify_ids_kernel<<<1, C, 0, stream>>>(d_slot_tok_ids->p, d_slot_draft_ids->p, pf.d_tok_ids->p, C);
+#endif
         forward_multislot_verify2_device(C, d_pos_slots->p);
         argmax_batch_device(pf.h_all->p, C * 2U);
     }
-#endif
+
+    void multislot_mtp_round_body(unsigned C, bool h_first) {
+        multislot_mtp_draft_body(C, h_first);
+        multislot_mtp_verify_body(C);
+    }
 };
+
+inline constexpr unsigned kDraftShortlist = 32768U;
+
+inline bool compact_mtp_drafter(std::string_view profile) {
+#ifdef __HIPCC__
+    return profile == "turbo";
+#else
+    return profile == "turbo" || profile == "fast";
+#endif
+}
+
+inline void setup_mtp_drafter(NanoRunner &runner, const GgufSet &set, DenseFmt draft_fmt,
+                              unsigned draft_shortlist_k, const std::string &draft_shortlist_file) {
+    if (!runner.mtp_drafter) return;
+    if (draft_fmt != DenseFmt::BF16)
+        runner.mtp_drafter->store.quantize_all_dense(draft_fmt, runner.stream, "MTP");
+    if (draft_shortlist_k > 0U && draft_shortlist_k < set.cfg.vocab) {
+        strix::spec::DraftShortlist sl;
+        if (!draft_shortlist_file.empty()) {
+            std::ifstream f(draft_shortlist_file);
+            if (!f) throw std::runtime_error("cannot open --draft-shortlist-file: " + draft_shortlist_file);
+            std::vector<std::uint32_t> ranked;
+            std::uint32_t vid = 0;
+            while (f >> vid && ranked.size() < draft_shortlist_k) ranked.push_back(vid);
+            sl = strix::spec::build_draft_shortlist_from_ranked_ids(ranked, set.cfg.vocab);
+        } else {
+            std::vector<std::uint64_t> freqs(set.cfg.vocab);
+            for (std::size_t i = 0; i < freqs.size(); ++i) freqs[i] = static_cast<std::uint64_t>(set.cfg.vocab - i);
+            sl = strix::spec::build_draft_shortlist_from_frequencies(freqs, draft_shortlist_k);
+        }
+#ifdef __HIPCC__
+        const unsigned eff_ep_world = runner.ep_world;
+        unsigned local_k = 0U;
+        const bool shard_sl = (eff_ep_world > 1U) && (strix::envcfg::lookup_unrecorded("STRIX_NANO_DRAFT_SL_SHARD") != nullptr);
+        if (eff_ep_world > 1U && !shard_sl &&
+            runner.store.build_draft_shortlist_iu4_hip_from_gguf(set, sl, runner.stream,
+                                                                 runner.draft_head_shortlist_iu4,
+                                                                 runner.draft_shortlist_to_vocab,
+                                                                 &local_k)) {
+            runner.draft_shortlist_enabled = true;
+            runner.draft_shortlist_replicated = true;
+            runner.draft_shortlist_k = local_k;
+            runner.draft_shortlist_blocks = std::min<unsigned>((local_k + 7U) / 8U, runner.argmax_blocks);
+        } else if (runner.store.build_draft_shortlist_iu4_hip(sl, runner.stream,
+                                                              runner.draft_head_shortlist_iu4,
+                                                              runner.draft_shortlist_to_vocab,
+                                                              eff_ep_world > 1U ? runner.ep_vocab_start : 0U,
+                                                              eff_ep_world > 1U ? runner.ep_vocab_count : 0U,
+                                                              &local_k)) {
+            runner.draft_shortlist_enabled = true;
+            runner.draft_shortlist_replicated = false;
+            runner.draft_shortlist_k = local_k;
+            runner.draft_shortlist_blocks = (local_k > 0U)
+                ? std::min<unsigned>((local_k + 7U) / 8U,
+                                     eff_ep_world > 1U ? runner.ep_argmax_blocks : runner.argmax_blocks)
+                : 0U;
+        }
+#else
+        if (runner.store.build_draft_shortlist_iu4_cuda(sl, runner.stream,
+                                                        runner.draft_head_shortlist_iu4,
+                                                        runner.draft_shortlist_to_vocab)) {
+            runner.draft_shortlist_k = unsigned(sl.top_k);
+            runner.draft_shortlist_blocks = std::min<unsigned>((runner.draft_shortlist_k + 7U) / 8U,
+                                                               runner.soa_argmax_blocks);
+        }
+#endif
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Helpers & CLI entry point invoked from src/models/nemochonk/run.cu
 // ---------------------------------------------------------------------------
+#ifndef __HIPCC__
+struct DraftCaptureRow {
+    std::filesystem::path dir;
+    std::vector<unsigned> ids;
+    bool on_policy;
+};
+
+inline std::vector<DraftCaptureRow> read_capture_manifest(const std::filesystem::path &path,
+                                                         unsigned ctx, unsigned vocab, unsigned extra) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("cannot open capture manifest " + path.string());
+    std::vector<DraftCaptureRow> rows;
+    std::set<std::filesystem::path> outputs;
+    std::string line;
+    while (std::getline(input, line)) {
+        const auto where = path.string() + ":" + std::to_string(rows.size() + 1) + ": ";
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto a = line.find('\t'), b = line.rfind('\t');
+        if (a == 0 || a == b || b == a + 1 || line.find('\t', a + 1) != b ||
+            b + 2 != line.size() || (line.back() != '0' && line.back() != '1'))
+            throw std::invalid_argument(where + "expected output, CSV and 0/1 separated by tabs");
+        const auto base = path.parent_path();
+        const auto dir = (base / line.substr(0, a)).lexically_normal();
+        const auto csv = base / line.substr(a + 1, b - a - 1);
+        if (std::filesystem::exists(dir) || !outputs.insert(dir).second)
+            throw std::invalid_argument(where + "expected a unique new directory " + dir.string());
+        std::ifstream tokens(csv);
+        if (!tokens) throw std::runtime_error(where + "cannot open " + csv.string());
+        DraftCaptureRow row{dir, {}, line.back() == '1'};
+        const unsigned tail = row.on_policy ? extra : 0U;
+        for (;;) {
+            tokens >> std::ws;
+            unsigned id;
+            if (tokens.peek() < '0' || tokens.peek() > '9' || !(tokens >> id) || id >= vocab)
+                throw std::invalid_argument(where + "invalid token in " + csv.string());
+            if (tail >= ctx || row.ids.size() >= ctx - tail)
+                throw std::invalid_argument(where + "capture exceeds --ctx");
+            row.ids.push_back(id);
+            tokens >> std::ws;
+            if (tokens.bad()) throw std::runtime_error(where + "CSV read error");
+            if (tokens.eof()) break;
+            if (tokens.get() != ',') throw std::invalid_argument(where + "expected comma");
+        }
+        rows.push_back(std::move(row));
+    }
+    if (input.bad() || rows.empty()) throw std::runtime_error("unreadable or empty capture manifest");
+    return rows;
+}
+#endif
+
 inline std::vector<unsigned> parse_ids(const std::string &s) {
     std::vector<unsigned> ids;
     std::stringstream ss(s);
@@ -14647,10 +19758,49 @@ inline std::vector<std::string> discover_gguf_shards(const std::string &dir) {
     std::vector<std::string> out;
     if (!std::filesystem::exists(dir) || !std::filesystem::is_directory(dir)) return out;
     for (const auto &entry : std::filesystem::directory_iterator(dir))
-        if (entry.is_regular_file() && entry.path().extension() == ".gguf")
+        if (entry.is_regular_file() && entry.path().extension() == ".gguf" &&
+            entry.path().filename().string().rfind("mtp-", 0) != 0)
             out.push_back(entry.path().string());
     std::sort(out.begin(), out.end());
     return out;
+}
+
+inline std::string discover_mtp_sidecar(const std::string &model_dir) {
+    if (model_dir.empty()) return {};
+    const std::filesystem::path raw(model_dir);
+    const std::filesystem::path base = (!raw.filename().empty() || raw.parent_path().empty())
+        ? raw : raw.parent_path();
+    const std::array<std::filesystem::path, 3> candidates = {
+        base / "mtp",
+        base.parent_path().empty() ? (base / ".." / "mtp") : (base.parent_path() / "mtp"),
+        base,
+    };
+    for (const auto &dir : candidates) {
+        std::error_code ec;
+        if (dir.empty() || !std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) continue;
+        std::vector<std::string> matches;
+        for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec)) continue;
+            const auto fname = entry.path().filename().string();
+            if (entry.path().extension() == ".gguf" && fname.rfind("mtp-", 0) == 0)
+                matches.push_back(entry.path().string());
+        }
+        if (!matches.empty()) {
+            std::sort(matches.begin(), matches.end());
+            return matches.front();
+        }
+    }
+    return {};
+}
+
+inline std::string discover_mtp_for_model(const std::string &model_dir, const std::vector<std::string> &shards) {
+    if (model_dir.empty() && shards.empty()) return {};
+    auto dir = model_dir.empty() ? std::filesystem::path(shards.front()).parent_path()
+                                 : std::filesystem::path(model_dir);
+    auto path = discover_mtp_sidecar(dir.empty() ? "." : dir.string());
+    if (!path.empty()) std::cout << "[mtp] auto-discovered " << path << "\n";
+    return path;
 }
 
 inline bool is_gguf_invocation(int argc, char **argv) {
@@ -14769,17 +19919,145 @@ inline std::vector<std::vector<unsigned>> build_distinct_prompts(const GgufSet &
     return prompts;
 }
 
+struct ServeRequest {
+    bool quit = false;
+    std::vector<std::string> images;
+    bool has_images = false;
+    std::string prompt_ids;
+    std::string prompt_ids_file;
+    unsigned max_tokens = 0U;
+    std::string stream_out;
+    bool has_stream = false;
+    bool stream = false;
+};
+
+inline std::string json_escape_str(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8U);
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (static_cast<unsigned char>(c) < 0x20U) out += ' ';
+        else out += c;
+    }
+    return out;
+}
+
+inline void parse_serve_request_json(const std::string &line, ServeRequest &req) {
+    size_t i = 0;
+    const size_t n = line.size();
+    auto skip_ws = [&]() {
+        while (i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n')) ++i;
+    };
+    auto parse_str = [&]() -> std::string {
+        skip_ws();
+        if (i >= n || line[i] != '"') throw std::invalid_argument("expected JSON string");
+        ++i;
+        std::string s;
+        while (i < n) {
+            char c = line[i++];
+            if (c == '"') return s;
+            if (c == '\\') {
+                if (i >= n) throw std::invalid_argument("unterminated JSON escape");
+                char e = line[i++];
+                if (e == '"' || e == '\\' || e == '/') s.push_back(e);
+                else if (e == 'n') s.push_back('\n');
+                else if (e == 'r') s.push_back('\r');
+                else if (e == 't') s.push_back('\t');
+                else s.push_back(e);
+            } else {
+                s.push_back(c);
+            }
+        }
+        throw std::invalid_argument("unterminated JSON string");
+    };
+    auto parse_bool = [&]() -> bool {
+        skip_ws();
+        if (line.compare(i, 4, "true") == 0) { i += 4; return true; }
+        if (line.compare(i, 5, "false") == 0) { i += 5; return false; }
+        throw std::invalid_argument("expected JSON boolean");
+    };
+    auto parse_uint = [&]() -> unsigned {
+        skip_ws();
+        size_t start = i;
+        while (i < n && line[i] >= '0' && line[i] <= '9') ++i;
+        if (i == start) throw std::invalid_argument("expected JSON unsigned integer");
+        return static_cast<unsigned>(std::stoul(line.substr(start, i - start)));
+    };
+    auto skip_val = [&]() {
+        skip_ws();
+        if (i >= n) throw std::invalid_argument("unexpected EOF in JSON value");
+        if (line[i] == '"') { (void)parse_str(); return; }
+        while (i < n && line[i] != ',' && line[i] != '}') ++i;
+    };
+    skip_ws();
+    if (i >= n || line[i] != '{') throw std::invalid_argument("expected JSON object");
+    ++i;
+    while (true) {
+        skip_ws();
+        if (i >= n) throw std::invalid_argument("unterminated JSON object");
+        if (line[i] == '}') { ++i; break; }
+        const std::string key = parse_str();
+        skip_ws();
+        if (i >= n || line[i] != ':') throw std::invalid_argument("expected ':' after key " + key);
+        ++i;
+        skip_ws();
+        if (key == "quit") {
+            req.quit = parse_bool();
+        } else if (key == "prompt_ids") {
+            req.prompt_ids = parse_str();
+        } else if (key == "prompt_ids_file") {
+            req.prompt_ids_file = parse_str();
+        } else if (key == "max_tokens" || key == "tokens") {
+            req.max_tokens = parse_uint();
+        } else if (key == "stream_out") {
+            req.stream_out = parse_str();
+        } else if (key == "stream") {
+            req.has_stream = true;
+            req.stream = parse_bool();
+        } else if (key == "images") {
+            req.has_images = true;
+            req.images.clear();
+            if (i >= n || line[i] != '[') throw std::invalid_argument("expected '[' for images");
+            ++i;
+            while (true) {
+                skip_ws();
+                if (i >= n) throw std::invalid_argument("unterminated images array");
+                if (line[i] == ']') { ++i; break; }
+                req.images.push_back(parse_str());
+                skip_ws();
+                if (i < n && line[i] == ',') ++i;
+            }
+        } else {
+            skip_val();
+        }
+        skip_ws();
+        if (i < n && line[i] == ',') ++i;
+    }
+}
+
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
 inline int run_main(int argc, char **argv, Ep2Factory ep2_factory = {}) {
 #else
 inline int run_main(int argc, char **argv) {
 #endif
     std::vector<std::string> shard_paths;
-    std::string model_dir, mtp_path, prompt_ids_str = "1";
-    bool prompt_ids_set = false;
-    unsigned max_tokens = 128, ctx = 8192, prefill_chunk = 2048, mtp_draft = 0, prompt_fill = 0, screened_bits = 0;
+    std::string model_dir, mtp_path, prompt_ids_str = "1", prompt_ids_file, distinct_prompt_files, slots_out_prefix;
+    bool fast_capture = false;
+    std::string vision_path, stream_out_path, rot_lut_dir, capture_dir, capture_manifest;
+    std::vector<std::string> image_paths;
+    bool prompt_ids_set = false, stream_tokens = false, serve_stdin = false;
+    unsigned max_tokens = 128, ctx = 8192, prefill_chunk = nano_launch::base_chunk, mtp_draft = 0, prompt_fill = 0, screened_bits = 0;
     unsigned concurrency = 1U;
     bool distinct_prompts = false;
+    std::string eagle_path;
+    unsigned eagle_k = 0;
+    std::string dflash_path;
+    unsigned dflash_k = 0;
+    bool spec_timing = false;
 #ifdef __HIPCC__
     unsigned screen_bits = 8;
     bool screen_bits_set = false;
@@ -14794,10 +20072,13 @@ inline int run_main(int argc, char **argv) {
     unsigned draft_shortlist_k = 0;
     std::string draft_shortlist_file;
     bool draft_shortlist_k_set = false;
-    std::string profile = "fast";
+    std::string profile = nano_launch::default_profile;
     bool dense_fmt_set = false, draft_fmt_set = false, head_fmt_set = false, draft_head_fmt_set = false;
-    bool screened_bits_set = false, mtp_draft_set = false, prefill_chunk_set = false;
-    bool use_graph = true, profile_prefill = false, profile_decode = false, mtp_h_first = false, mtp_pre_norm = false;
+    bool screened_bits_set = false, mtp_draft_set = false, prefill_chunk_set = false, no_mtp = false;
+#ifdef __HIPCC__
+    auto adaptive_splits = nano_launch::AdaptiveSplits::automatic;
+#endif
+    bool use_graph = true, profile_prefill = false, profile_decode = false, mtp_h_first = false, mtp_pre_norm = false, mtp_adaptive = false;
     int device = 0;
     [[maybe_unused]] int ep2_rank = -1;
     [[maybe_unused]] unsigned ep2_world = 1U;
@@ -14813,7 +20094,19 @@ inline int run_main(int argc, char **argv) {
         };
         if (a == "--model" || a == "--model-dir") model_dir = next();
         else if (a == "--shard") shard_paths.push_back(next());
+        else if (a == "--fast-capture") fast_capture = true;
+        else if (a == "--dump-draft-captures-manifest") {
+            capture_manifest = next();
+            if (capture_manifest.empty()) throw std::invalid_argument("missing capture manifest");
+        }
+        else if (a == "--dump-draft-captures") {
+            capture_dir = next();
+            if (capture_dir.empty()) throw std::invalid_argument("missing capture directory");
+        }
         else if (a == "--prompt-ids") { prompt_ids_str = next(); prompt_ids_set = true; }
+        else if (a == "--prompt-ids-file") { prompt_ids_file = next(); prompt_ids_set = true; }
+        else if (a == "--distinct-prompt-files") { distinct_prompt_files = next(); distinct_prompts = true; }
+        else if (a == "--slots-out-prefix") slots_out_prefix = next();
         else if (a == "--prompt-fill") prompt_fill = unsigned(std::stoul(next()));
         else if (a == "--max-tokens" || a == "--tokens") max_tokens = unsigned(std::stoul(next()));
         else if (a == "--ctx") ctx = unsigned(std::stoul(next()));
@@ -14821,11 +20114,41 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--distinct-prompts") distinct_prompts = true;
         else if (a == "--prefill-chunk") { prefill_chunk = unsigned(std::stoul(next())); prefill_chunk_set = true; }
         else if (a == "--mtp") mtp_path = next();
+        else if (a == "--eagle3-draft") {
+            eagle_path = next();
+            if (eagle_path.empty()) throw std::invalid_argument("empty EAGLE-3 path");
+        } else if (a == "--eagle3-k") {
+            const std::string k = next();
+            if (k != "1" && k != "2" && k != "3" && k != "4") throw std::invalid_argument("--eagle3-k requires 1..4");
+            eagle_k = unsigned(k[0] - '0');
+        } else if (a == "--dflash-draft") {
+            if (!dflash_path.empty()) throw std::invalid_argument("duplicate --dflash-draft");
+            dflash_path = next();
+            if (dflash_path.empty() || dflash_path.front() == '-')
+                throw std::invalid_argument("--dflash-draft requires a path");
+        } else if (a == "--dflash-k") {
+            if (dflash_k) throw std::invalid_argument("duplicate --dflash-k");
+            const std::string k = next();
+            if (k.size() != 1 || k[0] < '1' || k[0] > '4')
+                throw std::invalid_argument("--dflash-k requires 1..4");
+            dflash_k = unsigned(k[0] - '0');
+        } else if (a == "--spec-timing") spec_timing = true;
+        else if (a == "--vision") vision_path = next();
+        else if (a == "--rot-lut-dir") rot_lut_dir = next();
+        else if (a == "--image") image_paths.push_back(next());
+        else if (a == "--stream") stream_tokens = true;
+        else if (a == "--stream-out") { stream_out_path = next(); stream_tokens = true; }
+        else if (a == "--serve-stdin") serve_stdin = true;
         else if (a == "--mtp-draft" || a == "--mtp-max-drafts") { mtp_draft = unsigned(std::stoul(next())); mtp_draft_set = true; }
+        else if (a == "--mtp-adaptive") mtp_adaptive = true;
         else if (a == "--mtp-h-first") mtp_h_first = true;
         else if (a == "--mtp-pre-norm") mtp_pre_norm = true;
         else if (a == "--no-graph" || a == "--no-hip-graphs") use_graph = false;
         else if (a == "--profile") profile = next();
+#ifdef __HIPCC__
+        else if (a == "--adaptive-splits") adaptive_splits = nano_launch::AdaptiveSplits::on;
+        else if (a == "--no-adaptive-splits") adaptive_splits = nano_launch::AdaptiveSplits::off;
+#endif
         else if (a == "--profile-prefill") profile_prefill = true;
         else if (a == "--profile-decode") profile_decode = true;
         else if (a == "--screened-bits") { screened_bits = unsigned(std::stoul(next())); screened_bits_set = true; }
@@ -14837,7 +20160,7 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--draft-head-fmt") { draft_head_fmt = parse_head_fmt(next()); draft_head_fmt_set = true; }
         else if (a == "--draft-shortlist-k") { draft_shortlist_k = unsigned(std::stoul(next())); draft_shortlist_k_set = true; }
         else if (a == "--draft-shortlist-file") { draft_shortlist_file = next(); }
-        else if (a == "--target-only") { mtp_draft = 0; mtp_draft_set = true; }
+        else if (a == "--target-only" || a == "--no-mtp") { no_mtp = true; mtp_draft = 0; mtp_draft_set = true; }
         else if (a == "--ep2-rank") {
             const std::string v = next();
             if (v != "0" && v != "1") throw std::invalid_argument("--ep2-rank must be 0 or 1");
@@ -14855,18 +20178,42 @@ inline int run_main(int argc, char **argv) {
         }
         else if (a == "--help" || a == "-h") {
             std::cout << "strix-nemochonk-run (GGUF Nano-95B fast path)\n"
-                      << "  --profile <exact|fast|turbo> Tier preset (default: fast)\n"
+                      << "  --profile <exact|fast|turbo> Tier preset (default: " << nano_launch::default_profile << ")\n"
                       << "  --model/--model-dir <dir>  GGUF shard directory\n"
                       << "  --shard <path>             Explicit GGUF shard (repeatable)\n"
+                      << "  --dump-draft-captures <dir> CUDA offline teacher capture (new directory), then exit\n"
+                      << "  --dump-draft-captures-manifest <tsv> CUDA, no header, paths relative to TSV\n"
+                      << "      new_dir<TAB>ids.csv<TAB>0|1 (0 forced, 1 appends exactly --tokens greedy IDs,\n"
+                      << "      default 128 including any EOS, 0 for already on-policy input)\n"
                       << "  --prompt-ids <csv>         Comma-separated prompt token IDs\n"
                       << "  --tokens/--max-tokens <N>  Tokens to generate (default: 128)\n"
+                      << "  --temp 0                   Greedy only (default for all slot counts)\n"
                       << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
                       << "  --concurrency <C>          Concurrent decode slots: 1|2|4|8|16|32|64 (HIP: 1x only; default: 1)\n"
                       << "  --distinct-prompts         Populate each concurrent slot with a distinct prompt (and print expert stats)\n"
-                      << "  --prefill-chunk <N>        Prefill chunk size (default: HIP 4096 (2048 if <4 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); 1=ref)\n"
+                      << "  --prefill-chunk <N>        Prefill chunk size (default: HIP gfx1151 8192 with ctx >=8192 and >=16 GiB free, else HIP 4096 (2048 if <5 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); auto capped at --ctx; 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
-                      << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0 or 1 in fast/turbo w/ --mtp)\n"
+                      << "  --eagle3-draft <bin>       C=1 GRU V1 (+ .json) or V2 FP16/MXFP4\n"
+                      << "  --eagle3-k <1..4>          EAGLE-3 draft length (default 1)\n"
+#ifndef __HIPCC__
+                      << "  --spec-timing              CUDA C=1 draft and verify event timings\n"
+#endif
+                      << "  --dflash-draft <path>      C=1 DFlash K4 FP16/MXFP4\n"
+                      << "  --dflash-k <1..4>          DFlash prefix length (default 4)\n"
+                      << "  --vision <mmproj.gguf>     Pixtral vision tower GGUF (BF16/F32)\n"
+                      << "  --rot-lut-dir <dir>        Resident rot-lut275 MoE expert directory (moe-XX.rotlut)\n"
+                      << "  --image <path>             Input image (PNG/JPEG, repeatable for multi-image)\n"
+                      << "  --stream                   Stream generated token text live to stdout (flushed)\n"
+                      << "  --stream-out <path>        Stream generated token text live to file (flushed)\n"
+                      << "  --serve-stdin              Keep model (+vision/MTP) loaded in VRAM and serve JSON-line requests on stdin\n"
+                      << "  --mtp-draft <K>            MTP draft depth 0..5 (default: 1 with discovered or explicit MTP)\n"
+                      << "  --no-mtp, --target-only    Disable MTP loading and drafting\n"
+                      << "  --mtp-adaptive             Adapt MTP draft depth K in [0, --mtp-draft] online\n"
                       << "  --no-graph/--no-hip-graphs Disable CUDA/HIP Graphs\n"
+#ifdef __HIPCC__
+                      << "  --adaptive-splits          Adaptive gfx1151 C=1 split-KV (default on turbo, opt-in on fast)\n"
+                      << "  --no-adaptive-splits       Keep fixed split count\n"
+#endif
                       << "  --profile-prefill          Print event-based prefill profile\n"
                       << "  --ep2-rank <0|1>           EP2 rank (with --ep2-peer)\n"
                       << "  --ep2-peer <spec>          EP2 transport (usb4auto|HOST:PORT|...)\n"
@@ -14874,13 +20221,70 @@ inline int run_main(int argc, char **argv) {
                       << "  --ep2-timeout <sec>        EP2 connect timeout (default: 180)\n"
                       << "  --device <idx>             GPU index (default: 0)\n";
             return 0;
+        } else nano_launch::check_greedy_option(a, argc, argv, i);
+    }
+
+    if (dflash_k && dflash_path.empty())
+        throw std::invalid_argument("--dflash-k requires --dflash-draft");
+    if (!dflash_path.empty()) {
+        if (!eagle_path.empty() || eagle_k || !mtp_path.empty() || mtp_draft_set || mtp_adaptive)
+            throw std::invalid_argument("--dflash-draft conflicts with EAGLE-3, explicit MTP or target-only options");
+    }
+
+    if (fast_capture && capture_dir.empty() && capture_manifest.empty())
+        throw std::invalid_argument("--fast-capture requires draft capture output");
+    if (!capture_dir.empty() || !capture_manifest.empty()) {
+#ifdef __HIPCC__
+        throw std::invalid_argument("draft capture requires CUDA");
+#else
+        if (!capture_manifest.empty() && (!capture_dir.empty() || prompt_ids_set || prompt_fill ||
+            ep2_rank >= 0 || ep2_world > 1 || !ep2_peer.empty()))
+            throw std::invalid_argument("capture manifest requires single-device input without another prompt");
+        if (serve_stdin || concurrency != 1 || distinct_prompts || !image_paths.empty() ||
+            !mtp_path.empty() || mtp_draft || (capture_manifest.empty() && !prompt_ids_set && !prompt_fill))
+            throw std::invalid_argument("draft capture requires one text prompt and no MTP");
+        no_mtp = true;
+#endif
+    }
+
+    const bool use_dflash = !dflash_path.empty();
+    const bool use_external = use_dflash || !eagle_path.empty();
+    if (eagle_k && !use_external) throw std::invalid_argument("--eagle3-k requires --eagle3-draft");
+    if (use_external || spec_timing) {
+#ifdef __HIPCC__
+        if (spec_timing) throw std::invalid_argument("--spec-timing requires CUDA");
+#endif
+        if (serve_stdin || concurrency != 1 || distinct_prompts || !capture_dir.empty() || !capture_manifest.empty())
+            throw std::invalid_argument("External drafts and --spec-timing require single-request CLI decode");
+        if (use_external) {
+            if (!mtp_path.empty() || mtp_draft_set || mtp_adaptive)
+                throw std::invalid_argument("EAGLE-3 conflicts with explicit MTP or target-only options");
+            no_mtp = true;
+            mtp_draft = use_dflash ? (dflash_k ? dflash_k : 4U) : (eagle_k ? eagle_k : 1U);
         }
     }
 
+    if (!use_external && (no_mtp || (mtp_draft_set && !mtp_draft))) {
+        mtp_path.clear();
+        mtp_draft = 0;
+    }
+    const bool pf_window_ring = nano_launch::strict_flag("STRIX_NANO_PF_WINDOW_RING",
+        strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_WINDOW_RING"), false);
+    const bool decode_tp2_req = nano_launch::strict_flag("STRIX_NANO_DECODE_TP2",
+        strix::envcfg::lookup_unrecorded("STRIX_NANO_DECODE_TP2"), false);
+    const auto mtp = nano_launch::mtp_defaults(profile, concurrency, no_mtp, mtp_draft_set, mtp_draft);
+    if (mtp.discover && (!pf_window_ring || decode_tp2_req) && mtp_path.empty())
+        mtp_path = discover_mtp_for_model(model_dir, shard_paths);
+    if (!mtp_path.empty()) mtp_draft = mtp.depth_if_loaded;
+    if (!use_external)
+        nano_launch::validate_mtp_path(profile, concurrency, mtp_draft, !mtp_path.empty());
+
     // Apply verified tier defaults (explicit flags always win).
     if (profile == "exact") {
+        validate_exact_gdp();
         if (!dense_fmt_set) dense_fmt = DenseFmt::BF16;
-        if (!head_fmt_set) head_fmt = HeadFmt::BF16;
+        // Auto can otherwise select IU4 on paired ranks.
+        if (!head_fmt_set || head_fmt == HeadFmt::Auto) head_fmt = HeadFmt::BF16;
 #ifdef __HIPCC__
         if (!screen_bits_set) screen_bits = 8;
 #else
@@ -14893,24 +20297,33 @@ inline int run_main(int argc, char **argv) {
         if (!screen_bits_set) screen_bits = 6; // 128/128 bit-exact vs bf16
 #else
         if (!screened_bits_set) screened_bits = 8;
-        if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
-        if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head
 #endif
-        if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1;
     } else if (profile == "turbo") {
         if (!dense_fmt_set) dense_fmt = DenseFmt::IU4;
         if (!head_fmt_set) head_fmt = HeadFmt::IU4;
 #ifdef __HIPCC__
-        if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4;
-        if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1; // 65.80 Paris / 80.65 fib K=1 on 1x Strix Halo
-        if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head (51 MiB), 128/128 exact
+        t8_q8_1_turbo_default() = true;
+        moe_q8_1_turbo_default() = true;
 #else
-        if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
-        if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head
+        t16_fp8_turbo_default() = true;
 #endif
     } else {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + profile);
     }
+    if (!mtp_path.empty() && compact_mtp_drafter(profile)) {
+        if (!draft_fmt_set) draft_fmt = DenseFmt::IU4;
+        if (!draft_shortlist_k_set) draft_shortlist_k = kDraftShortlist;
+    }
+    const char* rot_raw = strix::envcfg::lookup_unrecorded("STRIX_NANO_SCREEN_HEAD_ROT");
+    const bool rot_explicit = (rot_raw != nullptr && rot_raw[0] != '\0');
+    bool rotate_head = false;
+    if (rot_explicit) {
+        rotate_head = strix::envcfg::flag("STRIX_NANO_SCREEN_HEAD_ROT", false, strix::EnvFlagMatch::exact);
+        if (rotate_head &&
+            !NanoScreenHead::admits_rotation(profile, concurrency, head_fmt == HeadFmt::IU4, use_external, mtp_draft))
+            throw std::invalid_argument("Rotated head requires TURBO single-request IU4 AR or native MTP K=1..3");
+    }
+    nano_launch::validate_exact(profile, dense_fmt_name(dense_fmt), head_fmt_name(head_fmt));
     std::cout << "Profile: " << profile << " (dense_fmt=" << dense_fmt_name(dense_fmt)
               << ", head_fmt=" << head_fmt_name(head_fmt)
 #ifdef __HIPCC__
@@ -14920,22 +20333,14 @@ inline int run_main(int argc, char **argv) {
 #endif
               << ", mtp_draft=" << mtp_draft << ")\n";
 
-    if (mtp_draft > 3) throw std::invalid_argument("--mtp-draft must be in [0, 3]");
+    nano_launch::validate_drafts(profile, concurrency, mtp_draft);
     if (concurrency != 1U && concurrency != 2U && concurrency != 4U && concurrency != 8U &&
         concurrency != 16U && concurrency != 32U && concurrency != 64U)
         throw std::invalid_argument("--concurrency must be 1, 2, 4, 8, 16, 32, or 64");
-    if (profile == "exact" && concurrency > 1U && concurrency * (mtp_draft > 0U ? 2U : 1U) > 8U)
-        throw std::invalid_argument("--profile exact requires concurrent batch rows <= 8 (C * (mtp_draft>0?2:1) > 8 uses the prefill MoE path)");
-    if (concurrency > 1U) {
 #ifdef __HIPCC__
-        if (ep2_world > 1U || ep2_rank >= 0 || !ep2_peer.empty())
-            throw std::invalid_argument("--concurrency > 1 is not supported with EP2/TP2 on HIP");
-        if (mtp_draft > 0U)
-            throw std::invalid_argument("--concurrency > 1 with --mtp-draft > 0 (multislot_verify2) is not yet implemented on HIP");
+    if (concurrency > 1U && (ep2_world > 1U || ep2_rank >= 0 || !ep2_peer.empty()))
+        throw std::invalid_argument("--concurrency > 1 is not supported with EP2/TP2 on HIP");
 #endif
-        if (mtp_draft > 1U)
-            throw std::invalid_argument("--concurrency > 1 currently supports --mtp-draft 0 or 1");
-    }
     const bool ep2_paired = (ep2_rank >= 0) || !ep2_peer.empty();
     if (ep2_paired) {
         if (ep2_rank < 0 || ep2_peer.empty())
@@ -14976,14 +20381,6 @@ inline int run_main(int argc, char **argv) {
         set.parse_shard(shard_paths[i], i == 0, false);
     if (!set.all_intact()) throw std::runtime_error("GGUF shard bounds check failed");
 
-    auto parse_strict_flag = [](const char *name, bool default_value) -> bool {
-        const char *raw = strix::envcfg::lookup_unrecorded(name);
-        if (raw == nullptr || raw[0] == '\0') return default_value;
-        if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 || std::strcmp(raw, "on") == 0) return true;
-        if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 || std::strcmp(raw, "off") == 0) return false;
-        throw std::invalid_argument(std::string(name) + "=" + raw + ": expected 0|1|false|true|off|on");
-    };
-    const bool pf_window_ring = parse_strict_flag("STRIX_NANO_PF_WINDOW_RING", false);
     const bool want_expert_stats = distinct_prompts || strix::envcfg::flag("STRIX_NANO_EXPERT_STATS", false);
     if (distinct_prompts && pf_window_ring) {
         throw std::invalid_argument("--distinct-prompts is not supported with STRIX_NANO_PF_WINDOW_RING=1");
@@ -14991,70 +20388,180 @@ inline int run_main(int argc, char **argv) {
     if (pf_window_ring) {
         if (eff_ep_world != 2U)
             throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
-        if (!mtp_path.empty())
-            throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1");
+        if (!mtp_path.empty() && !decode_tp2_req)
+            throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1 (ring + solo)");
+        if (decode_tp2_req) {
+            if (concurrency > 1U)
+                throw std::invalid_argument("multi-slot (--concurrency > 1) is not supported with STRIX_NANO_DECODE_TP2=1");
+            if (use_external)
+                throw std::invalid_argument("external drafters (EAGLE/DFlash) are not supported with STRIX_NANO_DECODE_TP2=1");
+            if (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA") != nullptr)
+                throw std::invalid_argument("STRIX_NANO_MOE_SOA is not supported with STRIX_NANO_DECODE_TP2=1 (shared B17 experts required)");
+        }
 #if !defined(__HIPCC__) || !defined(STRIX_ROW_EP2)
         throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
 #endif
+    } else if (decode_tp2_req && eff_ep_world != 2U) {
+        throw std::runtime_error("STRIX_NANO_DECODE_TP2=1 requires a HIP EP2 build (--ep2-world 2)");
     }
     const unsigned max_argmax_batch = std::max(16U, concurrency * (mtp_draft > 0U ? 2U : 1U));
     NanoRunner runner(set.cfg, ctx, use_graph, max_argmax_batch);
+#ifndef __HIPCC__
+    if (!rot_lut_dir.empty()) runner.load_rot_lut_dir(rot_lut_dir);
+#else
+    runner.route_combine_fast = profile == "turbo" && set.cfg.experts == 512U && set.cfg.top_k == 10U &&
+                                set.cfg.latent == 768U && strix::envcfg::flag("STRIX_NANO_ROUTE_COMBINE_FAST", true) &&
+                                gfx1151_wave32();
+#endif
     runner.ep_rank = eff_ep_rank;
     runner.ep_world = eff_ep_world;
-    runner.local_gdp_heads = set.cfg.gdp_heads;
-    runner.local_attn_heads = set.cfg.attn_heads;
-    runner.local_dinter = 12288U;
-    runner.local_shexp_inter = 4096U;
-#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-    runner.window_ring_mode = (eff_ep_world == 2U && pf_window_ring);
-    if (eff_ep_world == 2U && !runner.window_ring_mode) {
-        runner.tp2_shexp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_SHEXP") == nullptr);
-        runner.tp2_dense = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_DENSE") == nullptr);
-        runner.tp2_gdp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_GDP") == nullptr);
-        runner.tp2_attn = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_ATTN") == nullptr);
-        runner.tp2_moe = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_MOE") == nullptr);
-        if (runner.tp2_gdp) runner.local_gdp_heads = set.cfg.gdp_heads / 2U;
-        if (runner.tp2_attn) runner.local_attn_heads = set.cfg.attn_heads / 2U;
-        if (runner.tp2_dense) runner.local_dinter = 12288U / 2U;
-        if (runner.tp2_shexp) runner.local_shexp_inter = 4096U / 2U;
-        if (runner.tp2_moe) runner.local_moe_inter = 4096U / 2U;
-    }
-#endif
     if ((set.cfg.experts % eff_ep_world) != 0U || (set.cfg.vocab % eff_ep_world) != 0U)
         throw std::runtime_error("experts and vocab must be divisible by --ep2-world");
-    if (runner.window_ring_mode) {
+    NanoRunner::PhaseGeometry full_geom{};
+    full_geom.gdp_heads = set.cfg.gdp_heads;
+    full_geom.attn_heads = set.cfg.attn_heads;
+    full_geom.dense_inter = 12288U;
+    full_geom.shexp_inter = 4096U;
+    full_geom.moe_inter = 4096U;
+    full_geom.vocab_start = 0U;
+    full_geom.vocab_count = set.cfg.vocab;
+    full_geom.argmax_blocks = runner.argmax_blocks;
+    runner.prefill_mode = NanoRunner::PrefillMode::solo;
+    runner.decode_mode = NanoRunner::DecodeMode::solo;
+    runner.prefill_geom = full_geom;
+    runner.decode_geom = full_geom;
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    if (eff_ep_world == 2U && pf_window_ring) {
+        runner.prefill_mode = NanoRunner::PrefillMode::ring;
+        if (decode_tp2_req) {
+            runner.decode_mode = NanoRunner::DecodeMode::tp2;
+            NanoRunner::PhaseGeometry tp2_geom = full_geom;
+            tp2_geom.tp2_shexp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_SHEXP") == nullptr);
+            tp2_geom.tp2_dense = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_DENSE") == nullptr);
+            tp2_geom.tp2_gdp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_GDP") == nullptr);
+            tp2_geom.tp2_attn = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_ATTN") == nullptr);
+            tp2_geom.tp2_moe = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_MOE") == nullptr);
+            if (!tp2_geom.tp2_moe)
+                throw std::invalid_argument("STRIX_NANO_NO_TP2_MOE is not supported with STRIX_NANO_DECODE_TP2=1 (shared TP2 experts required)");
+            runner.ep_graph_t8 = strix::envcfg::nano_ep2_graph_t8();
+            runner.ep_route_filter = false;
+            runner.decode_skip_indexer = true;
+            runner.drafter_skip_indexer = true;
+            if (tp2_geom.tp2_gdp) tp2_geom.gdp_heads = set.cfg.gdp_heads / 2U;
+            if (tp2_geom.tp2_attn) tp2_geom.attn_heads = set.cfg.attn_heads / 2U;
+            if (tp2_geom.tp2_dense) tp2_geom.dense_inter = 12288U / 2U;
+            if (tp2_geom.tp2_shexp) tp2_geom.shexp_inter = 4096U / 2U;
+            if (tp2_geom.tp2_moe) tp2_geom.moe_inter = 4096U / 2U;
+            tp2_geom.vocab_count = set.cfg.vocab / eff_ep_world;
+            tp2_geom.vocab_start = eff_ep_rank * tp2_geom.vocab_count;
+            tp2_geom.argmax_blocks = (tp2_geom.vocab_count + 7U) / 8U;
+            runner.decode_geom = tp2_geom;
+        } else {
+            runner.decode_mode = NanoRunner::DecodeMode::solo;
+        }
+    } else if (eff_ep_world == 2U) {
+        runner.prefill_mode = NanoRunner::PrefillMode::tp2;
+        runner.decode_mode = NanoRunner::DecodeMode::tp2;
+        NanoRunner::PhaseGeometry tp2_geom = full_geom;
+        tp2_geom.tp2_shexp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_SHEXP") == nullptr);
+        tp2_geom.tp2_dense = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_DENSE") == nullptr);
+        tp2_geom.tp2_gdp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_GDP") == nullptr);
+        tp2_geom.tp2_attn = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_ATTN") == nullptr);
+        tp2_geom.tp2_moe = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_MOE") == nullptr);
+        runner.ep_graph_t8 = strix::envcfg::nano_ep2_graph_t8();
+        runner.ep_route_filter = !tp2_geom.tp2_moe && strix::envcfg::nano_ep2_route_filter();
+        if (tp2_geom.tp2_gdp) tp2_geom.gdp_heads = set.cfg.gdp_heads / 2U;
+        if (tp2_geom.tp2_attn) tp2_geom.attn_heads = set.cfg.attn_heads / 2U;
+        if (tp2_geom.tp2_dense) tp2_geom.dense_inter = 12288U / 2U;
+        if (tp2_geom.tp2_shexp) tp2_geom.shexp_inter = 4096U / 2U;
+        if (tp2_geom.tp2_moe) tp2_geom.moe_inter = 4096U / 2U;
+        tp2_geom.vocab_count = set.cfg.vocab / eff_ep_world;
+        tp2_geom.vocab_start = eff_ep_rank * tp2_geom.vocab_count;
+        tp2_geom.argmax_blocks = (tp2_geom.vocab_count + 7U) / 8U;
+        runner.prefill_geom = tp2_geom;
+        runner.decode_geom = tp2_geom;
+    }
+#endif
+    runner.activate_phase(runner.prefill_geom, /*is_decode=*/false);
+    runner.store_full_width = (eff_ep_world == 1U) || (runner.prefill_mode != NanoRunner::PrefillMode::tp2);
+    if (runner.prefill_mode == NanoRunner::PrefillMode::ring) {
         runner.ep_exp_count = set.cfg.experts;
         runner.ep_exp_start = 0U;
-        runner.ep_vocab_count = set.cfg.vocab;
-        runner.ep_vocab_start = 0U;
-        runner.ep_argmax_blocks = runner.argmax_blocks;
     } else {
         runner.ep_exp_count = runner.tp2_moe ? set.cfg.experts : (set.cfg.experts / eff_ep_world);
         runner.ep_exp_start = runner.tp2_moe ? 0U : (eff_ep_rank * runner.ep_exp_count);
-        runner.ep_vocab_count = set.cfg.vocab / eff_ep_world;
-        runner.ep_vocab_start = eff_ep_rank * runner.ep_vocab_count;
-        runner.ep_argmax_blocks = (runner.ep_vocab_count + 7U) / 8U;
     }
     runner.prefill_chunk = std::max(1U, prefill_chunk);
     runner.profile_prefill = profile_prefill;
     runner.profile_decode = profile_decode;
+#ifndef __HIPCC__
+    if (profile == "turbo" && concurrency == 1U) {
+        runner.fuse_verify = strix::envcfg::nano_gdp_fuse_verify();
+        if (strix::envcfg::flag("STRIX_NANO_IU4_T3T4", false)) {
+            // Reserve before graph capture. Keep BF16 reuse and draft scratch independent.
+            const size_t n = 4ULL * std::max(runner.local_dinter, set.cfg.hidden);
+            runner.verify_q8 = std::make_unique<gpu::Buffer<std::int8_t>>(n + n / 64U * sizeof(float));
+        }
+    }
+#endif
+#ifdef __HIPCC__
+    if (profile == "turbo" && is_gfx1151_wave32()) {
+        // W13-208 L1P_SIG verified TURBO prefill defaults (all opt-out via =0).
+        dense_iu4a4_turbo_default() = (dense_fmt == DenseFmt::IU4);
+        gdp_direct_pf_turbo_default() = true;
+        gdp6_epilogue_turbo_default() = true;
+        gdp_xconv_fp16_turbo_default() = true;
+        gdp_qkv_fp16_turbo_default() = dense_iu4a4_enabled() &&
+            gdp6_epilogue_enabled() && gdp_direct_pf_enabled();
+    }
+    runner.init_q8_fast(profile, dense_fmt, prop);
+    runner.gdp_fused = prop.warpSize == 32 && strix::envcfg::nano_gdp_fused();
+    runner.hc_one_barrier = profile == "turbo" && set.cfg.hidden == 3072U && set.cfg.hc_count == 3U &&
+                            strix::envcfg::flag("STRIX_NANO_HC_ONE_BARRIER", false) && is_gfx1151_wave32();
+    runner.dense_regw = profile == "turbo" && strix::envcfg::flag("STRIX_NANO_DENSE_REGW", false) &&
+                        is_gfx1151_wave32() &&
+                        strix::core::f16_dense_tall::iu4a16::regw::image_available<flash_w4a16::RmIu4View>();
+    if (profile == "turbo") {
+        // Resolve once before capture. 1 selects the two-wave trial, 8 the wider CTA (default on gfx1151 TURBO).
+        const int mode = strix::envcfg::choice("STRIX_NANO_SHARED_DOWN_FAST", {"0", "1", "2", "8"},
+                                               is_gfx1151_wave32() ? 3 : 0);
+        const bool sparse = strix::envcfg::flag("STRIX_NANO_SHARED_DOWN_SPARSE", false);
+        if (strix::envcfg::flag("STRIX_NANO_SHARED_DOWN_COL", false)) {
+            if (!is_gfx1151_wave32() || dense_fmt != DenseFmt::IU4 || runner.local_shexp_inter != 4096U)
+                throw std::invalid_argument("shared down column mode requires gfx1151 Wave32, IU4 and local K=4096");
+            runner.shared_down_mode = NanoRunner::DownMode::column;
+        } else if ((sparse || mode) && is_gfx1151_wave32()) {
+            using Down = strix::core::iu4_retile::K4096Mode;
+            runner.shared_down_mode = sparse ? Down::sparse : (mode == 3 ? Down::eight : Down::two);
+        }
+    }
+#endif
     {
-        const bool split_kv_default = (profile == "fast" || profile == "turbo");
-        runner.split_kv_enabled = parse_strict_flag("STRIX_NANO_SPLIT_KV", split_kv_default);
-        if (profile == "exact" && runner.split_kv_enabled) {
-            throw std::invalid_argument("STRIX_NANO_SPLIT_KV=1 is disallowed under --profile exact (changes FP reduction order)");
-        }
-        if (profile == "exact" && wmma_decode_enabled()) {
-            throw std::invalid_argument("STRIX_NANO_WMMA_DECODE=1 is disallowed under --profile exact (FP16 activation rounding)");
-        }
+        runner.split_kv_enabled = nano_launch::split_kv(
+            profile, strix::envcfg::lookup_unrecorded("STRIX_NANO_SPLIT_KV"),
+            profile == "exact" && wmma_decode_enabled());
         const bool band128_req = bf16_band128_enabled();
         if (profile == "exact" && band128_req) {
             throw std::invalid_argument("STRIX_NANO_BF16_BAND128=1 is disallowed under --profile exact (enqueue_tight_rows changes FP32 reduction order vs raw BF16)");
         }
+        const bool beta_alpha_a4_default = (profile == "turbo") && dense_iu4a4_enabled();
+        if (strix::envcfg::nano_gdp_beta_alpha_a4(beta_alpha_a4_default) &&
+            (profile == "exact" || !dense_iu4a4_enabled()))
+            throw std::invalid_argument("STRIX_NANO_GDP_BETA_ALPHA_A4=1 requires fast/turbo and STRIX_NANO_DENSE_IU4A4=1");
         if (dense_iu4a4_enabled() && dense_fmt != DenseFmt::IU4) {
-            std::cerr << "WARNING: STRIX_NANO_DENSE_IU4A4 is enabled but --dense-fmt is not iu4; A4W4 dense tables will not be built\n";
+            throw std::runtime_error("STRIX_NANO_DENSE_IU4A4=1 requires --dense-fmt iu4");
         }
 #ifdef __HIPCC__
+        if (gdp_qkv_fp16_enabled() && (profile == "exact" || !dense_iu4a4_enabled() ||
+                                      !gdp6_epilogue_enabled() || !gdp_direct_pf_enabled()))
+            throw std::invalid_argument("STRIX_NANO_GDP_QKV_FP16=1 requires fast/turbo, STRIX_NANO_DENSE_IU4A4=1, "
+                                        "STRIX_NANO_GDP6_EPILOGUE=1 and STRIX_NANO_GDP_DIRECT_PF=1");
+        if (gdp_panel_epi_enabled() && (profile == "exact" || !dense_iu4a4_enabled() ||
+                                        !gdp6_epilogue_enabled() || !gdp_direct_pf_enabled() ||
+                                        gdp_qkv_fp16_enabled() != gdp_xconv_fp16_enabled()))
+            throw std::invalid_argument("STRIX_NANO_GDP_PANEL_EPI=1 requires fast/turbo, STRIX_NANO_DENSE_IU4A4=1, "
+                                        "STRIX_NANO_GDP6_EPILOGUE=1, STRIX_NANO_GDP_DIRECT_PF=1 and "
+                                        "STRIX_NANO_GDP_QKV_FP16 == STRIX_NANO_GDP_XCONV_FP16");
         const bool band128_active = band128_req && (dense_fmt == DenseFmt::BF16);
         if (band128_req && dense_fmt != DenseFmt::BF16) {
             std::cerr << "WARNING: STRIX_NANO_BF16_BAND128 is enabled but --dense-fmt is not bf16; band128 packing skipped\n";
@@ -15079,11 +20586,18 @@ inline int run_main(int argc, char **argv) {
 #endif
         std::cout << "Nano levers (rank " << eff_ep_rank << "): mixer_overlap=" << (mixer_ovl ? "on" : "off")
                   << " mapped_decode_join=" << (mapped_join ? "on" : "off")
-                  << " split_kv=" << (runner.split_kv_enabled ? "on" : "off")
                   << " wmma_decode=" << (wmma_decode_enabled() ? "on" : "off")
+                  << " gdp_fp16=" << (gdp_fp16_enabled() ? "on" : "off")
+                  << " hc_one_barrier=" << (runner.hc_one_barrier ? "on" : "off")
                   << " hc_f16_out=" << (hc_f16_out ? "on" : "off")
-                  << " window_ring=" << (runner.window_ring_mode ? "on" : "off")
+                  << " prefill_mode=" << NanoRunner::prefill_mode_name(runner.prefill_mode)
+                  << " decode_mode=" << NanoRunner::decode_mode_name(runner.decode_mode)
                   << " bf16_band128=" << (band128_active ? "on" : "off") << "\n";
+    }
+    if (!prompt_ids_file.empty()) {
+        std::ifstream pif(prompt_ids_file);
+        if (!pif) throw std::runtime_error("cannot open --prompt-ids-file " + prompt_ids_file);
+        prompt_ids_str.assign((std::istreambuf_iterator<char>(pif)), {});
     }
     auto prompt = parse_ids(prompt_ids_str);
     if (prompt_fill > 0) {
@@ -15091,10 +20605,154 @@ inline int run_main(int argc, char **argv) {
         prompt[0] = set.cfg.bos_id;
     }
     if (prompt.empty()) prompt.push_back(set.cfg.bos_id);
+    if (!image_paths.empty() && vision_path.empty())
+        throw std::invalid_argument("--image requires --vision MMPROJ.gguf");
+    std::unique_ptr<gpu::Buffer<std::uint16_t>> d_vision_rows;
+#ifdef STRIX_NEMOCHONK_VISION
+    if (!serve_stdin && !image_paths.empty()) {
+        if (concurrency > 1U)
+            throw std::invalid_argument("--image currently supports --concurrency 1");
+        if (distinct_prompts)
+            throw std::invalid_argument("--image is not compatible with --distinct-prompts");
+        const auto vt0 = Clock::now();
+        vision::GgufWeights vw(std::filesystem::path(vision_path), vision_gguf_limits());
+        VisionRecipe recipe;
+        const VisionConfig vcfg = parse_gguf_vision_config(vw.info(), &recipe);
+        if (vcfg.text_hidden_size != set.cfg.hidden) {
+            throw std::runtime_error("vision: projection_dim (" + std::to_string(vcfg.text_hidden_size) +
+                                     ") != language hidden (" + std::to_string(set.cfg.hidden) + ")");
+        }
+        VisionAdapter adapter(vcfg, std::string(64, '0'), recipe);
+        vision::EncoderWeights ew;
+        adapter.bind_gguf(vw, ew);
+        const vision::EncoderConfig ecfg = adapter.config();
+        std::unique_ptr<vision::EncoderBackend> enc;
+#ifdef STRIX_NEMOCHONK_VISION_CUDA
+        {
+            std::string why;
+            if (!vision::cuda_supported(ecfg, &why))
+                throw std::runtime_error("vision: CUDA encoder does not support tower config: " + why);
+            auto cuda_enc = std::make_unique<vision::CudaEncoder>(ecfg);
+            cuda_enc->load(ew);
+            enc = std::move(cuda_enc);
+        }
+#elif defined(STRIX_NEMOCHONK_VISION_HIP)
+        {
+            std::string why;
+            if (!vision::hip_supported(ecfg, &why))
+                throw std::runtime_error("vision: HIP encoder does not support tower config: " + why);
+            auto hip_enc = std::make_unique<vision::Encoder>(ecfg);
+            hip_enc->load(ew);
+            enc = std::move(hip_enc);
+        }
+#else
+        enc = std::make_unique<vision::ReferenceEncoder>(ecfg, ew);
+#endif
+        const double vload_ms = std::chrono::duration<double, std::milli>(Clock::now() - vt0).count();
+
+        // Insert image tokens sequentially after [INST] (token 3), else after <s>, else at 0.
+        size_t insert_at = (!prompt.empty() && prompt[0] == set.cfg.bos_id) ? 1U : 0U;
+        {
+            const auto it = std::find(prompt.begin(), prompt.end(), 3U /* [INST] */);
+            if (it != prompt.end()) insert_at = static_cast<size_t>(it - prompt.begin()) + 1U;
+        }
+        std::vector<std::uint16_t> all_bf16;
+        struct PendingSpan {
+            unsigned prompt_pos = 0U;
+            unsigned count = 0U;
+            size_t row_offset = 0U;
+        };
+        std::vector<PendingSpan> spans;
+        size_t total_img_tokens = 0U;
+        const auto vt1 = Clock::now();
+        for (size_t idx = 0; idx < image_paths.size(); ++idx) {
+            const std::string &img_path = image_paths[idx];
+            std::ifstream imf(img_path, std::ios::binary);
+            if (!imf) throw std::runtime_error("vision: cannot open --image " + img_path);
+            const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(imf)), {});
+            const vision::Image img = vision::decode(bytes);
+            const vision::PatchGrid grid = adapter.patches(img);
+            const vision::PositionInputs pos_in = adapter.positions(ecfg, ew, grid);
+            vision::EncoderOutput hidden = enc->encode(grid, pos_in);
+            vision::ProjectedRows proj;
+            adapter.project(hidden, grid, *enc, proj);
+            const vision::SpanLayout lay = adapter.layout(grid);
+            const auto img_tokens = build_image_prompt_tokens(lay.grid_h, lay.grid_w, vcfg);
+            const size_t base_row = all_bf16.size() / vcfg.text_hidden_size;
+            all_bf16.insert(all_bf16.end(), proj.bf16.begin(), proj.bf16.end());
+
+            prompt.insert(prompt.begin() + static_cast<std::ptrdiff_t>(insert_at),
+                          img_tokens.begin(), img_tokens.end());
+            size_t row_cursor = 0U;
+            for (size_t k = 0; k < img_tokens.size();) {
+                if (img_tokens[k] != vcfg.image_token_id) { ++k; continue; }
+                size_t run_end = k;
+                while (run_end < img_tokens.size() && img_tokens[run_end] == vcfg.image_token_id) ++run_end;
+                const unsigned n_run = static_cast<unsigned>(run_end - k);
+                spans.push_back({static_cast<unsigned>(insert_at + k), n_run, base_row + row_cursor});
+                row_cursor += n_run;
+                k = run_end;
+            }
+            if (row_cursor != proj.rows)
+                throw std::runtime_error("vision: image token count mismatch for " + img_path);
+            insert_at += img_tokens.size();
+            total_img_tokens += proj.rows;
+            std::cout << "Vision [" << idx << "] " << img_path << " (" << img.width << "x" << img.height
+                      << ") -> patches " << grid.grid_h << "x" << grid.grid_w
+                      << ", grid " << lay.grid_h << "x" << lay.grid_w
+                      << " (" << proj.rows << " rows, " << img_tokens.size() << " tokens, "
+                      << enc->arithmetic() << ")\n";
+        }
+        const double venc_ms = std::chrono::duration<double, std::milli>(Clock::now() - vt1).count();
+        std::cout << "Vision summary: " << image_paths.size() << " image(s), " << total_img_tokens
+                  << " merged rows, max_image_size=" << vcfg.max_image_size
+                  << ", load=" << std::fixed << std::setprecision(1) << vload_ms
+                  << " ms, encode=" << venc_ms << " ms\n";
+        d_vision_rows = std::make_unique<gpu::Buffer<std::uint16_t>>(all_bf16.size());
+        gpu::check(STRIX_GN_API(MemcpyAsync)(d_vision_rows->p, all_bf16.data(),
+                                             all_bf16.size() * sizeof(std::uint16_t),
+                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+        runner.embed_overrides.clear();
+        runner.embed_overrides.reserve(spans.size());
+        for (const auto &sp : spans) {
+            runner.embed_overrides.push_back({
+                sp.prompt_pos, sp.count, d_vision_rows->p + sp.row_offset * vcfg.text_hidden_size
+            });
+        }
+        // Release vision tower VRAM before prefill/KV allocation if needed.
+        enc.reset();
+        gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+    }
+#else
+    if (!image_paths.empty() || !vision_path.empty())
+        throw std::invalid_argument("--vision/--image requires building with -DSTRIX_NEMOCHONK_VISION=ON");
+#endif
     std::vector<std::vector<unsigned>> distinct_slot_prompts;
     size_t max_prompt_len = prompt.size();
     if (distinct_prompts && concurrency > 1U) {
         distinct_slot_prompts = build_distinct_prompts(set, concurrency, prompt, prompt_ids_set || prompt_fill > 0);
+        if (!distinct_prompt_files.empty()) {
+            std::vector<std::vector<unsigned>> pool;
+            std::stringstream fs(distinct_prompt_files);
+            std::string fpath;
+            while (std::getline(fs, fpath, ',')) {
+                if (fpath.empty()) continue;
+                std::ifstream pif(fpath);
+                if (!pif) throw std::runtime_error("cannot open --distinct-prompt-files entry " + fpath);
+                std::string s((std::istreambuf_iterator<char>(pif)), {});
+                auto ids = parse_ids(s);
+                if (ids.empty()) throw std::invalid_argument("empty --distinct-prompt-files entry " + fpath);
+                pool.push_back(std::move(ids));
+            }
+            if (pool.empty()) throw std::invalid_argument("--distinct-prompt-files is empty");
+            for (unsigned c = 0U; c < concurrency; ++c) {
+                const auto &base = pool[c % pool.size()];
+                const unsigned round = c / unsigned(pool.size());
+                // Later rounds drop a per-slot head offset so repeated files do not share an identical prefix.
+                const size_t drop = std::min<size_t>(size_t(round) * 37U + (round ? c : 0U), base.size() > 64U ? base.size() - 64U : 0U);
+                distinct_slot_prompts[c].assign(base.begin() + std::ptrdiff_t(drop), base.end());
+            }
+        }
         prompt = distinct_slot_prompts[0];
         max_prompt_len = 0;
         for (const auto &dp : distinct_slot_prompts) {
@@ -15102,131 +20760,166 @@ inline int run_main(int argc, char **argv) {
         }
     }
     const size_t mtp_verify_extra = (concurrency > 1U && mtp_draft > 0U) ? 1U : 0U;
-    if (max_prompt_len + size_t(max_tokens) + mtp_verify_extra > size_t(ctx)) {
+#ifndef __HIPCC__
+    std::vector<DraftCaptureRow> captures;
+    if (!capture_manifest.empty())
+        captures = read_capture_manifest(capture_manifest, ctx, set.cfg.vocab, max_tokens);
+#endif
+    if (capture_manifest.empty() && !serve_stdin && max_prompt_len + size_t(max_tokens) + mtp_verify_extra > size_t(ctx)) {
         throw std::invalid_argument("prompt length (" + std::to_string(max_prompt_len) +
                                     ") + max_tokens (" + std::to_string(max_tokens) +
                                     (mtp_verify_extra ? ") + 1 (MTP verify" : "") +
                                     ") exceeds --ctx (" + std::to_string(ctx) + ")");
     }
-    const bool force_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
-    const unsigned max_seq_est = unsigned(max_prompt_len) + max_tokens + unsigned(mtp_verify_extra);
-    runner.skip_indexer = !force_indexer && (ctx <= set.cfg.idx_top_k || max_seq_est <= set.cfg.idx_top_k);
+    const bool keep_dead_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_KEEP_DEAD_INDEXER") != nullptr) ||
+                                   (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
+    runner.skip_indexer = !keep_dead_indexer;
+    const bool full_width_solo_compute = nano_launch::full_width_solo_compute(
+        runner.prefill_mode == NanoRunner::PrefillMode::tp2, runner.has_full_width_weights());
+#ifdef __HIPCC__
+    const auto solo_defaults = nano_launch::resolve_full_width_solo_defaults(
+        profile, gfx1151_wave32(), full_width_solo_compute, concurrency,
+        ctx, runner.cfg.idx_top_k, runner.local_attn_heads, runner.cfg.head_dim,
+        strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR") != nullptr);
+    if (solo_defaults.dsa_topk_flag) {
+        runner.skip_indexer = nano_dsa::skip_indexer(runner.cfg, ctx, keep_dead_indexer);
+    }
+    runner.dsa_topk = solo_defaults.dsa_topk;
+    runner.dsa_selected_64 = solo_defaults.dsa_selected_64;
+    runner.prefill_skip_indexer = runner.skip_indexer;
+    runner.moe_regw = solo_defaults.moe_regw;
+    runner.moe_regw_fast_up16 = solo_defaults.moe_regw_fast_up16;
+    runner.moe_dump_layer = strix::envcfg::number("STRIX_NANO_MOE_DUMP_LAYER", -1, -1,
+                                                 static_cast<int>(runner.cfg.n_layers) - 1);
+#endif
     auto t0 = Clock::now();
-    const unsigned load_ep_world = runner.window_ring_mode ? 1U : eff_ep_world;
+    const unsigned load_ep_world = (runner.prefill_mode == NanoRunner::PrefillMode::ring) ? 1U : eff_ep_world;
+#ifdef __HIPCC__
+    runner.store.regw_admitted = nano_launch::regw_store_admitted(
+        runner.moe_regw, full_width_solo_compute,
+        rw::admits(runner.cfg.experts, runner.local_moe_inter, runner.cfg.latent, load_ep_world));
+#endif
     for (size_t i = 0; i < set.shards.size(); ++i)
         runner.store.load_shard_fast(set, i, eff_ep_rank, load_ep_world, runner.tp2_moe);
+#ifdef __HIPCC__
+    runner.moe_regw = runner.store.regw_admitted;
+#endif
     runner.init_layers(set);
+#ifdef __HIPCC__
+    if (nano_launch::hip_adaptive_splits(
+            profile, concurrency, is_gfx1151_wave32(), runner.split_kv_enabled,
+            strix::envcfg::lookup_unrecorded("STRIX_ATTN_ALPHA_SKIP") ||
+                strix::envcfg::lookup_unrecorded("STRIX_ATTN_SPLIT_MERGE_SHARE"),
+            adaptive_splits)) {
+        for (auto &entry : runner.attn_cache) entry.second->adaptive_splits = true;
+        std::cerr << "HIP single-row MQA split-KV: adaptive 4/8/16/32\n";
+    }
+#endif
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     if (eff_ep_world > 1U) {
         if (!ep2_factory)
             throw std::runtime_error("EP2 transport factory not provided by run.cu");
         runner.ep_hooks = ep2_factory(eff_ep_rank, eff_ep_world, ep2_peer, ep2_timeout, set.cfg.latent);
         std::cout << "EP2 rank " << eff_ep_rank << " of " << eff_ep_world
-                  << ": " << (runner.window_ring_mode
+                  << " (prefill=" << NanoRunner::prefill_mode_name(runner.prefill_mode)
+                  << " decode=" << NanoRunner::decode_mode_name(runner.decode_mode) << ")"
+                  << ": " << (runner.prefill_mode == NanoRunner::PrefillMode::ring
                       ? ("window_ring full-width (" + std::to_string(set.cfg.experts) + " experts")
                       : (runner.tp2_moe
                           ? ("tp_split INTER=2048/rank (all " + std::to_string(set.cfg.experts) + " experts")
                           : ("experts [" + std::to_string(runner.ep_exp_start) + ".." +
                              std::to_string(runner.ep_exp_start + runner.ep_exp_count - 1U) + "]")))
-                  << (runner.window_ring_mode || runner.tp2_moe ? ")" : "")
+                  << ((runner.prefill_mode == NanoRunner::PrefillMode::ring || runner.tp2_moe) ? ")" : "")
                   << ", vocab [" << runner.ep_vocab_start << ".." << (runner.ep_vocab_start + runner.ep_vocab_count - 1U)
                   << "]\n";
     }
 #endif
     if (!mtp_path.empty()) {
-        const unsigned mtp_idx_dim = runner.skip_indexer ? 0U : set.cfg.idx_dim;
-        ModelConfig mtp_cfg = set.cfg;
-        mtp_cfg.idx_dim = mtp_idx_dim;
-        runner.mtp_drafter = std::make_unique<MtpDrafter>(mtp_cfg, ctx, 40);
-        runner.mtp_drafter->cfg.idx_dim = set.cfg.idx_dim;
-        runner.mtp_drafter->load(mtp_path, eff_ep_rank, eff_ep_world, runner.tp2_moe);
+        runner.load_mtp(mtp_path);
+        // Batched draft argmax needs a packed head even with a BF16 target.
+        if (concurrency > 1U && !draft_head_fmt_set) draft_head_fmt = HeadFmt::IU4;
     }
 #ifdef __HIPCC__
-    if (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA")) {
+    const bool moe_soa = strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA") != nullptr;
+    const nano_w2_pair_sparse::ReplacementRoute pair_route{
+        concurrency, full_width_solo_compute ? 1U : eff_ep_world,
+        !prompt.empty() && !distinct_prompts && distinct_prompt_files.empty() &&
+            capture_dir.empty() && capture_manifest.empty(),
+        serve_stdin,
+        runner.tp2_moe || runner.tp2_dense || runner.tp2_attn || runner.tp2_gdp || runner.tp2_shexp,
+        use_external || mtp_draft != 0 || !mtp_path.empty() || runner.mtp_drafter != nullptr,
+        moe_soa};
+    const bool defer_pair = (pair_route.eligible() || nano_w2_pair_sparse::admit_mtp(
+        runner, pair_route, mtp_draft, use_external, profile == "exact")) &&
+        runner.decode_mode == NanoRunner::DecodeMode::solo && nano_w2_pair_sparse::enabled() &&
+        nano_w2_pair_sparse::compact_decode(1, set.cfg.top_k, set.cfg.experts, set.cfg.latent) &&
+        pair_device_admitted() && pair_down_ready(runner.store, set.cfg.n_layers);
+#else
+    constexpr bool defer_pair = false;
+#endif
+    if (!defer_pair && nano_launch::w2_pair_sparse_eligible(
+            runner.decode_mode == NanoRunner::DecodeMode::solo,
+            concurrency, full_width_solo_compute, runner.tp2_moe)) {
+        prepare_pair_down(runner.store, set.cfg.experts, runner.stream);
+        if (runner.mtp_drafter)
+            prepare_pair_down(runner.mtp_drafter->store, runner.mtp_drafter->cfg.experts, runner.stream);
+    }
+#ifdef __HIPCC__
+    if (moe_soa) {
         runner.store.split_all_mxfp4_to_soa(runner.stream, "Main");
         if (runner.mtp_drafter) {
             runner.mtp_drafter->store.split_all_mxfp4_to_soa(runner.stream, "MTP");
         }
     }
-    if (runner.mtp_drafter && draft_fmt != DenseFmt::BF16) {
-        runner.mtp_drafter->store.quantize_all_dense(draft_fmt, runner.stream, "MTP");
+    const HeadFmt eff_head_fmt =
+        (head_fmt == HeadFmt::Auto)
+            ? ((runner.decode_mode == NanoRunner::DecodeMode::tp2) ? HeadFmt::IU4
+                                   : (dense_fmt != DenseFmt::BF16 ? HeadFmt::Q8_0 : HeadFmt::BF16))
+            : head_fmt;
+    if (runner.hybrid_ring_tp2()) {
+        // Build the small decode overlay from full-width BF16 tensors BEFORE quantizing the main store.
+        runner.build_decode_overlay(dense_fmt, eff_head_fmt);
     }
     if (dense_fmt != DenseFmt::BF16) {
+        const bool is_turbo = (profile == "turbo");
+        const bool build_a4 = dense_iu4a4_enabled() && dense_fmt == DenseFmt::IU4;
+        const bool from_bf16 = build_a4 && strix::envcfg::flag("STRIX_NANO_A4_FROM_BF16", is_turbo);
+        // Dense quantization replaces the BF16 buffers used by the direct image builder.
+        if (from_bf16)
+            runner.store.build_all_a4w4_dense<true>(runner.stream, "Main", runner.local_gdp_heads, runner.cfg.hidden,
+                                                    is_turbo, is_turbo);
         runner.store.quantize_all_dense(dense_fmt, runner.stream, "Main");
-        if (dense_iu4a4_enabled() && dense_fmt == DenseFmt::IU4) {
-            runner.store.build_all_a4w4_dense(runner.stream, "Main");
+        if (runner.shared_down_mode == NanoRunner::DownMode::column) runner.prepare_down_columns();
+        if (build_a4 && !from_bf16) {
+            runner.store.build_all_a4w4_dense<false>(runner.stream, "Main", runner.local_gdp_heads, runner.cfg.hidden,
+                                                     is_turbo, is_turbo);
         }
     } else if (bf16_band128_enabled()) {
         runner.store.pack_all_dense_bf16_band128(runner.stream, "Main");
     }
-    const HeadFmt eff_head_fmt =
-        (head_fmt == HeadFmt::Auto)
-            ? ((eff_ep_world > 1U && !runner.window_ring_mode) ? HeadFmt::IU4
-                                   : (dense_fmt != DenseFmt::BF16 ? HeadFmt::Q8_0 : HeadFmt::BF16))
-            : head_fmt;
     if (draft_head_fmt == HeadFmt::IU4 && eff_head_fmt != HeadFmt::IU4) {
         runner.draft_head_iu4 = runner.store.build_draft_head_iu4(runner.stream);
     }
     if (eff_head_fmt == HeadFmt::IU4) {
-        runner.store.quantize_output_head_iu4(runner.stream, runner.ep_vocab_count);
+        if (!runner.hybrid_ring_tp2()) {
+            runner.store.quantize_output_head_iu4(runner.stream, runner.ep_vocab_count);
+        }
         runner.use_iu4_head = true;
     } else if (eff_head_fmt == HeadFmt::Q8_0) {
-        if (eff_ep_world > 1U && !runner.window_ring_mode) {
+        if (runner.decode_mode == NanoRunner::DecodeMode::tp2) {
             std::cerr << "WARNING: TP2 output_head uses BF16 argmax (not Q8_0 screened) for {val,id} reduction\n";
         } else {
             runner.store.quantize_output_head_q8(runner.stream, runner.ep_vocab_count);
             if (!screen_bits_set) screen_bits = 6U;
         }
     }
-    if (runner.mtp_drafter && draft_shortlist_k > 0U && draft_shortlist_k < set.cfg.vocab) {
-        strix::spec::DraftShortlist sl;
-        if (!draft_shortlist_file.empty()) {
-            std::ifstream f(draft_shortlist_file);
-            if (!f) throw std::runtime_error("cannot open --draft-shortlist-file: " + draft_shortlist_file);
-            std::vector<std::uint32_t> ranked;
-            std::uint32_t vid = 0;
-            while (f >> vid && ranked.size() < draft_shortlist_k) ranked.push_back(vid);
-            sl = strix::spec::build_draft_shortlist_from_ranked_ids(ranked, set.cfg.vocab);
-        } else {
-            std::vector<std::uint64_t> freqs(set.cfg.vocab);
-            for (std::size_t i = 0; i < freqs.size(); ++i) freqs[i] = static_cast<std::uint64_t>(set.cfg.vocab - i);
-            sl = strix::spec::build_draft_shortlist_from_frequencies(freqs, draft_shortlist_k);
-        }
-        unsigned local_k = 0U;
-        const bool shard_sl = (eff_ep_world > 1U) && (strix::envcfg::lookup_unrecorded("STRIX_NANO_DRAFT_SL_SHARD") != nullptr);
-        if (eff_ep_world > 1U && !shard_sl &&
-            runner.store.build_draft_shortlist_iu4_hip_from_gguf(set, sl, runner.stream,
-                                                                 runner.draft_head_shortlist_iu4,
-                                                                 runner.draft_shortlist_to_vocab,
-                                                                 &local_k)) {
-            runner.draft_shortlist_enabled = true;
-            runner.draft_shortlist_replicated = true;
-            runner.draft_shortlist_k = local_k;
-            runner.draft_shortlist_blocks = std::min<unsigned>((local_k + 7U) / 8U, runner.argmax_blocks);
-        } else if (runner.store.build_draft_shortlist_iu4_hip(sl, runner.stream,
-                                                              runner.draft_head_shortlist_iu4,
-                                                              runner.draft_shortlist_to_vocab,
-                                                              eff_ep_world > 1U ? runner.ep_vocab_start : 0U,
-                                                              eff_ep_world > 1U ? runner.ep_vocab_count : 0U,
-                                                              &local_k)) {
-            runner.draft_shortlist_enabled = true;
-            runner.draft_shortlist_replicated = false;
-            runner.draft_shortlist_k = local_k;
-            runner.draft_shortlist_blocks = (local_k > 0U)
-                ? std::min<unsigned>((local_k + 7U) / 8U,
-                                     eff_ep_world > 1U ? runner.ep_argmax_blocks : runner.argmax_blocks)
-                : 0U;
-        }
-    }
+    setup_mtp_drafter(runner, set, draft_fmt, draft_shortlist_k, draft_shortlist_file);
 #else
     if (!strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_B17")) {
         runner.store.split_all_mxfp4_to_soa(runner.stream, "Main");
         if (runner.mtp_drafter) {
             runner.mtp_drafter->store.split_all_mxfp4_to_soa(runner.stream, "MTP");
         }
-    }
-    if (runner.mtp_drafter && draft_fmt != DenseFmt::BF16) {
-        runner.mtp_drafter->store.quantize_all_dense(draft_fmt, runner.stream, "MTP");
     }
     if (draft_head_fmt == HeadFmt::IU4 && dense_fmt != DenseFmt::IU4) {
         auto it_out = runner.store.map.find("output.weight");
@@ -15237,66 +20930,61 @@ inline int run_main(int argc, char **argv) {
                 runner.stream);
         }
     }
-    if (runner.mtp_drafter && draft_shortlist_k > 0U && draft_shortlist_k < set.cfg.vocab) {
-        strix::spec::DraftShortlist sl;
-        if (!draft_shortlist_file.empty()) {
-            std::ifstream f(draft_shortlist_file);
-            if (!f) throw std::runtime_error("cannot open --draft-shortlist-file: " + draft_shortlist_file);
-            std::vector<std::uint32_t> ranked;
-            std::uint32_t vid = 0;
-            while (f >> vid && ranked.size() < draft_shortlist_k) ranked.push_back(vid);
-            sl = strix::spec::build_draft_shortlist_from_ranked_ids(ranked, set.cfg.vocab);
-        } else {
-            // Deterministic frequency proxy: ascending token id (special + most frequent BPE merges).
-            std::vector<std::uint64_t> freqs(set.cfg.vocab);
-            for (std::size_t i = 0; i < freqs.size(); ++i) freqs[i] = static_cast<std::uint64_t>(set.cfg.vocab - i);
-            sl = strix::spec::build_draft_shortlist_from_frequencies(freqs, draft_shortlist_k);
-        }
-        if (runner.store.build_draft_shortlist_iu4_cuda(sl, runner.stream,
-                                                        runner.draft_head_shortlist_iu4,
-                                                        runner.draft_shortlist_to_vocab)) {
-            runner.draft_shortlist_k = unsigned(sl.top_k);
-            runner.draft_shortlist_blocks = std::min<unsigned>((runner.draft_shortlist_k + 7U) / 8U,
-                                                               runner.soa_argmax_blocks);
+    setup_mtp_drafter(runner, set, draft_fmt, draft_shortlist_k, draft_shortlist_file);
+    (void)draft_shortlist_k_set;
+    if (screened_bits > 0 && (dense_fmt == DenseFmt::BF16 || screened_bits_set)) {
+        const auto &out_w = runner.store.req("output.weight");
+        if (out_w.dtype == GgmlType::BF16) {
+            auto sh_ptr = std::make_unique<ExactScreenedHead>();
+            if (sh_ptr->init(reinterpret_cast<const std::uint16_t *>(out_w.dev->p),
+                             set.cfg.vocab, set.cfg.hidden, screened_bits, runner.stream))
+                runner.screened_head = std::move(sh_ptr);
         }
     }
-    (void)draft_shortlist_k_set;
     if (dense_fmt != DenseFmt::BF16) {
         runner.store.quantize_all_dense(dense_fmt, runner.stream, "Main");
-        runner.store.quantize_output_head_soa(dense_fmt, runner.stream);
-    } else if (screened_bits > 0) {
-        const auto &out_w = runner.store.req("output.weight");
-        auto sh_ptr = std::make_unique<ExactScreenedHead>();
-        if (sh_ptr->init(reinterpret_cast<const std::uint16_t *>(out_w.dev->p),
-                         set.cfg.vocab, set.cfg.hidden, screened_bits, runner.stream))
-            runner.screened_head = std::move(sh_ptr);
+        if (!runner.screened_head)
+            runner.store.quantize_output_head_soa(dense_fmt, runner.stream);
     }
 #endif
-#ifndef __HIPCC__
-    if (!prefill_chunk_set) {
-        size_t fb = 0, tb = 0;
-        gpu::check(STRIX_GN_API(MemGetInfo)(&fb, &tb));
-        if (fb >= (12ULL << 30)) runner.prefill_chunk = 8192U;
-    }
-#else
-    if (!prefill_chunk_set && eff_ep_world == 1U) {
-        size_t fb = 0, tb = 0;
-        gpu::check(STRIX_GN_API(MemGetInfo)(&fb, &tb));
-        if (fb >= (4ULL << 30)) runner.prefill_chunk = 4096U;
-    }
-#endif
-#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-    if (eff_ep_world > 1U)
-        runner.agree_ep_policy(runner.mtp_drafter ? mtp_draft : 0U, profile, concurrency);
-#endif
-    runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, std::max(mtp_draft + 1, concurrency * (mtp_draft > 0U ? 2U : 1U))));
-    if (concurrency > 1U) runner.init_multislot(concurrency,
 #ifdef __HIPCC__
-                                                false
+    constexpr auto backend = nano_launch::Backend::hip;
+    const bool large_chunk_target = !prefill_chunk_set && is_gfx1151_wave32();
 #else
-                                                mtp_draft > 0U && runner.mtp_drafter != nullptr
+    constexpr auto backend = nano_launch::Backend::cuda;
+    constexpr bool large_chunk_target = false;
 #endif
-    );
+    size_t free_bytes = 0, total_bytes = 0;
+    if (!prefill_chunk_set && eff_ep_world == 1U)
+        gpu::check(STRIX_GN_API(MemGetInfo)(&free_bytes, &total_bytes));
+    runner.prefill_chunk = nano_launch::prefill_chunk(
+        backend, eff_ep_world, ctx, free_bytes, prefill_chunk_set, prefill_chunk, large_chunk_target);
+    const bool copy_world_ok = runner.ep_world == 1U || runner.decode_mode == NanoRunner::DecodeMode::tp2;
+    const bool copy15 = concurrency == 1U && runner.ep_world == 1U && mtp_draft && runner.mtp_drafter &&
+                        !use_external && !spec_timing && !profile_decode && strix::envcfg::nano_copy15();
+    const unsigned copy_max = !copy15 && concurrency == 1U && copy_world_ok && !use_external &&
+                              !spec_timing && !profile_decode &&
+                              mtp_draft && runner.mtp_drafter && strix::envcfg::nano_copy_ngram(mtp_draft)
+        ? strix::envcfg::number<unsigned>("STRIX_NANO_COPY_MAX", 7U, 0U, strix::lookup::max_draft) : 0U;
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    if (eff_ep_world > 1U) {
+        runner.agree_ep_policy(runner.mtp_drafter ? mtp_draft : 0U, copy_max, profile, concurrency,
+                               mtp_adaptive, mtp_h_first, mtp_pre_norm);
+        runner.plan_ep_prefill();
+    }
+#endif
+    const unsigned snapshot_rows = copy15 ? nano_copy_verify_rows : std::max(mtp_draft, copy_max) + 1U;
+    const unsigned max_verify_rows = std::max(snapshot_rows, concurrency * (mtp_draft > 0U ? 2U : 1U));
+    runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, max_verify_rows));
+    namespace shape = strix::nemochonk::shortcut::params;
+    if (profile == "turbo" && concurrency == 1U && full_width_solo_compute &&
+        !use_graph && !profile_decode && !profile_prefill &&
+        set.cfg.hidden == shape::dim && set.cfg.experts == shape::moe::num_experts &&
+        set.cfg.top_k == shape::moe::num_experts_per_tok && set.cfg.latent == shape::moe::expert_latent_dim &&
+        strix::envcfg::nano_shortcut_overlap() && !env_w2_sparsity_stats_enabled() && !env_w2_skip_zero_enabled())
+        runner.shortcut_runner = std::make_unique<NanoRunner::Overlap>();
+    const bool verify_split_kv = runner.split_kv_ready(runner.cfg.head_dim, max_verify_rows);
+    if (concurrency > 1U) runner.init_multislot(concurrency, mtp_draft > 0U && runner.mtp_drafter != nullptr);
 #ifndef __HIPCC__
     runner.preconfigure_cuda_dyn_smem();
 #endif
@@ -15309,22 +20997,102 @@ inline int run_main(int argc, char **argv) {
     double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     size_t free_b = 0, total_b = 0;
     gpu::check(STRIX_GN_API(MemGetInfo)(&free_b, &total_b));
-#ifdef __HIPCC__
-    const bool multislot_graph_ok = (concurrency <= 8U);
-#else
-    const bool multislot_graph_ok = true;
-#endif
+    const bool multislot_graph_ok = strix::core::can_capture_multislot_round(eff_ep_world);
     std::cout << std::fixed << std::setprecision(2) << "Loaded "
               << (double(runner.store.total_bytes) / double(1ULL << 30)) << " GiB in " << load_s
               << " s | chunk=" << runner.prefill_chunk
-              << " graph=" << (!use_graph ? "off" : (!multislot_graph_ok ? "off(c>8)" : "on"))
+              << " split_kv=" << (verify_split_kv ? "on" : "off")
+              << " graph=" << (!use_graph ? "off" :
+                  (concurrency > 1U && !multislot_graph_ok ? "off(paired-multislot)" : "on"))
               << " concurrency=" << concurrency
               << " mtp=" << (runner.mtp_drafter ? "loaded" : "off")
-              << " indexer=" << (runner.skip_indexer ? "skip(ctx<=2048)" : "append")
+              << " indexer=" << (runner.skip_indexer ? "skip(dead)" : "append")
               << " | VRAM=" << (double(total_b - free_b) / double(1ULL << 30)) << " / "
               << (double(total_b) / double(1ULL << 30)) << " GiB\n";
 
+#ifndef __HIPCC__
+    if (!captures.empty()) {
+        for (auto &row : captures) {
+            runner.reset_capture_state();
+            runner.dump_draft_captures(row.dir, std::move(row.ids), row.on_policy, row.on_policy ? max_tokens : 0U, fast_capture);
+            std::cout << "[capture] wrote " << row.dir << std::endl;
+        }
+        return 0;
+    }
+    if (!capture_dir.empty()) {
+        runner.dump_draft_captures(capture_dir, prompt, false, 0U, fast_capture);
+        return 0;
+    }
+#endif
     const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
+    if (!rot_explicit) {
+#ifdef __HIPCC__
+        constexpr unsigned rot_max_drafts = 7U; // T=1..8
+#else
+        constexpr unsigned rot_max_drafts = 3U; // T=1..4
+#endif
+        const auto& out_w = runner.store.req("output.weight");
+        const bool rot_shape = runner.cfg.hidden == strix::core::screen_head_rot::width &&
+                               runner.cfg.vocab == strix::core::screen_head_rot::rows &&
+                               out_w.dtype == GgmlType::IU4_G64_SOA &&
+                               out_w.dev &&
+                               out_w.dev->n == strix::core::screen_head_rot::rows *
+                                                   (strix::core::screen_head_rot::width / 2 +
+                                                    strix::core::screen_head_rot::width / 32);
+        const bool auto_rot = nano_launch::rot_head_auto_enable(
+            NanoRunner::rot_device_supported(), rot_shape, full_width_solo_compute,
+            runner.decode_mode == NanoRunner::DecodeMode::solo,
+            profile, concurrency, head_fmt == HeadFmt::IU4,
+            use_external, mtp_draft, rot_max_drafts);
+        rotate_head = auto_rot;
+        strix::envcfg::record("STRIX_NANO_SCREEN_HEAD_ROT", rot_raw, auto_rot ? "1" : "0");
+    }
+    if (rotate_head) {
+        if (!full_width_solo_compute)
+            throw std::invalid_argument("Rotated head requires full-width weights");
+        runner.init_rotated();
+        gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+    }
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    const bool tp2_rot_half_target = runner.active_vocab_half() ||
+        (runner.hybrid_ring_tp2() && runner.overlay_built &&
+         runner.decode_geom.vocab_count < runner.cfg.vocab);
+    if (!rotate_head && tp2_rot_half_target &&
+        strix::envcfg::flag("STRIX_NANO_TP2_ROT_HEAD", false, strix::EnvFlagMatch::exact)) {
+        if (profile != "turbo" || concurrency != 1U || eff_head_fmt != HeadFmt::IU4 || use_external)
+            throw std::invalid_argument("STRIX_NANO_TP2_ROT_HEAD=1 requires TURBO single-request IU4 TP2");
+        runner.init_rotated_half();
+        gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+    }
+#endif
+    if (!rotate_head) runner.init_iu4_greedy(profile, concurrency);
+    if (!rotate_head && !runner.iu4_greedy && concurrency == 1U && !use_mtp && !use_external && eff_ep_world == 1U &&
+        set.cfg.hidden && set.cfg.hidden % 64U == 0U &&
+        runner.store.req("output.weight").dtype == GgmlType::IU4_G64_SOA &&
+        strix::envcfg::flag("STRIX_NANO_IU4_HEAD_SCREEN", false)) {
+        runner.iu4_sums = std::make_unique<gpu::Buffer<double>>(set.cfg.hidden / 64U);
+        runner.iu4_mask = std::make_unique<gpu::Buffer<unsigned>>(size_t(set.cfg.vocab) + 2U);
+    }
+    if (use_external) {
+        if (set.cfg.n_layers != 40 || set.cfg.hidden != 3072 || set.cfg.vocab != gru::vocab)
+            throw std::invalid_argument("External drafting requires Nano 40x3072");
+#ifdef __HIPCC__
+        if (eff_ep_world != 1 || !is_gfx1151_wave32())
+            throw std::invalid_argument("External HIP drafts require single-device gfx1151 wave32");
+#endif
+        runner.eagle = std::make_unique<EagleDraft>(use_dflash ? dflash_path : eagle_path, use_dflash);
+#ifndef __HIPCC__
+        if (runner.eagle->host)
+            std::cout << "Host draft, CUDA target verification (draft timing includes transfers)\n";
+#endif
+    }
+#ifndef __HIPCC__
+    // The symmetric sweep also passes --spec-timing to its target-only baseline.
+    if (spec_timing && (use_external || use_mtp)) {
+        runner.spec_timing = std::make_unique<SpecTiming>();
+        for (auto &e : runner.spec_timing->events) gpu::check(cudaEventCreate(&e));
+    }
+#endif
 
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
     // Warm up lazy cuBLAS handle/heuristics before timed prefill so gdp_q doesn't pay ~228 ms cold init.
@@ -15332,9 +21100,9 @@ inline int run_main(int argc, char **argv) {
         runner.cublas.gemm_bf16_f32(runner.pf.x_bf16->p, runner.pf.x_bf16->p, runner.pf.y->p, 64, 64, 64, runner.stream);
         gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
     }
-    if (dense_fmt != DenseFmt::BF16 && prompt.size() >= 16U) {
+    if (dense_fmt != DenseFmt::BF16 && prompt.size() > 8U) {
         const unsigned warm_t = unsigned(std::min<size_t>(runner.prefill_chunk, prompt.size()));
-        runner.warmup_fp8_dense((warm_t / 16U) * 16U);
+        runner.warmup_fp8_dense(warm_t);
     }
     if (concurrency >= 16U || (concurrency > 1U && use_mtp && (concurrency * 2U) >= 16U)) {
         if (!runner.pf.w_bf16_tmp || runner.pf.w_bf16_tmp->n < 12288ULL * 4096ULL)
@@ -15349,123 +21117,710 @@ inline int run_main(int argc, char **argv) {
     }
 #endif
 
+    if (use_mtp) {
+        runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, max_verify_rows));
+        runner.ensure_gdp_snaps(snapshot_rows);
+    }
+
+    // Keep committed inputs for deferred MTP KV repair. Consecutive hits
+    // run only the target. A miss replays the gap before the fused K=1 round.
+    struct CopySequence {
+        std::optional<NanoCopy15Loop> loop;
+        struct Gap {
+            unsigned start, count;
+            size_t offset;
+            std::unique_ptr<gpu::Buffer<float>> hidden;
+        };
+        std::vector<Gap> gaps;
+    };
+    auto try_copy15 = [&](CopySequence &seq, unsigned &pending, unsigned &position, unsigned left,
+                          std::vector<unsigned> &ids, auto &emit, size_t &rounds, size_t &drafted, size_t &accepted) {
+        const unsigned start = position;
+        const size_t offset = ids.size() - 1;
+        const size_t width = set.cfg.hidden;
+        auto transfer = [&](auto dst, auto src, size_t bytes, auto kind) {
+            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, src, bytes, kind, runner.stream));
+        };
+        auto verify = [&](std::span<const unsigned> rows, std::uint64_t, std::span<unsigned> target) {
+            transfer(runner.pf.d_tok_ids->p, rows.data(), rows.size_bytes(), STRIX_GN_API(MemcpyHostToDevice));
+            transfer(runner.d_pos.p, &start, sizeof(start), STRIX_GN_API(MemcpyHostToDevice));
+            const unsigned n = unsigned(rows.size());
+            runner.forward_batch_device(n, runner.d_pos.p, true); // saves every non-final GDP row
+            runner.argmax_batch_device(runner.pf.h_all->p, n);
+            unsigned invalid = 0;
+            transfer(target.data(), runner.d_batch_best_id.p, target.size_bytes(), STRIX_GN_API(MemcpyDeviceToHost));
+            transfer(&invalid, runner.bad_flag.p, sizeof(invalid), STRIX_GN_API(MemcpyDeviceToHost));
+            gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+            if (invalid) throw std::runtime_error("non-finite logits during copy verification");
+        };
+        auto miss = [&](unsigned) {
+            for (const auto &gap : seq.gaps) {
+                transfer(runner.pf.d_tok_ids->p, ids.data() + gap.offset, gap.count * sizeof(unsigned),
+                         STRIX_GN_API(MemcpyHostToDevice));
+                transfer(runner.d_pos.p, &gap.start, sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice));
+                runner.warm_mtp_kv_batch(gap.count, runner.pf.d_tok_ids->p, gap.hidden->p, runner.d_pos.p, mtp_h_first);
+            }
+            seq.gaps.clear();
+            seq.loop->append(std::span(&pending, 1));
+        };
+        const auto result = seq.loop->try_copy(pending, position, ctx, left, std::array{set.cfg.eos_id},
+            verify, [&](unsigned row) { runner.restore_gdp_snap(row); }, miss);
+        if (!result.skip_drafter) return false;
+        if (!result.proposed) throw std::logic_error("copy verification outside context");
+        ++rounds;
+        drafted += result.proposed;
+        accepted += result.accepted;
+        for (unsigned j = start + 1; j < position; ++j) {
+            ids.push_back(seq.loop->history().at(j));
+            emit(ids.back());
+        }
+        pending = result.pending.value_or(ids.back());
+        if (result.pending) {
+            ids.push_back(pending);
+            emit(pending);
+        }
+        if (pending != set.cfg.eos_id && left > result.accepted + 1U) {
+            const unsigned count = position - start;
+            const float *h = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+            auto saved = std::make_unique<gpu::Buffer<float>>(count * width);
+            const size_t bytes = width * sizeof(float);
+            transfer(saved->p, runner.mtp_prev_h.p, bytes, STRIX_GN_API(MemcpyDeviceToDevice));
+            if (count > 1) transfer(saved->p + width, h, (count - 1) * bytes, STRIX_GN_API(MemcpyDeviceToDevice));
+            transfer(runner.mtp_prev_h.p, h + (count - 1) * width, bytes, STRIX_GN_API(MemcpyDeviceToDevice));
+            seq.gaps.push_back({start - 1U, count, offset, std::move(saved)});
+        }
+        return true;
+    };
+
+    // Independent rank clocks cannot safely choose collective launch depths.
+    const bool rate_enabled = !copy15 && mtp_adaptive && use_mtp && concurrency == 1U && runner.ep_world == 1U &&
+                              strix::envcfg::flag("STRIX_NANO_ROUND_RATE_PLANNER", false);
+    strix::spec::MtpRoundRate rate;
+    auto captured_graphs = [&]() {
+        unsigned count = unsigned(runner.mtp_ar_graph.captured);
+        for (const auto &g : runner.mtp_graphs) count += unsigned(g.captured);
+        return count;
+    };
+    auto sync_round = [&]() { gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream)); };
+    // Request admission already bounds prompt + output by ctx. Keep calibration
+    // local to this runner (one device, plan, greedy sampler and graph policy).
+    auto choose_rate = [&](unsigned remaining, unsigned pos, size_t emitted) {
+        const unsigned k = rate.choose(remaining, pos, emitted, captured_graphs());
+        sync_round();
+        rate.start(Clock::now());
+        return k;
+    };
+    auto finish_rate = [&](unsigned accepted, size_t emitted) {
+        sync_round(); // Include rollback, hidden-state repair and boundary KV.
+        rate.finish(Clock::now(), accepted, emitted, captured_graphs());
+    };
+
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    auto compute_ring_identity = [&](const std::vector<unsigned> &p, unsigned w, std::uint64_t seq) -> std::uint64_t {
+        const nano_launch::RingIdentityInput in{
+            set.cfg.n_layers,
+            set.cfg.hidden,
+            set.cfg.experts,
+            profile,
+            dense_fmt_name(dense_fmt),
+            head_fmt_name(head_fmt),
+            iu4a4_group_mode_name(iu4a4_group_mode()),
+            verify_split_kv,
+            runner.skip_indexer,
+            runner.dsa_topk,
+            runner.dsa_selected_64,
+            runner.moe_regw,
+            runner.moe_regw_fast_up16,
+            use_mtp,
+            w,
+            seq,
+        };
+        return nano_launch::compute_ring_identity(in, std::span<const std::uint32_t>(p.data(), p.size()));
+    };
+#endif
+
+    if (serve_stdin) {
+        if (concurrency > 1U)
+            throw std::invalid_argument("--serve-stdin requires --concurrency 1");
+        if (distinct_prompts)
+            throw std::invalid_argument("--serve-stdin is not compatible with --distinct-prompts");
+        bool serve_vision_ok = false;
+#ifdef STRIX_NEMOCHONK_VISION
+        std::unique_ptr<vision::GgufWeights> srv_vw;
+        VisionConfig srv_vcfg{};
+        VisionRecipe srv_recipe{};
+        std::unique_ptr<VisionAdapter> srv_adapter;
+        vision::EncoderWeights srv_ew;
+        vision::EncoderConfig srv_ecfg{};
+        std::unique_ptr<vision::EncoderBackend> srv_enc;
+        vision::EmbeddingCache srv_embed_cache;
+        if (!vision_path.empty()) {
+            const auto vt0 = Clock::now();
+            srv_vw = std::make_unique<vision::GgufWeights>(std::filesystem::path(vision_path), vision_gguf_limits());
+            srv_vcfg = parse_gguf_vision_config(srv_vw->info(), &srv_recipe);
+            if (srv_vcfg.text_hidden_size != set.cfg.hidden) {
+                throw std::runtime_error("vision: projection_dim (" + std::to_string(srv_vcfg.text_hidden_size) +
+                                         ") != language hidden (" + std::to_string(set.cfg.hidden) + ")");
+            }
+            srv_adapter = std::make_unique<VisionAdapter>(srv_vcfg, std::string(64, '0'), srv_recipe);
+            srv_adapter->bind_gguf(*srv_vw, srv_ew);
+            srv_ecfg = srv_adapter->config();
+#ifdef STRIX_NEMOCHONK_VISION_CUDA
+            {
+                std::string why;
+                if (!vision::cuda_supported(srv_ecfg, &why))
+                    throw std::runtime_error("vision: CUDA encoder does not support tower config: " + why);
+                auto cuda_enc = std::make_unique<vision::CudaEncoder>(srv_ecfg);
+                cuda_enc->load(srv_ew);
+                srv_enc = std::move(cuda_enc);
+            }
+#elif defined(STRIX_NEMOCHONK_VISION_HIP)
+            {
+                std::string why;
+                if (!vision::hip_supported(srv_ecfg, &why))
+                    throw std::runtime_error("vision: HIP encoder does not support tower config: " + why);
+                auto hip_enc = std::make_unique<vision::Encoder>(srv_ecfg);
+                hip_enc->load(srv_ew);
+                srv_enc = std::move(hip_enc);
+            }
+#else
+            srv_enc = std::make_unique<vision::ReferenceEncoder>(srv_ecfg, srv_ew);
+#endif
+            serve_vision_ok = true;
+            const double vload_ms = std::chrono::duration<double, std::milli>(Clock::now() - vt0).count();
+            size_t fb2 = 0, tb2 = 0;
+            gpu::check(STRIX_GN_API(MemGetInfo)(&fb2, &tb2));
+            std::cout << "Vision tower resident: load=" << std::fixed << std::setprecision(1) << vload_ms
+                      << " ms | VRAM=" << std::setprecision(2)
+                      << (double(tb2 - fb2) / double(1ULL << 30)) << " / "
+                      << (double(tb2) / double(1ULL << 30)) << " GiB\n";
+        }
+#endif
+        std::cout << "SERVE_READY {\"ctx\":" << ctx
+                  << ",\"vision\":" << (serve_vision_ok ? "true" : "false")
+                  << ",\"mtp\":" << (use_mtp ? "true" : "false")
+                  << "}\n" << std::flush;
+
+        std::uint64_t serve_request_seq = 0U;
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            const auto first_non_ws = line.find_first_not_of(" \t\r\n");
+            if (first_non_ws == std::string::npos) continue;
+            bool exchanged_in_turn = false;
+            try {
+                ServeRequest req;
+                parse_serve_request_json(line, req);
+                if (req.quit) {
+                    std::cout << "SERVE_BYE\n" << std::flush;
+                    return 0;
+                }
+                const unsigned turn_max_tokens = req.max_tokens > 0U ? req.max_tokens : max_tokens;
+                const bool turn_stream_stdout = req.has_stream ? req.stream : false;
+                const std::string turn_stream_out = req.stream_out;
+
+                std::string turn_pids_str = req.prompt_ids;
+                if (!req.prompt_ids_file.empty()) {
+                    std::ifstream pif(req.prompt_ids_file);
+                    if (!pif) throw std::runtime_error("cannot open prompt_ids_file " + req.prompt_ids_file);
+                    turn_pids_str.assign((std::istreambuf_iterator<char>(pif)), {});
+                }
+                std::vector<unsigned> turn_prompt = turn_pids_str.empty()
+                    ? std::vector<unsigned>{set.cfg.bos_id}
+                    : parse_ids(turn_pids_str);
+                if (turn_prompt.empty()) turn_prompt.push_back(set.cfg.bos_id);
+
+                // Reset transient per-turn state while keeping weights/vision/MTP resident.
+                // Enter prefill phase BEFORE resetting so the full-width GDP map is zeroed.
+                runner.enter_prefill_phase();
+                const std::uint64_t turn_seq = ++serve_request_seq;
+                runner.reset_single_gdp();
+                runner.embed_overrides.clear();
+                d_vision_rows.reset();
+                gpu::check(STRIX_GN_API(MemsetAsync)(runner.bad_flag.p, 0, sizeof(unsigned), runner.stream));
+                double encode_ms = 0.0;
+                std::uint64_t vis_cache_hits = 0U;
+
+#ifdef STRIX_NEMOCHONK_VISION
+                if (req.has_images && !req.images.empty()) {
+                    if (!srv_enc) throw std::invalid_argument("request contains images but server was started without --vision");
+                    size_t insert_at = (!turn_prompt.empty() && turn_prompt[0] == set.cfg.bos_id) ? 1U : 0U;
+                    {
+                        const auto it = std::find(turn_prompt.begin(), turn_prompt.end(), 3U /* [INST] */);
+                        if (it != turn_prompt.end()) insert_at = static_cast<size_t>(it - turn_prompt.begin()) + 1U;
+                    }
+                    std::vector<std::uint16_t> all_bf16;
+                    struct PendingSpan {
+                        unsigned prompt_pos = 0U;
+                        unsigned count = 0U;
+                        size_t row_offset = 0U;
+                    };
+                    std::vector<PendingSpan> spans;
+                    const auto vt1 = Clock::now();
+                    for (size_t idx = 0; idx < req.images.size(); ++idx) {
+                        const std::string &img_path = req.images[idx];
+                        std::ifstream imf(img_path, std::ios::binary);
+                        if (!imf) throw std::runtime_error("vision: cannot open image " + img_path);
+                        const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(imf)), {});
+                        const auto key = vision::EmbeddingCacheKey::make(bytes, srv_ecfg, srv_adapter->identity());
+                        auto cached = srv_embed_cache.get(key);
+                        vision::ProjectedRows proj;
+                        vision::SpanLayout lay;
+                        if (cached) {
+                            ++vis_cache_hits;
+                            proj = cached->projected;
+                            lay = cached->layout;
+                        } else {
+                            const vision::Image img = vision::decode(bytes);
+                            const vision::PatchGrid grid = srv_adapter->patches(img);
+                            const vision::PositionInputs pos_in = srv_adapter->positions(srv_ecfg, srv_ew, grid);
+                            vision::EncoderOutput hidden = srv_enc->encode(grid, pos_in);
+                            srv_adapter->project(hidden, grid, *srv_enc, proj);
+                            lay = srv_adapter->layout(grid);
+                            srv_embed_cache.put(key, proj, lay);
+                        }
+                        const auto img_tokens = build_image_prompt_tokens(lay.grid_h, lay.grid_w, srv_vcfg);
+                        const size_t base_row = all_bf16.size() / srv_vcfg.text_hidden_size;
+                        all_bf16.insert(all_bf16.end(), proj.bf16.begin(), proj.bf16.end());
+
+                        turn_prompt.insert(turn_prompt.begin() + static_cast<std::ptrdiff_t>(insert_at),
+                                           img_tokens.begin(), img_tokens.end());
+                        size_t row_cursor = 0U;
+                        for (size_t k = 0; k < img_tokens.size();) {
+                            if (img_tokens[k] != srv_vcfg.image_token_id) { ++k; continue; }
+                            size_t run_end = k;
+                            while (run_end < img_tokens.size() && img_tokens[run_end] == srv_vcfg.image_token_id) ++run_end;
+                            const unsigned n_run = static_cast<unsigned>(run_end - k);
+                            spans.push_back({static_cast<unsigned>(insert_at + k), n_run, base_row + row_cursor});
+                            row_cursor += n_run;
+                            k = run_end;
+                        }
+                        if (row_cursor != proj.rows)
+                            throw std::runtime_error("vision: image token count mismatch for " + img_path);
+                        insert_at += img_tokens.size();
+                    }
+                    encode_ms = std::chrono::duration<double, std::milli>(Clock::now() - vt1).count();
+                    d_vision_rows = std::make_unique<gpu::Buffer<std::uint16_t>>(all_bf16.size());
+                    gpu::check(STRIX_GN_API(MemcpyAsync)(d_vision_rows->p, all_bf16.data(),
+                                                         all_bf16.size() * sizeof(std::uint16_t),
+                                                         STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                    runner.embed_overrides.reserve(spans.size());
+                    for (const auto &sp : spans) {
+                        runner.embed_overrides.push_back({
+                            sp.prompt_pos, sp.count, d_vision_rows->p + sp.row_offset * srv_vcfg.text_hidden_size
+                        });
+                    }
+                    gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                }
+#else
+                if (req.has_images && !req.images.empty())
+                    throw std::invalid_argument("server built without STRIX_NEMOCHONK_VISION");
+#endif
+                if (turn_prompt.size() + size_t(turn_max_tokens) > size_t(ctx)) {
+                    throw std::invalid_argument("prompt length (" + std::to_string(turn_prompt.size()) +
+                                                ") + max_tokens (" + std::to_string(turn_max_tokens) +
+                                                ") exceeds --ctx (" + std::to_string(ctx) + ")");
+                }
+
+                // Prefill
+                const auto tp0 = Clock::now();
+                unsigned tpos = 0U;
+                const unsigned tchunk = runner.prefill_chunk;
+                const bool turn_use_ring =
+                    (runner.prefill_mode == NanoRunner::PrefillMode::ring) &&
+                    turn_prompt.size() > tchunk &&
+                    runner.embed_overrides.empty();
+                if (turn_use_ring) {
+                    if (use_mtp && runner.decode_mode != NanoRunner::DecodeMode::tp2)
+                        throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1 (ring + solo)");
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+                    const std::uint64_t ring_id = compute_ring_identity(turn_prompt, tchunk, turn_seq);
+                    exchanged_in_turn = true;
+                    const auto rs = runner.prefill_window_ring(turn_prompt, tchunk, ring_id, mtp_pre_norm, mtp_h_first);
+                    if (rs.cancelled) {
+                        std::cout << std::fixed << std::setprecision(2)
+                                  << "SERVE_DONE {\"ok\":true,\"prefill_tokens\":" << turn_prompt.size()
+                                  << ",\"gen_tokens\":0,\"encode_ms\":" << encode_ms
+                                  << ",\"prefill_s\":" << std::chrono::duration<double>(Clock::now() - tp0).count()
+                                  << ",\"decode_s\":0.00,\"decode_tps\":0.00,\"mtp_acc\":0.00"
+                                  << ",\"vis_cache_hits\":" << vis_cache_hits
+                                  << ",\"stop\":\"cancelled\"}\n" << std::flush;
+                        continue;
+                    }
+                    tpos = static_cast<unsigned>(turn_prompt.size());
+                    std::cout << "RING rank " << runner.ep_rank
+                              << " seq=" << turn_seq
+                              << " windows_here=" << rs.windows_here
+                              << " run_ms=" << rs.run_ms << " wait_ms=" << rs.wait_ms
+                              << " load_ms=" << rs.load_ms << " save_ms=" << rs.save_ms
+                              << " sent=" << rs.sent << " B recv=" << rs.received << " B\n";
+#else
+                    throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
+#endif
+                } else {
+                    NanoRunner::PrefillPromptOptions pf_opts;
+                    pf_opts.warm_mtp = use_mtp;
+                    pf_opts.mtp_pre_norm = mtp_pre_norm;
+                    pf_opts.mtp_h_first = mtp_h_first;
+                    pf_opts.apply_overrides = true;
+                    tpos = runner.prefill_prompt(turn_prompt.data(), turn_prompt.size(), tchunk, pf_opts).pos;
+                }
+                if (runner.hybrid_ring_tp2()) {
+                    exchanged_in_turn = true;
+                    runner.enter_decode_phase();
+                }
+                // Embedding consumes slot zero before same-stream argmax writes the next token.
+                unsigned *const d_next_id = (use_mtp)
+                    ? runner.d_batch_best_id.p : runner.pf.d_tok_ids->p;
+                runner.argmax_single_device(runner.x_buf.p, d_next_id);
+                unsigned tnext = 0U, tbad = 0U;
+                gpu::check(STRIX_GN_API(MemcpyAsync)(&tnext, d_next_id, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(&tbad, runner.bad_flag.p, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                const double tprefill_s = std::chrono::duration<double>(Clock::now() - tp0).count();
+                if (tbad) throw std::runtime_error("non-finite logits on prefill");
+
+                std::ofstream tstream_file;
+                if (!turn_stream_out.empty()) {
+                    tstream_file.open(turn_stream_out, std::ios::binary | std::ios::trunc);
+                    if (!tstream_file) throw std::runtime_error("cannot open stream_out " + turn_stream_out);
+                }
+                auto temit = [&](unsigned tid) {
+                    if (set.vocab_tokens.empty() || tid >= set.vocab_tokens.size()) return;
+                    const std::string &piece = set.vocab_tokens[tid];
+                    if (tstream_file.is_open()) {
+                        tstream_file.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+                        tstream_file.flush();
+                    }
+                    if (turn_stream_stdout) {
+                        std::cout.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+                        std::cout.flush();
+                    }
+                };
+
+                std::vector<unsigned> tgen;
+                tgen.reserve(std::min<size_t>(turn_max_tokens, 65536U));
+                tgen.push_back(tnext);
+                temit(tnext);
+
+                const auto td0 = Clock::now();
+                auto tlast_tp = td0;
+                size_t tlast_gen = 1U;
+                size_t trounds = 0U, tdrafted = 0U, taccepted = 0U;
+                if (use_mtp) {
+                    unsigned h_draft[strix::lookup::max_draft + 1]{}, h_target[strix::lookup::max_draft + 1]{};
+                    strix::spec::AdaptiveMtpPlanner srv_mtp_planner(strix::spec::probing_mtp_config(mtp_draft));
+                    if (rate_enabled) rate.begin_request(mtp_draft, use_graph);
+                    const bool copy = !copy15 && copy_world_ok && strix::envcfg::nano_copy_ngram(mtp_draft);
+                    strix::lookup::HistoryCopyRing history;
+                    CopySequence sequence;
+                    if (copy15) sequence.loop.emplace(turn_prompt);
+                    if (copy) history.append(turn_prompt);
+                    while (tgen.size() < turn_max_tokens && tnext != set.cfg.eos_id) {
+                        const unsigned remaining = unsigned(turn_max_tokens - tgen.size());
+                        if (copy15 && try_copy15(sequence, tnext, tpos, remaining, tgen, temit, trounds, tdrafted, taccepted)) continue;
+                        const auto proposal = copy && copy_max
+                            ? strix::lookup::propose_history_copy(history, tnext, std::min(copy_max, remaining - 1U))
+                            : strix::lookup::HistoryCopyProposal{};
+                        const unsigned K = proposal.count ? proposal.count : copy15 ? 1U : rate_enabled ? choose_rate(remaining, tpos, tgen.size())
+                            : mtp_adaptive ? srv_mtp_planner.choose_k(remaining, mtp_draft)
+                            : std::min(mtp_draft, remaining > 0 ? remaining - 1U : 0U);
+                        if (K == 0U) {
+                            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, &tnext, sizeof(unsigned),
+                                                                 STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &tpos, sizeof(unsigned),
+                                                                 STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                            if (mtp_adaptive && use_mtp)
+                                runner.forward_mtp_ar(tpos, tnext, copy ? &history : nullptr, mtp_pre_norm, mtp_h_first,
+                                                  rate_enabled && use_graph);
+                            else
+                                runner.forward_batch_device(1, runner.d_pos.p, false);
+                            runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                            gpu::check(STRIX_GN_API(MemcpyAsync)(&tnext, runner.d_batch_best_id.p, sizeof(unsigned),
+                                                                 STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                            gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                            tgen.push_back(tnext);
+                            temit(tnext);
+                            if (mtp_adaptive) {
+                                if (rate_enabled) finish_rate(0U, tgen.size());
+                                else srv_mtp_planner.observe_acceptance(0U, 0U);
+                                ++tpos;
+                                if (remaining > 1U) continue;
+                            }
+                            break;
+                        }
+                        const unsigned pos_m1 = tpos - 1U;
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_token_id.p, &tnext, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos_m1, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                        const bool copied = copy && runner.try_history_copy(history, tnext, K, mtp_h_first, copy_max ? &proposal : nullptr);
+                        const bool solo_decode_phase = (runner.ep_world == 1U) || (runner.hybrid_ring_tp2() && !runner.active_phase_is_decode);
+                        if (!copied && use_graph && solo_decode_phase) {
+                            runner.mtp_graphs[K].launch(runner.stream, [&]() { runner.mtp_round_body(K, mtp_h_first); });
+                        } else if (!copied) {
+                            runner.mtp_round_body(K, mtp_h_first);
+                        }
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(h_draft, runner.d_draft_ids.p, K * sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(h_target, runner.d_batch_best_id.p, (K + 1) * sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(&tbad, runner.bad_flag.p, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                        gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                        if (tbad) throw std::runtime_error("non-finite logits during MTP verify");
+
+                        unsigned accepted = 0U;
+                        while (accepted < K && h_target[accepted] == h_draft[accepted]) ++accepted;
+                        if (!proposal.count && !copy15 && mtp_adaptive && !rate_enabled) srv_mtp_planner.observe_acceptance(K, accepted);
+                        ++trounds;
+                        tdrafted += K;
+                        taccepted += accepted;
+                        for (unsigned i = 0U; i < accepted && tgen.size() < turn_max_tokens; ++i) {
+                            tgen.push_back(h_draft[i]);
+                            if (copy15) sequence.loop->append(std::span(h_draft + i, 1));
+                            if (copy) history.append(h_draft[i]);
+                            temit(h_draft[i]);
+                            if (h_draft[i] == set.cfg.eos_id) { tnext = set.cfg.eos_id; break; }
+                        }
+                        if (tnext != set.cfg.eos_id && tgen.size() < turn_max_tokens) {
+                            tnext = h_target[accepted];
+                            tgen.push_back(tnext);
+                            temit(tnext);
+                        }
+                        if (tgen.size() - tlast_gen >= 512U ||
+                            std::chrono::duration<double>(Clock::now() - tlast_tp).count() >= 5.0) {
+                            const double el = std::chrono::duration<double>(Clock::now() - td0).count();
+                            const double rate = double(tgen.size() > 1 ? tgen.size() - 1 : 0) / std::max(el, 1e-9);
+                            const double acc_pct = 100.0 * double(taccepted) / std::max<size_t>(1, tdrafted);
+                            std::cerr << "[progress] tok=" << tgen.size() << "/" << turn_max_tokens
+                                      << " pos=" << (tpos + accepted + 1U)
+                                      << " rate=" << std::fixed << std::setprecision(1) << rate << " tok/s"
+                                      << " mtp_acc=" << acc_pct << "%\n" << std::flush;
+                            tlast_tp = Clock::now();
+                            tlast_gen = tgen.size();
+                        }
+                        if (accepted < K) runner.restore_gdp_snap(accepted);
+                        const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+                        if (proposal.count) runner.warm_verified_copy(accepted, hv_src, mtp_h_first);
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, hv_src + size_t(accepted) * set.cfg.hidden,
+                                                             set.cfg.hidden * sizeof(float),
+                                                             STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
+                        if (!proposal.count && accepted == K && tnext != set.cfg.eos_id && tgen.size() < turn_max_tokens) {
+                            const unsigned warm_pos = tpos + K - 1U;
+                            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &warm_pos, sizeof(unsigned),
+                                                                 STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                            runner.warm_mtp_kv_batch(1U, runner.pf.d_tok_ids->p + K,
+                                                     hv_src + size_t(K - 1U) * set.cfg.hidden,
+                                                     runner.d_pos.p, mtp_h_first);
+                        }
+                        if (!proposal.count && rate_enabled) finish_rate(accepted, tgen.size());
+                        tpos += accepted + 1U;
+                    }
+                } else {
+                    for (unsigned step = 1U; step < turn_max_tokens && tnext != set.cfg.eos_id; ++step) {
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &tpos, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                        if (use_graph && runner.decode_mode == NanoRunner::DecodeMode::solo) {
+                            runner.decode_graph.launch(runner.stream, [&]() {
+                                runner.forward_batch_device(1, runner.d_pos.p, false);
+                                runner.argmax_single_device(runner.x_buf.p, d_next_id);
+                            });
+                        } else {
+                            runner.forward_eager_decode();
+                            runner.argmax_single_device(runner.x_buf.p, d_next_id);
+                        }
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(&tnext, d_next_id, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                        gpu::check(STRIX_GN_API(MemcpyAsync)(&tbad, runner.bad_flag.p, sizeof(unsigned),
+                                                             STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                        gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                        if (tbad) throw std::runtime_error("non-finite logits at decode step " + std::to_string(step));
+                        tgen.push_back(tnext);
+                        temit(tnext);
+                        if (tgen.size() - tlast_gen >= 512U ||
+                            std::chrono::duration<double>(Clock::now() - tlast_tp).count() >= 5.0) {
+                            const double el = std::chrono::duration<double>(Clock::now() - td0).count();
+                            const double rate = double(tgen.size() > 1 ? tgen.size() - 1 : 0) / std::max(el, 1e-9);
+                            std::cerr << "[progress] tok=" << tgen.size() << "/" << turn_max_tokens
+                                      << " pos=" << (tpos + 1U)
+                                      << " rate=" << std::fixed << std::setprecision(1) << rate << " tok/s\n" << std::flush;
+                            tlast_tp = Clock::now();
+                            tlast_gen = tgen.size();
+                        }
+                        ++tpos;
+                    }
+                }
+                gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                const double tdecode_s = std::chrono::duration<double>(Clock::now() - td0).count();
+                const size_t n_dec = tgen.size() > 1 ? tgen.size() - 1 : 0;
+                const double dtps = double(n_dec) / std::max(tdecode_s, 1e-9);
+                const double mtp_acc = tdrafted > 0 ? (100.0 * double(taccepted) / double(tdrafted)) : 0.0;
+                const char *stop_reason = (tnext == set.cfg.eos_id) ? "eos" : "length";
+                if (turn_stream_stdout) std::cout << "\n";
+                std::cout << std::fixed << std::setprecision(2)
+                          << "SERVE_DONE {\"ok\":true,\"prefill_tokens\":" << turn_prompt.size()
+                          << ",\"gen_tokens\":" << tgen.size()
+                          << ",\"encode_ms\":" << encode_ms
+                          << ",\"prefill_s\":" << tprefill_s
+                          << ",\"decode_s\":" << tdecode_s
+                          << ",\"decode_tps\":" << dtps
+                          << ",\"mtp_acc\":" << mtp_acc
+                          << ",\"vis_cache_hits\":" << vis_cache_hits
+                          << ",\"stop\":\"" << stop_reason << "\"}\n" << std::flush;
+            } catch (const std::exception &ex) {
+                std::cout << "SERVE_ERROR {\"ok\":false,\"error\":\""
+                          << json_escape_str(ex.what()) << "\"}\n" << std::flush;
+                if (exchanged_in_turn && runner.ep_world > 1U) {
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+                    if (runner.ep_hooks.host_abort) {
+                        try { runner.ep_hooks.host_abort(ex.what()); } catch (...) {}
+                    }
+#endif
+                    return 1;
+                }
+            }
+        }
+        std::cout << "SERVE_BYE\n" << std::flush;
+        return 0;
+    }
+
     // Prefill
     auto p0 = Clock::now();
     unsigned pos = 0;
     const unsigned chunk = runner.prefill_chunk;
-    if (pf_window_ring && prompt.size() > chunk) {
-        if (use_mtp)
-            throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1");
-#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        const std::string ring_spec = "nano-ring|L=" + std::to_string(set.cfg.n_layers) +
-                                      "|H=" + std::to_string(set.cfg.hidden) +
-                                      "|E=" + std::to_string(set.cfg.experts) +
-                                      "|prof=" + profile +
-                                      "|dfmt=" + dense_fmt_name(dense_fmt) +
-                                      "|hfmt=" + head_fmt_name(head_fmt) +
-                                      "|split_kv=" + std::to_string(runner.split_kv_enabled ? 1 : 0) +
-                                      "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
-                                      "|W=" + std::to_string(chunk) +
-                                      "|P=" + std::to_string(prompt.size());
-        const std::uint64_t ring_id = strix::pair::layers::fnv(
-            strix::pair::layers::fnv(14695981039346656037ULL, ring_spec),
-            std::span<const std::uint32_t>(prompt.data(), prompt.size()));
-        const auto rs = runner.prefill_window_ring(prompt, chunk, ring_id);
-        pos = static_cast<unsigned>(prompt.size());
-        std::cout << "RING rank " << runner.ep_rank
-                  << " windows_here=" << rs.windows_here
-                  << " run_ms=" << rs.run_ms << " wait_ms=" << rs.wait_ms
-                  << " load_ms=" << rs.load_ms << " save_ms=" << rs.save_ms
-                  << " sent=" << rs.sent << " B recv=" << rs.received << " B\n";
-#else
-        throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
-#endif
-    } else
-    for (size_t off = 0; off < prompt.size(); off += chunk) {
-        const unsigned t = unsigned(std::min<size_t>(chunk, prompt.size() - off));
-        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, prompt.data() + off,
-                                             t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
-                                             runner.stream));
-        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
-                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-        const double chunk_t0 = profile_prefill ? std::chrono::duration<double>(Clock::now() - p0).count() : 0.0;
-        runner.forward_batch_device(t, runner.d_pos.p, false);
-        if (profile_prefill) {
-            gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
-            const double chunk_dt = std::chrono::duration<double>(Clock::now() - p0).count() - chunk_t0;
-            std::cout << "  [chunk off=" << off << " t=" << t << "] " << std::fixed << std::setprecision(2)
-                      << (chunk_dt * 1000.0) << " ms (" << (double(t) / std::max(chunk_dt, 1e-9)) << " tok/s)\n";
-        }
-        if (use_mtp && t > 1U) {
-            const float *h_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
-            runner.warm_mtp_kv_batch(t - 1U, runner.pf.d_tok_ids->p + 1U, h_src, runner.d_pos.p, mtp_h_first);
-        }
-        pos += t;
-    }
-    runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+    // Embedding consumes slot zero before same-stream argmax writes the next token.
+    unsigned *const d_next_id = (concurrency > 1U || use_mtp || use_external)
+        ? runner.d_batch_best_id.p : runner.pf.d_tok_ids->p;
     unsigned next_id = 0, bad = 0;
-    gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, runner.d_batch_best_id.p, sizeof(unsigned),
-                                         STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
-    gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
-                                         STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
-    if (use_mtp) {
-        const unsigned last_t = unsigned((prompt.size() - 1) % chunk);
-        const float *h_last = (mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p) +
-                              size_t(last_t) * set.cfg.hidden;
-        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, h_last, set.cfg.hidden * sizeof(float),
-                                             STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
+    std::vector<unsigned> distinct_init_tok, distinct_init_pos;
+    const bool packed_prefill = distinct_prompts && !distinct_prompt_files.empty() && concurrency > 1U &&
+        profile != "exact" && !use_mtp && !use_external && eff_ep_world == 1U &&
+        runner.prefill_mode != NanoRunner::PrefillMode::ring &&
+        runner.embed_overrides.empty() && strix::envcfg::flag("STRIX_NANO_PACKED_PREFILL", false);
+    size_t prefill_rows = prompt.size();
+    if (packed_prefill) {
+        distinct_init_tok.resize(concurrency);
+        distinct_init_pos.resize(concurrency);
+        std::vector<strix::serve::PackedPrompt> prompts;
+        for (unsigned c = 0; c < concurrency; ++c)
+            prompts.push_back({c, 0U, distinct_slot_prompts[c]});
+        prefill_rows = 0;
+        for (const auto &pass : strix::serve::partition_packed_prefill(
+                 prompts, std::min(chunk, runner.pf.cap), runner.capacity)) {
+            runner.forward_packed_prefill(pass, distinct_init_tok, distinct_init_pos);
+            prefill_rows += pass.tokens.size();
+            std::cerr << "packed prefill rows=" << pass.tokens.size() << " segments=" << pass.segments.size()
+                      << " elapsed_s=" << std::chrono::duration<double>(Clock::now() - p0).count() << "\n";
+        }
+        next_id = distinct_init_tok.front();
+        pos = distinct_init_pos.front();
+    } else {
+        if (runner.prefill_mode == NanoRunner::PrefillMode::ring && prompt.size() > chunk) {
+            if (use_mtp && runner.decode_mode != NanoRunner::DecodeMode::tp2)
+                throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1 (ring + solo)");
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+            const std::uint64_t ring_id = compute_ring_identity(prompt, chunk, 0U);
+            const auto rs = runner.prefill_window_ring(prompt, chunk, ring_id, mtp_pre_norm, mtp_h_first);
+            pos = static_cast<unsigned>(prompt.size());
+            std::cout << "RING rank " << runner.ep_rank
+                      << " windows_here=" << rs.windows_here
+                      << " run_ms=" << rs.run_ms << " wait_ms=" << rs.wait_ms
+                      << " load_ms=" << rs.load_ms << " save_ms=" << rs.save_ms
+                      << " sent=" << rs.sent << " B recv=" << rs.received << " B\n";
+#else
+            throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
+#endif
+        } else {
+            NanoRunner::PrefillPromptOptions pf_opts;
+            pf_opts.warm_mtp = use_mtp;
+            pf_opts.mtp_pre_norm = mtp_pre_norm;
+            pf_opts.mtp_h_first = mtp_h_first;
+            pf_opts.apply_overrides = true;
+            pf_opts.tail_only_last = (!use_mtp && !use_external);
+            pf_opts.use_eagle_last = (use_external && !runner.eagle->needs_anchor());
+            if (profile_prefill) {
+                pf_opts.on_chunk = [](std::size_t off, unsigned t, double chunk_ms) {
+                    const double chunk_s = chunk_ms * 1e-3;
+                    std::cout << "  [chunk off=" << off << " t=" << t << "] " << std::fixed << std::setprecision(2)
+                              << chunk_ms << " ms (" << (double(t) / std::max(chunk_s, 1e-9)) << " tok/s)\n";
+                };
+            }
+            pos = runner.prefill_prompt(prompt.data(), prompt.size(), chunk, pf_opts).pos;
+        }
+        if (runner.hybrid_ring_tp2()) {
+            runner.enter_decode_phase();
+        }
+        runner.argmax_single_device(runner.x_buf.p, d_next_id);
+        gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, d_next_id, sizeof(unsigned),
+                                             STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+        gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
+                                             STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+        gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
     }
-    gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
     double prefill_s = std::chrono::duration<double>(Clock::now() - p0).count();
     if (bad) throw std::runtime_error("non-finite logits on prefill");
+#ifdef __HIPCC__
+    // Final one-shot prefill has synchronized. No decode graph may reference B17.
+    if (defer_pair && runner.decode_mode == NanoRunner::DecodeMode::solo && max_tokens > 1U && next_id != set.cfg.eos_id) {
+        if (runner.decode_graph.captured || !pair_down_ready(runner.store, set.cfg.n_layers))
+            throw std::logic_error("unsafe W2 replacement after prefill");
+        nano_w2_pair_sparse::rotate(runner, mtp_draft, copy15, moe_q8_1_enabled());
+    }
+#endif
 
     std::vector<unsigned> generated;
     generated.push_back(next_id);
+    std::ofstream stream_file;
+    if (!stream_out_path.empty()) {
+        stream_file.open(stream_out_path, std::ios::binary | std::ios::trunc);
+        if (!stream_file) throw std::runtime_error("cannot open --stream-out " + stream_out_path);
+    }
+    auto emit_tok = [&](unsigned tid) {
+        if (!stream_tokens || set.vocab_tokens.empty() || tid >= set.vocab_tokens.size()) return;
+        const std::string &piece = set.vocab_tokens[tid];
+        if (!stream_out_path.empty()) {
+            stream_file.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+            stream_file.flush();
+        }
+        std::cout.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+        std::cout.flush();
+    };
+    if (stream_tokens) {
+        std::cout << "--- STREAM BEGIN ---\n" << std::flush;
+        emit_tok(next_id);
+    }
+    auto last_progress_tp = Clock::now();
+    size_t last_progress_gen = 1U;
     size_t mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
     size_t multislot_total_gen = 0;
     bool multislot_parity_ok = true;
+    std::vector<std::vector<unsigned>> all_slot_gen;
     NanoRunner::ExpertStatsSummary expert_stats_summary{};
     unsigned expert_stats_step = 0U;
     unsigned expert_stats_rows = 0U;
     size_t stats_step_gen = 0;
 
-    std::vector<unsigned> distinct_init_tok;
-    std::vector<unsigned> distinct_init_pos;
-    if (distinct_prompts && concurrency > 1U) {
+    if (!packed_prefill && distinct_prompts && concurrency > 1U) {
         distinct_init_tok.assign(concurrency, next_id);
         distinct_init_pos.assign(concurrency, pos);
         runner.copy_single_state_to_slot(0U);
         for (unsigned c = 1U; c < concurrency; ++c) {
             const auto &dp = distinct_slot_prompts[c];
             runner.reset_single_gdp();
-            unsigned dpos = 0U;
-            for (size_t off = 0; off < dp.size(); off += chunk) {
-                const unsigned t = unsigned(std::min<size_t>(chunk, dp.size() - off));
-                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, dp.data() + off,
-                                                     t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
-                                                     runner.stream));
-                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &dpos, sizeof(unsigned),
-                                                     STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-                runner.forward_batch_device(t, runner.d_pos.p, false);
-                if (use_mtp && t > 1U) {
-                    const float *h_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
-                    runner.warm_mtp_kv_batch(t - 1U, runner.pf.d_tok_ids->p + 1U, h_src, runner.d_pos.p, mtp_h_first);
-                }
-                dpos += t;
-            }
+            NanoRunner::PrefillPromptOptions dp_opts;
+            dp_opts.warm_mtp = use_mtp;
+            dp_opts.mtp_pre_norm = mtp_pre_norm;
+            dp_opts.mtp_h_first = mtp_h_first;
+            dp_opts.tail_only_last = (!use_mtp && !use_external);
+            const unsigned dpos = runner.prefill_prompt(dp.data(), dp.size(), chunk, dp_opts).pos;
             runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
             unsigned snext = 0, sbad = 0;
             gpu::check(STRIX_GN_API(MemcpyAsync)(&snext, runner.d_batch_best_id.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(&sbad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
-            if (use_mtp) {
-                const unsigned last_t = unsigned((dp.size() - 1) % chunk);
-                const float *h_last = (mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p) +
-                                      size_t(last_t) * set.cfg.hidden;
-                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, h_last, set.cfg.hidden * sizeof(float),
-                                                     STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
-            }
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
             if (sbad) throw std::runtime_error("non-finite logits on distinct prompt prefill slot " + std::to_string(c));
             distinct_init_tok[c] = snext;
@@ -15474,8 +21829,12 @@ inline int run_main(int argc, char **argv) {
         }
     }
 
-    auto d0 = Clock::now();
 #ifndef __HIPCC__
+    if (runner.d_w2_stats) {
+        gpu::check(STRIX_GN_API(MemsetAsync)(runner.d_w2_stats->p, 0, 16 * sizeof(unsigned long long), runner.stream));
+    }
+#endif
+    auto d0 = Clock::now();
     if (concurrency > 1U && use_mtp) {
         if (!distinct_prompts) {
             for (unsigned c = 0; c < concurrency; ++c) runner.copy_single_state_to_slot(c);
@@ -15494,36 +21853,36 @@ inline int run_main(int argc, char **argv) {
         std::vector<unsigned> h_target(concurrency * 2U, 0U);
         std::vector<unsigned> h_accept(concurrency, 0U);
         unsigned mtp_round_idx = 0U;
-        while (true) {
-            bool all_done = true;
-            for (unsigned c = 0; c < concurrency; ++c) {
-                if (slot_gen[c].size() < max_tokens) all_done = false;
-            }
-            if (all_done) break;
+        // Same-prompt parity runs use the full budget. Distinct slots stop at EOS.
+        const auto can_continue = [&](const std::vector<unsigned> &ids) {
+            return ids.size() < max_tokens && (!distinct_prompts || ids.back() != set.cfg.eos_id);
+        };
+        bool have_next = std::any_of(slot_gen.begin(), slot_gen.end(), can_continue);
+        while (have_next) {
             ++mtp_round_idx;
-            gpu::check(cudaMemcpyAsync(runner.d_slot_tok_ids->p, slot_tok.data(),
-                                       concurrency * sizeof(unsigned), cudaMemcpyHostToDevice, runner.stream));
-            gpu::check(cudaMemcpyAsync(runner.d_pos_slots->p, slot_pos.data(),
-                                       concurrency * sizeof(unsigned), cudaMemcpyHostToDevice, runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_slot_tok_ids->p, slot_tok.data(),
+                                                 concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos_slots->p, slot_pos.data(),
+                                                 concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             const bool do_stats_round = want_expert_stats && mtp_round_idx == 1U;
             if (do_stats_round) {
                 runner.capture_expert_stats = true;
                 runner.reset_expert_stats();
                 runner.multislot_mtp_round_body(concurrency, mtp_h_first);
-            } else if (use_graph) {
+            } else if (use_graph && multislot_graph_ok) {
                 runner.multislot_mtp_graph.launch(runner.stream, [&]() {
                     runner.multislot_mtp_round_body(concurrency, mtp_h_first);
                 });
             } else {
                 runner.multislot_mtp_round_body(concurrency, mtp_h_first);
             }
-            gpu::check(cudaMemcpyAsync(h_draft.data(), runner.d_slot_draft_ids->p,
-                                       concurrency * sizeof(unsigned), cudaMemcpyDeviceToHost, runner.stream));
-            gpu::check(cudaMemcpyAsync(h_target.data(), runner.d_batch_best_id.p,
-                                       concurrency * 2U * sizeof(unsigned), cudaMemcpyDeviceToHost, runner.stream));
-            gpu::check(cudaMemcpyAsync(&bad, runner.bad_flag.p, sizeof(unsigned),
-                                       cudaMemcpyDeviceToHost, runner.stream));
-            gpu::check(cudaStreamSynchronize(runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(h_draft.data(), runner.d_slot_draft_ids->p,
+                                                 concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(h_target.data(), runner.d_batch_best_id.p,
+                                                 concurrency * 2U * sizeof(unsigned), STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
             if (do_stats_round) {
                 expert_stats_summary = runner.summarize_expert_stats();
                 expert_stats_step = mtp_round_idx;
@@ -15531,143 +21890,229 @@ inline int run_main(int argc, char **argv) {
                 runner.capture_expert_stats = false;
             }
             if (bad) throw std::runtime_error("non-finite logits during multislot MTP verify");
-            bool any_reject = false;
+            bool any_reject = false, any_accept = false;
             size_t round_emitted = 0;
             for (unsigned c = 0; c < concurrency; ++c) {
-                if (slot_gen[c].size() >= max_tokens) {
+                if (!can_continue(slot_gen[c])) {
                     h_accept[c] = 0U;
                     continue;
                 }
                 const bool acc = (h_target[c * 2U] == h_draft[c]) && (slot_gen[c].size() + 1U < max_tokens);
                 h_accept[c] = acc ? 1U : 0U;
-                if (!acc) any_reject = true;
+                if (acc) any_accept = true;
+                else any_reject = true;
                 ++mtp_rounds;
                 ++mtp_drafted;
                 if (acc) {
                     ++mtp_accepted;
                     slot_gen[c].push_back(h_draft[c]);
-                    slot_tok[c] = h_target[c * 2U + 1U];
-                    slot_gen[c].push_back(slot_tok[c]);
-                    slot_pos[c] += 2U;
-                    round_emitted += 2U;
-                } else {
-                    if (slot_gen[c].size() < max_tokens) {
-                        slot_tok[c] = h_target[c * 2U];
-                        slot_gen[c].push_back(slot_tok[c]);
-                        round_emitted += 1U;
-                    }
-                    slot_pos[c] += 1U;
+                    ++slot_pos[c];
+                    ++round_emitted;
+                    if (!can_continue(slot_gen[c])) continue;
                 }
+                slot_tok[c] = h_target[c * 2U + h_accept[c]];
+                slot_gen[c].push_back(slot_tok[c]);
+                ++slot_pos[c];
+                ++round_emitted;
             }
-            gpu::check(cudaMemcpyAsync(runner.d_slot_accept->p, h_accept.data(),
-                                       concurrency * sizeof(unsigned), cudaMemcpyHostToDevice, runner.stream));
-            if (any_reject) runner.restore_gdp_slot_snaps(concurrency, runner.d_slot_accept->p);
-            const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
-            mtp_copy_prev_h_slots_kernel<<<dim3((set.cfg.hidden + 255U) / 256U, concurrency), 256, 0, runner.stream>>>(
-                runner.mtp_prev_h_slots->p, hv_src, runner.d_slot_accept->p, set.cfg.hidden);
+            // Only a subsequent round consumes restored GDP, previous hidden rows and warm KV.
+            have_next = std::any_of(slot_gen.begin(), slot_gen.end(), can_continue);
+            if (have_next) {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_slot_accept->p, h_accept.data(),
+                                                     concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                if (any_reject) runner.restore_gdp_slot_snaps(concurrency, runner.d_slot_accept->p);
+                const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+#ifdef __HIPCC__
+                strix::hip::core::nano_slot::mtp_copy_prev_h_slots_kernel<<<dim3((set.cfg.hidden + 255U) / 256U, concurrency), 256, 0, runner.stream>>>(
+                    runner.mtp_prev_h_slots->p, hv_src, runner.d_slot_accept->p, set.cfg.hidden);
+#else
+                mtp_copy_prev_h_slots_kernel<<<dim3((set.cfg.hidden + 255U) / 256U, concurrency), 256, 0, runner.stream>>>(
+                    runner.mtp_prev_h_slots->p, hv_src, runner.d_slot_accept->p, set.cfg.hidden);
+#endif
+                // Warming reuses pf.h_all, so preserve the continuation rows first.
+                if (any_accept) runner.warm_mtp_multislot(concurrency, hv_src, mtp_h_first);
+                if (do_stats_round) gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+            }
             if (do_stats_round) {
-                gpu::check(cudaStreamSynchronize(runner.stream));
                 stats_step_gen = round_emitted;
                 d0 = Clock::now();
             }
         }
         generated = slot_gen[0];
+        all_slot_gen = slot_gen;
         multislot_total_gen = 0;
         for (unsigned c = 0; c < concurrency; ++c) {
             if (slot_gen[c].size() > 1) multislot_total_gen += slot_gen[c].size() - 1;
             if (!distinct_prompts && slot_gen[c] != slot_gen[0]) multislot_parity_ok = false;
         }
     } else
-#endif
     if (concurrency > 1U) {
         if (!distinct_prompts) {
             // Clone prefilled slot-0 state to all C slots (works identically for same-prompt parity verification).
             for (unsigned c = 0; c < concurrency; ++c) runner.copy_single_state_to_slot(c);
         }
         std::vector<std::vector<unsigned>> slot_gen(concurrency);
+        std::vector<unsigned> slot_orig(concurrency);
+        unsigned active_c = concurrency;
         std::vector<unsigned> slot_tok(concurrency, next_id);
         std::vector<unsigned> slot_pos(concurrency, pos);
         for (unsigned c = 0; c < concurrency; ++c) {
+            slot_orig[c] = c;
             if (distinct_prompts) {
                 slot_tok[c] = distinct_init_tok[c];
                 slot_pos[c] = distinct_init_pos[c];
             }
             slot_gen[c].push_back(slot_tok[c]);
         }
-        for (unsigned step = 1; step < max_tokens; ++step) {
-            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, slot_tok.data(),
-                                                 concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos_slots->p, slot_pos.data(),
-                                                 concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+        const auto compact_finished_slots = [&]() {
+            const unsigned previous_c = active_c;
+            for (unsigned c = active_c; c-- > 0U;) {
+                if (slot_tok[c] == set.cfg.eos_id) {
+                    --active_c;
+                    if (c != active_c) {
+                        runner.copy_slot_to_slot(c, active_c);
+                        slot_orig[c] = slot_orig[active_c];
+                        slot_tok[c] = slot_tok[active_c];
+                        slot_pos[c] = slot_pos[active_c];
+                    }
+                }
+            }
+            // Width only decreases. After the synchronized readback the old
+            // graph can never be reused. Capture the next width on demand.
+            if (active_c != previous_c) runner.multislot_decode_graph.reset();
+        };
+        if (distinct_prompts) compact_finished_slots();
+        // Stats can only precede capture. Profiling can interrupt replay, so
+        // keep its host staging. Compaction resets the graph and forces a reseed.
+        const bool device_feedback = use_graph && multislot_graph_ok && !profile_decode &&
+                                     strix::envcfg::flag("STRIX_NANO_GRAPH_DEVICE_POS", false);
+        for (unsigned step = 1; step < max_tokens && active_c > 0U; ++step) {
+            if (!device_feedback || !runner.multislot_decode_graph.captured) {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, slot_tok.data(),
+                                                     active_c * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos_slots->p, slot_pos.data(),
+                                                     active_c * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+            }
             const bool do_stats_step = want_expert_stats && step == 1U;
             if (do_stats_step) {
                 runner.capture_expert_stats = true;
                 runner.reset_expert_stats();
-                runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
-                runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
+                runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
+                runner.argmax_batch_device(runner.pf.h_all->p, active_c);
             } else if (profile_decode && step >= 3 && step < 19) {
                 runner.prof_begin_decode_step();
-                runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
-                runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
+                runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
+                runner.argmax_batch_device(runner.pf.h_all->p, active_c);
                 runner.prof_end_decode_step();
             } else if (use_graph && multislot_graph_ok) {
-                // On HIP, only capture multislot_decode_graph for concurrency <= 8: wider batches
-                // (16/32/64) enter T > 8 / T >= 16 branches that can lazily allocate scratch buffers
-                // (e.g. pf.hip_x16_tmp / pf.hip_x16_act) or synchronize inside stream capture,
-                // matching the <= 8 guard in nano_cohort_backend.hpp. CUDA pre-warms C >= 16.
+#if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
+                // A compacted FP8 width needs its own workspace and autotuning
+                // before capture, just like the initial width at startup.
+                if (!runner.multislot_decode_graph.captured && active_c < concurrency &&
+                    dense_fmt != DenseFmt::BF16 && active_c > 8U)
+                    runner.warmup_fp8_dense(active_c);
+#endif
+                // On HIP, init_multislot() pre-allocates pf.hip_x16_tmp / pf.hip_x16_act
+                // for batch width max_m so stream capture succeeds for concurrency > 8 as well.
                 runner.multislot_decode_graph.launch(runner.stream, [&]() {
-                    runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
-                    runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
+                    runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
+                    runner.argmax_batch_device(runner.pf.h_all->p, active_c);
+                    if (device_feedback) {
+                        strix::exec::advance_decode_slots<<<(active_c + 31U) / 32U, 32, 0, runner.stream>>>(
+                            runner.d_batch_best_id.p, runner.pf.d_tok_ids->p, runner.d_pos_slots->p, active_c);
+                        gpu::check(STRIX_GN_API(GetLastError)());
+                    }
                 });
             } else {
-                runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
-                runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
+                runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
+                runner.argmax_batch_device(runner.pf.h_all->p, active_c);
             }
             gpu::check(STRIX_GN_API(MemcpyAsync)(slot_tok.data(), runner.d_batch_best_id.p,
-                                                 concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                                                 active_c * sizeof(unsigned), STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
             if (do_stats_step) {
                 expert_stats_summary = runner.summarize_expert_stats();
                 expert_stats_step = step;
-                expert_stats_rows = concurrency;
+                expert_stats_rows = active_c;
                 runner.capture_expert_stats = false;
-                stats_step_gen = concurrency;
+                stats_step_gen = active_c;
                 d0 = Clock::now();
             }
             if (bad) throw std::runtime_error("non-finite logits at multislot decode step " + std::to_string(step));
-            for (unsigned c = 0; c < concurrency; ++c) {
-                slot_gen[c].push_back(slot_tok[c]);
+            for (unsigned c = 0; c < active_c; ++c) {
+                slot_gen[slot_orig[c]].push_back(slot_tok[c]);
                 slot_pos[c] += 1U;
+            }
+            if (distinct_prompts) {
+                compact_finished_slots();
+                if (active_c == 0U) break;
             }
         }
         generated = slot_gen[0];
+        all_slot_gen = slot_gen;
         multislot_total_gen = size_t(concurrency) * (generated.size() > 0 ? generated.size() - 1 : 0);
+        if (distinct_prompts) {
+            multislot_total_gen = 0;
+            for (unsigned c = 0; c < concurrency; ++c)
+                if (slot_gen[c].size() > 1) multislot_total_gen += slot_gen[c].size() - 1;
+        }
         if (!distinct_prompts) {
             for (unsigned c = 1; c < concurrency; ++c) {
                 if (slot_gen[c] != slot_gen[0]) multislot_parity_ok = false;
             }
         }
     } else
-    if (use_mtp) {
-        runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
-        runner.ensure_gdp_snaps(mtp_draft + 1);
-        unsigned h_draft[4]{}, h_target[4]{};
+    if (use_mtp || use_external) {
+        runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, max_verify_rows));
+        runner.ensure_gdp_snaps(snapshot_rows);
+        unsigned h_draft[strix::lookup::max_draft + 1]{}, h_target[strix::lookup::max_draft + 1]{};
+        strix::spec::Eagle3VerifyState overlay(generated.size(), max_tokens, set.cfg.eos_id);
+        const bool separate_anchor = use_external && runner.eagle->needs_anchor();
+        if (use_external && !separate_anchor)
+            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.eagle->d_prev_token.p, &prompt.back(), sizeof(unsigned),
+                                       STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+        strix::spec::AdaptiveMtpPlanner mtp_planner(strix::spec::probing_mtp_config(mtp_draft));
+        if (rate_enabled) rate.begin_request(mtp_draft, use_graph);
+        const bool copy = !copy15 && use_mtp && !use_external && copy_world_ok && !spec_timing &&
+                          !profile_decode && strix::envcfg::nano_copy_ngram(mtp_draft);
+        strix::lookup::HistoryCopyRing history;
+        CopySequence sequence;
+        if (copy15) sequence.loop.emplace(prompt);
+        if (copy) history.append(prompt);
         while (generated.size() < max_tokens && next_id != set.cfg.eos_id) {
             const unsigned remaining = unsigned(max_tokens - generated.size());
-            const unsigned K = std::min(mtp_draft, remaining > 0 ? remaining - 1 : 0U);
+            if (copy15 && try_copy15(sequence, next_id, pos, remaining, generated, emit_tok,
+                                     mtp_rounds, mtp_drafted, mtp_accepted)) continue;
+            const auto proposal = copy && copy_max
+                ? strix::lookup::propose_history_copy(history, next_id, std::min(copy_max, remaining - 1U))
+                : strix::lookup::HistoryCopyProposal{};
+            const unsigned K = proposal.count ? proposal.count : copy15 ? 1U : rate_enabled ? choose_rate(remaining, pos, generated.size())
+                : mtp_adaptive ? mtp_planner.choose_k(remaining, mtp_draft)
+                : std::min(mtp_draft, remaining > 0 ? remaining - 1 : 0U);
             if (K == 0) {
                 gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, &next_id, sizeof(unsigned),
                                                      STRIX_GN_API(MemcpyHostToDevice), runner.stream));
                 gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
                                                      STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-                runner.forward_batch_device(1, runner.d_pos.p, false);
+                if (mtp_adaptive && use_mtp)
+                    runner.forward_mtp_ar(pos, next_id, copy ? &history : nullptr, mtp_pre_norm, mtp_h_first,
+                                      rate_enabled && use_graph);
+                else
+                    runner.forward_batch_device(1, runner.d_pos.p, false);
                 runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
                 gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, runner.d_batch_best_id.p, sizeof(unsigned),
                                                      STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
                 gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
                 generated.push_back(next_id);
+                emit_tok(next_id);
+                if (mtp_adaptive) {
+                    if (rate_enabled) finish_rate(0U, generated.size());
+                    else mtp_planner.observe_acceptance(0U, 0U);
+                    ++pos;
+                    if (remaining > 1U) continue;
+                }
                 break;
             }
             const unsigned pos_m1 = pos - 1U;
@@ -15675,55 +22120,147 @@ inline int run_main(int argc, char **argv) {
                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos_m1, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-            if (profile_decode && mtp_rounds >= 2 && mtp_rounds < 18) {
-                runner.prof_begin_decode_step();
-                runner.mtp_round_body(K, mtp_h_first);
-                runner.prof_end_decode_step();
-            } else if (use_graph && runner.ep_world == 1U) {
-                if (profile_decode && mtp_rounds >= 18 && mtp_rounds < 34) {
-                    runner.ensure_dev_events();
-                    gpu::check(STRIX_GN_API(EventRecord)(runner.dev_ev[0], runner.stream));
-                    runner.mtp_graphs[K].launch(runner.stream, [&]() { runner.mtp_round_body(K, mtp_h_first); });
-                    gpu::check(STRIX_GN_API(EventRecord)(runner.dev_ev[1], runner.stream));
-                    gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
-                    float gms = 0.f;
-                    gpu::check(STRIX_GN_API(EventElapsedTime)(&gms, runner.dev_ev[0], runner.dev_ev[1]));
-                    runner.dec_prof.graphed_round_ms += double(gms);
-                    runner.dec_prof.graphed_rounds++;
-                } else {
-                    runner.mtp_graphs[K].launch(runner.stream, [&]() { runner.mtp_round_body(K, mtp_h_first); });
-                }
-            } else {
-                runner.mtp_round_body(K, mtp_h_first);
+            if (separate_anchor) {
+#ifndef __HIPCC__
+                if (spec_timing) runner.spec_timing->mark(3, runner.stream);
+#endif
+                runner.dflash_anchor();
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.anchor_bad.p, runner.bad_flag.p, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
+#ifdef __HIPCC__
+                gpu::check(hipMemcpyAsync(h_target, runner.d_batch_best_id.p, sizeof(unsigned),
+                                          hipMemcpyDeviceToHost, runner.stream));
             }
-            gpu::check(STRIX_GN_API(MemcpyAsync)(h_draft, runner.d_draft_ids.p, K * sizeof(unsigned),
+#else
+                // Preserve the anchor before verification reuses the argmax buffer.
+                // Return it with the proposals after replay, avoiding a pageable host sync.
+                gpu::check(cudaMemcpyAsync(runner.d_draft_ids.p + K, runner.d_batch_best_id.p,
+                                           sizeof(unsigned), cudaMemcpyDeviceToDevice, runner.stream));
+                if (spec_timing) runner.spec_timing->mark(0, runner.stream);
+            } else if (use_dflash) {
+                if (spec_timing) runner.spec_timing->mark(0, runner.stream);
+            } else if (use_external && runner.eagle->host) {
+                auto& draft = *runner.eagle;
+                unsigned previous{};
+                if (spec_timing) runner.spec_timing->mark(0, runner.stream);
+                gpu::check(cudaMemcpyAsync(&previous, draft.d_prev_token.p, sizeof(previous),
+                                           cudaMemcpyDeviceToHost, runner.stream));
+                gpu::check(cudaMemcpyAsync(draft.taps.data(), draft.seed.p, gru::taps * sizeof(float),
+                                           cudaMemcpyDeviceToHost, runner.stream));
+                gpu::check(cudaStreamSynchronize(runner.stream));
+                const auto ids = draft.host->propose(draft.taps, previous, next_id, K);
+                gpu::check(cudaMemcpyAsync(runner.d_draft_ids.p, ids.data(), ids.size_bytes(),
+                                           cudaMemcpyHostToDevice, runner.stream));
+            }
+#endif
+            if (!copy || !runner.try_history_copy(history, next_id, K, mtp_h_first, copy_max ? &proposal : nullptr)) {
+                if (profile_decode && mtp_rounds >= 2 && mtp_rounds < 18) {
+                    runner.prof_begin_decode_step();
+                    runner.mtp_round_body(K, mtp_h_first);
+                    runner.prof_end_decode_step();
+                } else if (use_graph && runner.ep_world == 1U) {
+                    if (profile_decode && mtp_rounds >= 18 && mtp_rounds < 34) {
+                        runner.ensure_dev_events();
+                        gpu::check(STRIX_GN_API(EventRecord)(runner.dev_ev[0], runner.stream));
+                        runner.mtp_graphs[K].launch(runner.stream, [&]() { runner.mtp_round_body(K, mtp_h_first); });
+                        gpu::check(STRIX_GN_API(EventRecord)(runner.dev_ev[1], runner.stream));
+                        gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                        float gms = 0.f;
+                        gpu::check(STRIX_GN_API(EventElapsedTime)(&gms, runner.dev_ev[0], runner.dev_ev[1]));
+                        runner.dec_prof.graphed_round_ms += double(gms);
+                        runner.dec_prof.graphed_rounds++;
+                    } else {
+                        runner.mtp_graphs[K].launch(runner.stream, [&]() { runner.mtp_round_body(K, mtp_h_first); });
+                    }
+                } else {
+                    runner.mtp_round_body(K, mtp_h_first);
+                }
+            }
+            unsigned draft_count = K;
+#ifndef __HIPCC__
+            // Only CUDA stages the anchor in slot K. HIP already copied it to h_target[0].
+            draft_count += unsigned(separate_anchor);
+#endif
+            gpu::check(STRIX_GN_API(MemcpyAsync)(h_draft, runner.d_draft_ids.p,
+                                                 draft_count * sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
-            gpu::check(STRIX_GN_API(MemcpyAsync)(h_target, runner.d_batch_best_id.p, (K + 1) * sizeof(unsigned),
+            gpu::check(STRIX_GN_API(MemcpyAsync)(h_target + unsigned(separate_anchor), runner.d_batch_best_id.p,
+                                                 (K + 1 - unsigned(separate_anchor)) * sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            unsigned anchor_bad = 0;
+            if (separate_anchor)
+                gpu::check(STRIX_GN_API(MemcpyAsync)(&anchor_bad, runner.anchor_bad.p, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
-            if (bad) throw std::runtime_error("non-finite logits during MTP verify");
+#ifndef __HIPCC__
+            if (separate_anchor) h_target[0] = h_draft[K];
+#endif
+            if (bad || anchor_bad) throw std::runtime_error("non-finite logits during MTP verify");
 
+#ifndef __HIPCC__
+            if (spec_timing) runner.spec_timing->collect(separate_anchor);
+#endif
             unsigned accepted = 0;
-            while (accepted < K && h_target[accepted] == h_draft[accepted]) ++accepted;
+            if (use_external) {
+                if (!overlay.begin(h_draft, K)) throw std::logic_error("EAGLE-3 overlay unavailable");
+                const auto commit = overlay.verify(h_target, K + 1);
+                if (!commit.ok) throw std::logic_error("incomplete EAGLE-3 verification");
+                accepted = unsigned(commit.accept_len);
+            } else {
+                while (accepted < K && h_target[accepted] == h_draft[accepted]) ++accepted;
+            }
+            if (!proposal.count && !copy15 && mtp_adaptive && !rate_enabled) mtp_planner.observe_acceptance(K, accepted);
             ++mtp_rounds;
             mtp_drafted += K;
             mtp_accepted += accepted;
             for (unsigned i = 0; i < accepted && generated.size() < max_tokens; ++i) {
                 generated.push_back(h_draft[i]);
+                if (copy15) sequence.loop->append(std::span(h_draft + i, 1));
+                if (copy) history.append(h_draft[i]);
+                emit_tok(h_draft[i]);
                 if (h_draft[i] == set.cfg.eos_id) { next_id = set.cfg.eos_id; break; }
             }
             if (next_id != set.cfg.eos_id && generated.size() < max_tokens) {
                 next_id = h_target[accepted];
                 generated.push_back(next_id);
+                emit_tok(next_id);
+            }
+            if (stream_tokens && (generated.size() - last_progress_gen >= 256U ||
+                                  std::chrono::duration<double>(Clock::now() - last_progress_tp).count() >= 5.0)) {
+                const double el = std::chrono::duration<double>(Clock::now() - d0).count();
+                const double rate = double(generated.size() > 1 ? generated.size() - 1 : 0) / std::max(el, 1e-9);
+                const double acc_pct = 100.0 * double(mtp_accepted) / std::max<size_t>(1, mtp_drafted);
+                std::cerr << "[progress] tok=" << generated.size() << "/" << max_tokens
+                          << " pos=" << (pos + accepted + 1)
+                          << " rate=" << std::fixed << std::setprecision(1) << rate << " tok/s"
+                          << " mtp_acc=" << acc_pct << "%\n" << std::flush;
+                last_progress_tp = Clock::now();
+                last_progress_gen = generated.size();
             }
             if (accepted < K) runner.restore_gdp_snap(accepted);
+            if (separate_anchor) {
+                pos += accepted + 1;
+                continue;
+            }
+            if (use_external) {
+                // Row zero consumed the pending token. The next forward
+                // overwrites rejected KV starting at the new position.
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.eagle->seed.p, runner.eagle->rows.p + accepted * gru::taps,
+                                           gru::taps * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
+                const unsigned *consumed = accepted == 0 ? runner.d_token_id.p : runner.d_draft_ids.p + (accepted - 1);
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.eagle->d_prev_token.p, consumed, sizeof(unsigned),
+                                           STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
+                pos += accepted + 1;
+                continue;
+            }
             const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+            if (proposal.count) runner.warm_verified_copy(accepted, hv_src, mtp_h_first);
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, hv_src + size_t(accepted) * set.cfg.hidden,
                                                  set.cfg.hidden * sizeof(float),
                                                  STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
-            if (accepted == K && next_id != set.cfg.eos_id && generated.size() < max_tokens) {
+            if (!proposal.count && accepted == K && next_id != set.cfg.eos_id && generated.size() < max_tokens) {
                 const unsigned warm_pos = pos + K - 1U;
                 gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &warm_pos, sizeof(unsigned),
                                                      STRIX_GN_API(MemcpyHostToDevice), runner.stream));
@@ -15731,12 +22268,11 @@ inline int run_main(int argc, char **argv) {
                                          hv_src + size_t(K - 1U) * set.cfg.hidden,
                                          runner.d_pos.p, mtp_h_first);
             }
+            if (!proposal.count && rate_enabled) finish_rate(accepted, generated.size());
             pos += accepted + 1;
         }
     } else {
         for (unsigned step = 1; step < max_tokens && next_id != set.cfg.eos_id; ++step) {
-            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, &next_id, sizeof(unsigned),
-                                                 STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             const bool do_stats_step = want_expert_stats && step == 1U;
@@ -15744,22 +22280,22 @@ inline int run_main(int argc, char **argv) {
                 runner.capture_expert_stats = true;
                 runner.reset_expert_stats();
                 runner.forward_batch_device(1, runner.d_pos.p, false);
-                runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                runner.argmax_single_device(runner.x_buf.p, d_next_id);
             } else if (profile_decode && step >= 3 && step < 19) {
                 runner.prof_begin_decode_step();
                 runner.forward_batch_device(1, runner.d_pos.p, false);
-                runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                runner.argmax_single_device(runner.x_buf.p, d_next_id);
                 runner.prof_end_decode_step();
-            } else if (use_graph && (runner.ep_world == 1U || runner.window_ring_mode)) {
+            } else if (use_graph && runner.decode_mode == NanoRunner::DecodeMode::solo) {
                 runner.decode_graph.launch(runner.stream, [&]() {
                     runner.forward_batch_device(1, runner.d_pos.p, false);
-                    runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                    runner.argmax_single_device(runner.x_buf.p, d_next_id);
                 });
             } else {
-                runner.forward_batch_device(1, runner.d_pos.p, false);
-                runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                runner.forward_eager_decode();
+                runner.argmax_single_device(runner.x_buf.p, d_next_id);
             }
-            gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, runner.d_batch_best_id.p, sizeof(unsigned),
+            gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, d_next_id, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
@@ -15774,16 +22310,52 @@ inline int run_main(int argc, char **argv) {
             }
             if (bad) throw std::runtime_error("non-finite logits at decode step " + std::to_string(step));
             generated.push_back(next_id);
+            emit_tok(next_id);
+            if (stream_tokens && (generated.size() - last_progress_gen >= 256U ||
+                                  std::chrono::duration<double>(Clock::now() - last_progress_tp).count() >= 5.0)) {
+                const double el = std::chrono::duration<double>(Clock::now() - d0).count();
+                const double rate = double(generated.size() > 1 ? generated.size() - 1 : 0) / std::max(el, 1e-9);
+                std::cerr << "[progress] tok=" << generated.size() << "/" << max_tokens
+                          << " pos=" << (pos + 1)
+                          << " rate=" << std::fixed << std::setprecision(1) << rate << " tok/s\n" << std::flush;
+                last_progress_tp = Clock::now();
+                last_progress_gen = generated.size();
+            }
             ++pos;
         }
     }
     gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
     double decode_s = std::chrono::duration<double>(Clock::now() - d0).count();
 
-    std::cout << "Prefill: " << prompt.size() << " tok in " << prefill_s << " s ("
-              << (double(prompt.size()) / std::max(prefill_s, 1e-9)) << " tok/s)\n";
+    std::cout << "Prefill: " << prefill_rows << " tok in " << prefill_s << " s ("
+              << (double(prefill_rows) / std::max(prefill_s, 1e-9)) << " tok/s)\n";
     if (profile_prefill) runner.pf_prof.print();
     if (profile_decode && runner.dec_prof.steps > 0) runner.dec_prof.print();
+#ifndef __HIPCC__
+    if (runner.d_w2_stats) {
+        std::array<unsigned long long, 16> hs{};
+        gpu::check(STRIX_GN_API(Memcpy)(hs.data(), runner.d_w2_stats->p, 16 * sizeof(unsigned long long),
+                                        STRIX_GN_API(MemcpyDeviceToHost)));
+        const double slots = double(hs[0]);
+        if (slots > 0.0) {
+            auto sp = [](double nz, double tot) { return 100.0 * (1.0 - nz / std::max(tot, 1.0)); };
+            std::cout << std::fixed << std::setprecision(2)
+                      << "W2 Activation Sparsity (decode, " << hs[0] << " expert-slots, inter=4096):\n"
+                      << "  1-elem (f32==0):       " << sp(double(hs[1]), slots * 4096.0) << "% zero\n"
+                      << "  1-elem (fp16==0):      " << sp(double(hs[2]), slots * 4096.0) << "% zero\n"
+                      << "  2-elem (h2 pair==0):   " << sp(double(hs[3]), slots * 2048.0) << "% zero\n"
+                      << "  8-elem (u32 word==0):  " << sp(double(hs[4]), slots * 512.0)  << "% zero\n"
+                      << "  16-elem (half-blk==0): " << sp(double(hs[5]), slots * 256.0)  << "% zero\n"
+                      << "  32-elem (MXFP4 blk==0):" << sp(double(hs[6]), slots * 128.0)  << "% zero\n"
+                      << "  64-elem (32B sec==0):  " << sp(double(hs[7]), slots * 64.0)   << "% zero\n"
+                      << "  4096-elem (slot==0):   " << sp(double(hs[8]), slots)          << "% zero\n";
+            if (hs[9] > 0ULL) {
+                std::cout << "  dedup128 joint 32-elem:" << sp(double(hs[10]), double(hs[9]))  << "% zero (" << hs[9] << " uniq blks)\n"
+                          << "  dedup128 joint 64-elem:" << sp(double(hs[12]), double(hs[11])) << "% zero (" << hs[11] << " uniq secs)\n";
+            }
+        }
+    }
+#endif
     if (concurrency > 1U && generated.size() > 1) {
         const size_t timed_total = (multislot_total_gen >= stats_step_gen)
                                        ? (multislot_total_gen - stats_step_gen)
@@ -15802,6 +22374,17 @@ inline int run_main(int argc, char **argv) {
             std::cout << " (n/a tok/s agg, n/a tok/s/slot)";
         }
         std::cout << " | slot_parity=" << (distinct_prompts ? "DISTINCT" : (multislot_parity_ok ? "EXACT" : "MISMATCH")) << "\n";
+        if (distinct_prompts && !use_mtp) {
+            std::cout << "Active slots: " << concurrency;
+            std::vector<size_t> eos_lengths;
+            for (const auto &ids : all_slot_gen) {
+                if (!ids.empty() && ids.back() == set.cfg.eos_id) eos_lengths.push_back(ids.size());
+            }
+            std::sort(eos_lengths.begin(), eos_lengths.end());
+            for (size_t i = 0; i < eos_lengths.size(); ++i)
+                std::cout << " -> " << (concurrency - i - 1) << " after token " << eos_lengths[i];
+            std::cout << "\n";
+        }
     } else if (generated.size() > 1) {
         const size_t total_gen = generated.size() - 1;
         const size_t timed_gen = (total_gen >= stats_step_gen) ? (total_gen - stats_step_gen) : 0U;
@@ -15827,11 +22410,27 @@ inline int run_main(int argc, char **argv) {
                   << " (" << (expert_stats_summary.total_pairs / expert_stats_summary.layers) << "/layer)\n"
                   << std::setprecision(2);
     }
-    if (use_mtp && mtp_rounds > 0)
-        std::cout << "MTP: K=" << mtp_draft << " rounds=" << mtp_rounds << " drafted=" << mtp_drafted
+#ifndef __HIPCC__
+    if (spec_timing && mtp_rounds)
+        std::cout << std::setprecision(5) << "Mean CUDA ms/round draft=" << runner.spec_timing->draft_ms / double(mtp_rounds)
+                  << " verify=" << runner.spec_timing->verify_ms / double(mtp_rounds) << "\n";
+#endif
+    if ((use_mtp || use_external) && mtp_rounds > 0)
+        std::cout << (use_dflash ? "DFlash: K=" : use_external ? "EAGLE-3: K=" : "MTP: K=") << mtp_draft << " rounds=" << mtp_rounds << " drafted=" << mtp_drafted
                   << " accepted=" << mtp_accepted << " ("
                   << (100.0 * double(mtp_accepted) / std::max<size_t>(1, mtp_drafted))
                   << "%) avg_tok/round=" << (double(mtp_accepted + mtp_rounds) / double(mtp_rounds)) << "\n";
+    if (!slots_out_prefix.empty() && !all_slot_gen.empty() && !set.vocab_tokens.empty()) {
+        for (size_t c = 0; c < all_slot_gen.size(); ++c) {
+            const auto path = slots_out_prefix + "_slot" + std::to_string(c) + ".txt";
+            std::ofstream sf(path, std::ios::binary | std::ios::trunc);
+            if (!sf) throw std::runtime_error("cannot open --slots-out-prefix output " + path);
+            for (unsigned id : all_slot_gen[c]) {
+                if (id == set.cfg.eos_id) break;
+                if (id < set.vocab_tokens.size()) sf << set.vocab_tokens[id];
+            }
+        }
+    }
     std::cout << "Token IDs:";
     for (unsigned id : generated) std::cout << " " << id;
     std::cout << "\n";
@@ -15842,7 +22441,10 @@ inline int run_main(int argc, char **argv) {
         runner.ep_hooks.print_stats(std::cout);
     }
 #endif
-    if (!set.vocab_tokens.empty()) {
+    if (stream_tokens) {
+        std::cout << "\n--- STREAM END ---\n" << std::flush;
+    }
+    if (!stream_tokens && !set.vocab_tokens.empty()) {
         std::cout << "Text: ";
         for (unsigned id : generated)
             if (id < set.vocab_tokens.size()) std::cout << set.vocab_tokens[id];

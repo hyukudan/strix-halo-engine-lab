@@ -2,6 +2,8 @@
 #include "strix/cuda/core/lossless_rows.cuh"
 #include "../../core/attn_index_bf16.cuh"
 #include "ops/norm/row_reduction.hpp"
+#include "attn_core/dsa_topk_bitmap.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/attn/index_fp4_operands.hpp"
 // sm_120 kernels of the deepseek41 CSA2 attention. Each kernel's arithmetic is its host reference
 // (src/ds41_attention.cpp, f16_rows of src/ds41_layer.cpp): the same chains in the same order, the same xor
@@ -604,13 +606,97 @@ __device__ SelRow sel_row(const SelectView& v, unsigned r) {
             v.pool == Pool::candidate_user, v.block_size};
 }
 
+// Device helper for the opt-in single-CTA bitmap Top-K path backed by src/attn_core/dsa_topk_bitmap.hpp.
+// Used only inside select_kernel when STRIX_DS41_DSA_BITMAP=1, pool == Pool::plain, and max_count <= dsa_topk::kMaxKeys (131072).
+// Dynamic shared memory holds s_bitmap[kBitmapWords] (16 KB); s_hist[kHistBins] reuses SelShared::hist (1 KB).
+// Note: dsa_topk::f32_to_ordered_key maps NaN -> 0 and -0.0 == +0.0 (matching E4M3/F32 DSA contract);
+// legacy select_kernel uses ds41::attn::order_key (signed zeros distinct).
+__device__ void select_dsa_bitmap_f32_device(
+    SelShared& s, std::uint32_t* s_bitmap, const SelectView& v, unsigned r, unsigned count) {
+    namespace dsa_topk = ::strix::attn_core::dsa_topk;
+    const unsigned tid = threadIdx.x;
+    const unsigned clamped_n = count <= dsa_topk::kMaxKeys ? count : dsa_topk::kMaxKeys;
+    const unsigned top_k = v.topk;
+    const float* row_scores = v.scores + std::size_t{r} * v.max_count;
+    std::uint32_t* idx = v.idx + std::size_t{r} * top_k;
+
+    if (clamped_n <= top_k) {
+        for (unsigned i = tid; i < clamped_n; i += kSelThreads) idx[i] = i;
+        if (tid == 0U) v.idx_count[r] = clamped_n;
+        return;
+    }
+
+    const unsigned n_words = dsa_topk::bitmap_words_for(clamped_n);
+    for (unsigned w = tid; w < n_words; w += kSelThreads) s_bitmap[w] = 0U;
+    if (tid == 0U) {
+        s.prefix = 0U;
+        s.base_eq = 0U;  // prefix mask
+        s.remaining = top_k;
+    }
+    __syncthreads();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (unsigned d = tid; d < dsa_topk::kHistBins; d += kSelThreads) s.hist[d] = 0U;
+        __syncthreads();
+        const unsigned prefix = s.prefix;
+        const unsigned pmask = s.base_eq;
+        for (unsigned i = tid; i < clamped_n; i += kSelThreads) {
+            const unsigned key = dsa_topk::f32_to_ordered_key(row_scores[i]);
+            if ((key & pmask) == prefix) atomicAdd(&s.hist[(key >> shift) & 0xffU], 1U);
+        }
+        __syncthreads();
+        if (tid == 0U) {
+            const dsa_topk::PivotResult p = dsa_topk::find_pivot_from_hist(s.hist, s.remaining);
+            s.prefix |= (p.pivot_bin << shift);
+            s.base_eq |= (0xffU << shift);
+            s.remaining = p.tie_budget;
+        }
+        __syncthreads();
+    }
+
+    const unsigned pivot_key = s.prefix;
+    for (unsigned i = tid; i < clamped_n; i += kSelThreads) {
+        if (dsa_topk::f32_to_ordered_key(row_scores[i]) > pivot_key) {
+            atomicOr(&s_bitmap[i >> 5U], 1U << (i & 31U));
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0U) {
+        unsigned ties_left = s.remaining;
+        for (unsigned i = 0U; i < clamped_n && ties_left > 0U; ++i) {
+            if (dsa_topk::f32_to_ordered_key(row_scores[i]) == pivot_key) {
+                s_bitmap[i >> 5U] |= (1U << (i & 31U));
+                --ties_left;
+            }
+        }
+        unsigned out_n = 0U;
+        for (unsigned w = 0U; w < n_words && out_n < top_k; ++w) {
+            unsigned word = s_bitmap[w];
+            while (word != 0U && out_n < top_k) {
+                const unsigned b = static_cast<unsigned>(__ffs(static_cast<int>(word)) - 1);
+                idx[out_n++] = (w << 5U) + b;
+                word &= (word - 1U);
+            }
+        }
+        v.idx_count[r] = out_n;
+    }
+}
+
 // Per row: the candidate blocks (source), then the whole selection when count <= kSelDirect.
-__global__ __launch_bounds__(kSelThreads) void select_kernel(SelectView v) {
+// When use_dsa_bitmap is true (STRIX_DS41_DSA_BITMAP=1, Pool::plain, max_count <= kMaxKeys),
+// runs the shared dsa_topk_bitmap F32 path using dynamic shared memory for the 16 KB bitmap.
+__global__ __launch_bounds__(kSelThreads) void select_kernel(SelectView v, bool use_dsa_bitmap = false) {
     __shared__ SelShared s;
     __shared__ unsigned keys[kSelDirect];
+    extern __shared__ std::uint32_t dyn_bitmap[];
     const unsigned r = blockIdx.x;
     const SelRow row = sel_row(v, r);
     const unsigned count = row.count;
+    if (use_dsa_bitmap) {
+        select_dsa_bitmap_f32_device(s, dyn_bitmap, v, r, count);
+        return;
+    }
     const unsigned ninf_key = order_key(-__builtin_inff());
     if (v.pool == Pool::candidate_source && count != 0U) {
         const unsigned bs = v.block_size, nb = (count + bs - 1U) / bs, last = (count - 1U) / bs;
@@ -1074,14 +1160,27 @@ void enqueue_index_scores_bf16(const IndexView& v, cudaStream_t stream) {
     STRIX_CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+bool ds41_dsa_bitmap_enabled() {
+    static const bool on = ::strix::env_flag_default_off("STRIX_DS41_DSA_BITMAP");
+    return on;
+}
+}  // namespace
+
 void enqueue_select(const SelectView& v, cudaStream_t stream) {
     if (v.rows == 0U || v.ratio == 0U || v.topk == 0U || v.block_size == 0U) throw std::invalid_argument("ds41 cuda select geometry");
+    if (ds41_dsa_bitmap_enabled() && v.pool == Pool::plain && v.max_count <= ::strix::attn_core::dsa_topk::kMaxKeys) {
+        constexpr std::size_t kBitmapBytes = ::strix::attn_core::dsa_topk::kBitmapWords * sizeof(std::uint32_t);
+        select_kernel<<<v.rows, kSelThreads, kBitmapBytes, stream>>>(v, true);
+        STRIX_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const auto slices_wide = (std::size_t{v.max_count} + kSelSlice - 1U) / kSelSlice;
     const auto limit = v.long_context ? kSelMaxSlices : kSelDecodeSlices;
     if (v.max_count > kSelDirect && (v.survivors == nullptr || slices_wide > limit))
         throw std::invalid_argument("ds41 cuda select: survivors scratch or entry limit (long_context required above 512K)");
     const auto slices = static_cast<unsigned>(slices_wide);
-    select_kernel<<<v.rows, kSelThreads, 0, stream>>>(v);
+    select_kernel<<<v.rows, kSelThreads, 0, stream>>>(v, false);
     STRIX_CUDA_CHECK(cudaGetLastError());
     if (v.max_count > kSelDirect) {
         select_slice_kernel<<<dim3(slices, v.rows), kSelThreads, 0, stream>>>(v, slices);
@@ -1093,8 +1192,21 @@ void enqueue_select(const SelectView& v, cudaStream_t stream) {
 }
 
 namespace {
-unsigned g_chunk_warps = 2;  // decode rows: warps per attention block, 2 or 1 (2 heads each) or 4 (1 head each)
-bool g_attn_prefetch = false;  // the 4-warp chunk kernel with every tile issued at once + the all-chunk combine
+// Preconditions verified for g_chunk_warps = 4 and g_attn_prefetch = true in enqueue_attention:
+//  - v.rows > 0, v.heads > 0, v.heads % 4 == 0, v.capacity >= kWindow + v.rows, v.topk <= kTopK
+//  - kAttnSmemAll == 66880 B (4 raw tile buffers; opt-in checked via cudaFuncSetAttribute at launch)
+//  - Active only on decode-like grids where !(v.heads % 16 == 0 && rows * kMaxChunks * (heads / 16) >= 376)
+//  - Exact same arithmetic / chunk order as <2, 2> and combine<false>.
+// Opt in via STRIX_DS41_CHUNK_WARPS=4 and STRIX_DS41_ATTN_PREFETCH=1 (or set_attention_* API).
+unsigned default_chunk_warps() {
+    const unsigned warps = ::strix::env_number<unsigned>("STRIX_DS41_CHUNK_WARPS", 2U, 1U, 4U);
+    return (warps == 1U || warps == 4U) ? warps : 2U;
+}
+bool default_attn_prefetch() {
+    return ::strix::env_flag_default_off("STRIX_DS41_ATTN_PREFETCH");
+}
+unsigned g_chunk_warps = default_chunk_warps();  // decode rows: warps per attention block, 2 or 1 (2 heads each) or 4 (1 head each)
+bool g_attn_prefetch = default_attn_prefetch();  // the 4-warp chunk kernel with every tile issued at once + the all-chunk combine
 }  // namespace
 void set_attention_chunk_warps(unsigned warps) { g_chunk_warps = warps == 1U || warps == 4U ? warps : 2U; }
 void set_attention_prefetch(bool on) { g_attn_prefetch = on; }

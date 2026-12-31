@@ -16,6 +16,7 @@
 #include "strix/qwen35/hip_spec_defaults.hpp"
 #include "strix/qwen35/serve_policy.hpp"
 #include "strix/serve/cli_options.hpp"
+#include "strix/serve/strix_parity_policy.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/hip_tp_gather.hpp"
@@ -25,6 +26,7 @@
 #include "strix/serve/pair_cohort_service.hpp"
 #include "strix/serve/run.hpp"
 #include "strix/serve/serial_slot.hpp"
+#include "strix/pair/layer_pipeline.hpp"
 #include "strix/serve/serial_tp.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
 #include "hip_qwen35_serve_policy.hpp"
@@ -34,13 +36,17 @@
 #include <bit>
 #include <csignal>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+
+#include "strix/qwen35/hip_slot_policy.hpp"
 
 namespace {
 namespace q = strix::qwen35;
@@ -133,19 +139,12 @@ Options parse(int argc, char** argv) {
         o.tensor_pair ? "fixed-tensor-pair-width" : nullptr);
     if (!q::HipEngine::supports_packed_rows(o.engine.packed_rows))
         throw std::invalid_argument("--packed-rows expects 16, 32 or 64");
-    if (o.model.empty() || o.engine.max_positions == 0 ||
-        o.slots == 0 || o.slots > std::min(o.engine.packed_rows, q::HipEngine::max_packed_slots()))
-        throw std::invalid_argument("--model, positive --context, and --slots within both packed limits are required");
-    if (o.pair_cut != 0U && (o.slots < 2U || !o.engine.packed_paged_kv))
-        throw std::invalid_argument("the layer pair needs two or more slots and paged KV");
+    if (o.model.empty() || o.engine.max_positions == 0)
+        throw std::invalid_argument("--model and positive --context are required");
     if ((o.prefix_cache_mb != 0U || o.sessions) && o.pair_cut == 0U)
         throw std::invalid_argument("packed lane retention requires --pair-cut");
     if (o.sessions && o.prefix_cache_mb == 0U)
         throw std::invalid_argument("--sessions requires --prefix-cache-mb");
-    if (o.tensor_pair && (o.pair_cut != 0U || o.tp_rates.empty()))
-        throw std::invalid_argument("--tp-pair requires --tp-rates G0,G1 without a layer cut");
-    if (!o.tensor_pair && !o.tp_rates.empty())
-        throw std::invalid_argument("--tp-rates requires --tp-pair");
     if (o.slots > 1U && o.prompt_groups.groups()) {
         const auto slot_rows = std::uint64_t{o.slots} * o.engine.max_positions;
         o.engine.slot_group_rows = static_cast<std::uint32_t>(
@@ -172,7 +171,7 @@ sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Op
     const auto solo = engine.slot_prompt_rows();
     const auto decode = o.engine.packed_rows;
     // EXACT prefill may be cut at any row. A paged engine without the wide window has the decode-sized solo slice.
-    const bool cuttable = solo > decode;
+    const bool cuttable = o.engine.wide_exact && solo > decode;
     const auto passes = sv::packed_short_prompt_passes(solo, decode, engine.slot_group_rows(),
         o.slots > 1U && o.prompt_groups.groups(), o.mixed, {cuttable ? 1U : 0U, 0U});
     backend.set_prompt_passes(passes);
@@ -319,6 +318,7 @@ private:
         session_.configure_api(config);
         if (std::error_code missing; !o.model.empty() && std::filesystem::exists(o.model, missing)) {
             auto values = sv::Json::object();
+            if (!o.engine.wide_exact) values.set("fast_slot_rows", sv::Json(std::uint64_t{o.engine.prefill_rows}));
             values.set("mixed_prefill", sv::Json(o.mixed));
             values.set("kv_layout", sv::Json(o.engine.packed_paged_kv ? "paged" : "linear"));
             values.set("drafter", sv::Json(spec_.speculation_off ? "off" : engine_->has_mtp() ? "mtp+context" : "context"));
@@ -327,10 +327,15 @@ private:
             values.set("vision", sv::Json(vision_ && vision_->stack));
 #endif
             const auto text = values.dump();
-            const auto tier = o.profile ? strix::profile::name(*o.profile) : "fast";
+            const auto tier = strix::profile::name(o.engine.profile);
+            std::string levers = "cfg=" + strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(std::span(text))));
+            if (const auto sigma = engine_->screen_head_rot_sigma()) {
+                std::ostringstream rs;
+                rs << std::fixed << std::setprecision(2) << *sigma;
+                levers += ",rot=" + rs.str();
+            }
             sv::bind_worker_execution_identity(config.deployment, "qwen35",
-                strix::model_content_identity_hex(strix::pack_content_identity(o.model)), tier,
-                "cfg=" + strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(std::span(text)))));
+                strix::model_content_identity_hex(strix::pack_content_identity(o.model)), tier, levers);
         }
         config.model_id = "qwen3.8-27b";
         config.engine_description = "HIP dense packed CohortDecoder";
@@ -433,6 +438,24 @@ void serve_pair(const Options& options) {
     q::hip_layer_pair.bind(api, *tokenizer);
     api.default_max_tokens = options.max_tokens;
     api.request_timings = true;
+    if (std::error_code missing; !options.model.empty() && std::filesystem::exists(options.model, missing)) {
+        auto values = sv::Json::object();
+        values.set("layer_cut", sv::Json(std::uint64_t{options.pair_cut}));
+        values.set("mixed_prefill", sv::Json(options.mixed));
+        values.set("kv_layout", sv::Json("paged"));
+        values.set("drafter", sv::Json(config.context_draft ? "context" : "off"));
+        values.set("lane_speculation", sv::Json(config.price_mixed_rows));
+        const auto text = values.dump();
+        const auto tier = strix::profile::name(options.engine.profile);
+        std::string levers = "cfg=" + strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(std::span(text))));
+        if (const auto sigma = engine->screen_head_rot_sigma()) {
+            std::ostringstream rs;
+            rs << std::fixed << std::setprecision(2) << *sigma;
+            levers += ",rot=" + rs.str();
+        }
+        sv::bind_worker_execution_identity(api.deployment, "qwen35",
+            strix::model_content_identity_hex(strix::pack_content_identity(options.model)), tier, levers);
+    }
     api.capabilities_extra = [cut = options.pair_cut, group_rows, draft = config.context_draft,
                               lane_spec = config.price_mixed_rows](sv::Json& out) {
         out.set("layer_cut", sv::Json(std::uint64_t{cut}));
@@ -468,6 +491,8 @@ void serve_pair(const Options& options) {
 template <bool Committed>
 struct DenseSerialPhases {
     static constexpr bool committed_rows = Committed;
+    // SerialSlot consumes eager prompt pieces and compacts local state only.
+    static constexpr bool layer_state_handoff = false;
     sv::HipTpGather* gather;
     void begin_prompt(q::HipEngine& engine) const {
         if (gather) engine.begin_tp_prompt();
@@ -535,6 +560,11 @@ void serve_serial(const Options& options, const sv::LoopCliSetup& loop, const q:
             hello.contract[7] = strix::envcfg::flag("STRIX_DECODE_FUSE", true);
             hello.contract[8] = options.engine.prefill_liveness;
         }
+        const auto* refusal = pair::layers::tp_prefill_split_refusal(
+            strix::envcfg::flag("STRIX_TP_PREFILL_SPLIT", true), loop.looped(), engine->config().layers,
+            DenseSerialPhases<Committed>::layer_state_handoff);
+        if (!refusal) throw std::logic_error("serial TP split prefill requires a bound prompt executor");
+        std::cerr << "HTTP TP rank=" << rank << " prefill=replicated split_declined=" << refusal << std::endl;
         sv::agree_serial_tp(backend, link, hello);
         sv::require_faster_serial_tp(*gather, link, [&] { return q::hip_dense_measure_pass(*engine, 0U); },
             [&] { engine->enable_tp(rank, options.tp_rates, gather->callback(), false); }, std::cerr);
@@ -575,6 +605,24 @@ void serve_serial(const Options& options, const sv::LoopCliSetup& loop, const q:
     policy.bind(api, *tokenizer);
     api.default_max_tokens = options.max_tokens;
     api.request_timings = true;
+    if (std::error_code missing; !options.model.empty() && std::filesystem::exists(options.model, missing)) {
+        auto values = sv::Json::object();
+        values.set("placement", sv::Json(options.tensor_pair ? "tensor" : "single"));
+        if (!options.engine.wide_exact) values.set("fast_slot_rows", sv::Json(std::uint64_t{prompt_rows}));
+        values.set("kv_layout", sv::Json("linear"));
+        values.set("drafter", sv::Json(drafts ? "mtp+context" : "off"));
+        if (loop.looped()) values.set("loop", plan);
+        const auto text = values.dump();
+        const auto tier = strix::profile::name(options.engine.profile);
+        std::string levers = "cfg=" + strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(std::span(text))));
+        if (const auto sigma = engine->screen_head_rot_sigma()) {
+            std::ostringstream rs;
+            rs << std::fixed << std::setprecision(2) << *sigma;
+            levers += ",rot=" + rs.str();
+        }
+        sv::bind_worker_execution_identity(api.deployment, "qwen35",
+            strix::model_content_identity_hex(strix::pack_content_identity(options.model)), tier, levers);
+    }
     api.capabilities_extra = [plan, looped = loop.looped(), pair_on = options.tensor_pair, drafts](sv::Json& out) {
         out.set("placement", pair_on ? "tensor" : "single");
         out.set("kv_layout", "linear");
@@ -624,6 +672,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
             std::cout << "strix-hip-qwen35-serve --model FILE [--vision FILE] [--slots N] [--packed-rows 16|32|64] [--context N] [--bind ADDRESS] [--port N]"
                          " [--no-draft] [--no-mtp | --mtp auto|off|FILE] [--separate-prefill] [--linear-kv] [--group-rows N] [--trace-steps]\n"
+                         "FAST solo prompts: --profile fast --linear-kv --packed-rows 16 --wide 512 (no grouped or mixed prompts)\n"
                          "Looped depth (one serial lane): [--profile exact|fast|quality] [--loop N|auto] --loop-spec MODEL.toml"
                          " [--loop-adapter FILE] [--loop-think OPEN,CLOSE|off] [--wide N|--wide-exact N]"
                          " [--kv native|bf16|int8|int4] [--decode-attn exact|split] [--kv-bf16-tail N] [--print-effective-config]\n"
@@ -644,11 +693,33 @@ int main(int argc, char** argv) {
         // The model's vocabulary is read only if the thinking ids must be found (a looped depth that extrapolates).
         std::shared_ptr<const sv::BpeTokenizer> tokenizer;
         const auto tier = sv::loop_cli_tier(options.profile);
+        options.engine.profile = tier.value_or(strix::profile::Name::standard);
         const auto loop = sv::resolve_loop_cli(options.loop, tier, [&](std::string_view text) {
             if (options.inspect && !std::filesystem::is_regular_file(options.model)) return UINT32_MAX;
             if (!tokenizer) tokenizer = sv::BpeTokenizer::load_gguf(options.model);
             return tokenizer->find(text);
         });
+        if (!loop.looped() && options.prefill.width && !options.prefill.exact) {
+            if (!options.explicit_group_rows) options.engine.slot_group_rows = 0;
+            q::bind_fast_slot_window(options.engine, tier.value_or(strix::profile::Name::fast),
+                                     options.prefill.width, options.tensor_pair || options.pair_cut != 0U);
+            options.prompt_groups.mode = sv::PrefillGroupPolicy::Mode::off;
+            options.mixed = false;
+            std::cerr << "FAST linear slot prefill 512, exact packed decode 16, grouped and mixed prompts off\n";
+        }
+        (void)sv::resolve_strix_parity({
+            .slots = loop.looped() && !options.explicit_slots ? 1U : options.slots,
+            .packed_rows = options.engine.packed_rows,
+            .prefill_rows = options.engine.prefill_rows,
+            .group_rows = options.engine.slot_group_rows,
+            .paged_kv = options.engine.packed_paged_kv,
+            .draft = options.draft,
+            .tp_pair = options.tensor_pair,
+            .tp_rates = options.tp_rates,
+            .pair_cut = options.pair_cut,
+            .mtp_asset = options.spec.mtp != "auto" && options.spec.mtp != "off",
+            .vision = !options.vision.empty(),
+            .looped = loop.looped()});
         // Before any load: a setting the looped lane cannot honor is refused by name, never accepted and dropped.
         q::admit_hip_loop_serve(loop, {.layer_pair = options.pair_cut != 0U, .tensor_pair = options.tensor_pair,
                                        .slots = options.explicit_slots ? options.slots : 1U,
@@ -656,14 +727,12 @@ int main(int argc, char** argv) {
                                        .group_rows = options.explicit_group_rows,
                                        .prefix_cache = options.prefix_cache_mb != 0U,
                                        .sessions = options.sessions, .tier = tier});
-        if (!loop.looped() && (options.prefill.width || options.inspect || options.kv.kv.given() ||
+        if (!loop.looped() && ((options.prefill.width && options.engine.wide_exact) || options.inspect || options.kv.kv.given() ||
                                options.kv.walk != q::hip_profile::DecodeWalk::tier || options.kv.bf16_tail))
             throw std::invalid_argument("this server's window, KV, attention and inspection options require a looped depth");
         std::signal(SIGINT, stop);
         std::signal(SIGTERM, stop);
         if (loop.looped()) {
-            if (!options.vision.empty())
-                throw std::invalid_argument("--vision is supported on the single-device packed serve route only");
             strix::profile::Inputs inputs;
             inputs.profile = tier;
             const auto arithmetic = q::resolve_hip_loop_arithmetic(loop, inputs, options.prefill, options.kv);
@@ -673,6 +742,7 @@ int main(int argc, char** argv) {
             if (q::hip_profile::finish(q::hip_profile::App::decode, arithmetic.prefill, options.inspect,
                                        &arithmetic.decode_kv.kv, plan.dump())) return 0;
             q::HipEngineOptions engine;
+            engine.profile = arithmetic.prefill.base_profile();
             engine.loop_adapter = true;
             const auto& kv = arithmetic.decode_kv;
             engine.decode_kv = kv.kv8 ? q::DecodeKv::kv8 : kv.kv4 ? q::DecodeKv::kv4 :
@@ -686,17 +756,8 @@ int main(int argc, char** argv) {
             if (spec.speculation_off) serve_serial<true>(options, loop, arithmetic, spec, std::move(tokenizer));
             else serve_serial<false>(options, loop, arithmetic, spec, std::move(tokenizer));
         } else if (options.tensor_pair) {
-            if (!options.vision.empty())
-                throw std::invalid_argument("--vision is supported on the single-device packed serve route only");
-            if (options.slots != 1U || options.engine.packed_paged_kv || options.draft ||
-                options.engine.packed_rows != q::HipEngine::max_rows() ||
-                (options.spec.mtp != "auto" && options.spec.mtp != "off"))
-                throw std::invalid_argument("native --tp-pair requires --slots 1 --linear-kv --no-draft "
-                                            "and the native packed width, without an MTP asset");
             serve_serial<false>(options, loop, {}, {}, std::move(tokenizer));
         } else if (pair) {
-            if (!options.vision.empty())
-                throw std::invalid_argument("--vision is supported on the single-device packed serve route only");
             serve_pair(options);
         } else {
             DenseService service(options);

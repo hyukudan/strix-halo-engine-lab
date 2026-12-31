@@ -599,6 +599,8 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         pair::resolve_settings(p.options.pair);
         if (!loader) throw std::runtime_error("ernie device binding requires a build with the ERNIE HIP rank");
         session::kv_precision::emit_receipt(p.options.kv);
+        if (const auto notice = pair::prefill_ladder_fallback_notice(p.options.pair); !notice.empty())
+            std::cerr << notice << '\n';
         if (const auto notice = prefix_cache_notice(p.options); !notice.empty()) std::cerr << notice << '\n';
         auto assets = loader(p.options, s.sampler_options);
         if (p.options.pair.rank == 1U) {

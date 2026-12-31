@@ -1,4 +1,5 @@
 #include "core/dense_row_plan.hpp"
+#include "core/dense_group_stride.hpp"
 #include "core/gemv_rows.hpp"
 #include "core/bf16_rows_plan.hpp"
 #include "core/residual_mix.hpp"
@@ -32,6 +33,15 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+static_assert(strix::core::dense_group_stride_fits(4096, 4096, 1));
+static_assert(strix::core::dense_group_stride_fits(32768, 4096, 8));
+static_assert(strix::core::dense_group_stride_fits(8200, 1024, 8));
+static_assert(!strix::core::dense_group_stride_fits(4096, 4096, 8));
+static_assert(!strix::core::dense_group_stride_fits(8191, 1024, 8));
+static_assert(!strix::core::dense_group_stride_fits(UINT32_MAX, 1U << 31, 2));
+static_assert(!strix::core::dense_group_stride_fits(1, 1, 0));
+static_assert(!strix::core::dense_group_stride_fits(1, 0, 1));
 
 namespace {
 

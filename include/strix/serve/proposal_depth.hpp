@@ -4,10 +4,12 @@
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/lane/round_depth.hpp"
+#include "strix/spec/batch_verify_planner.hpp"
 #include "strix/spec/draft/fixed_depth.hpp"
 #include "strix/spec/draft/dual_sam_policy.hpp"
 
 #include <algorithm>
+#include <array>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -65,6 +67,52 @@ struct ProposalDepthLane {
 [[nodiscard]] inline double proposal_depth_acceptance(const ProposalDepthLane& lane, std::size_t depth,
                                                       double prior, double weight) noexcept {
     return depth < lane.tried.size() ? (lane.kept[depth] + weight * prior) / (lane.tried[depth] + weight) : prior;
+}
+
+// Keep the incumbent probes until every eligible lane has a first-row observation.
+// CycleCost indexes verify walls by rows - 1. Mixed prices fold the marginal
+// verify cost into draft_row_ms, so use the base draft rate with measured walls.
+[[nodiscard]] inline bool plan_ragged_verify(std::span<std::uint32_t> rooms,
+                                              std::span<const ProposalDepthLane> lanes,
+                                              std::uint32_t spare, const CycleCost& cost,
+                                              double draft_ms, double prior, double weight,
+                                              std::uint64_t round) {
+    const auto n = rooms.size();
+    if (n < 2U || n > 16U || lanes.size() != n || spare == 0U) return false;
+    std::array<spec::BatchVerifyLane, 16> inputs{};
+    std::size_t available = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!rooms[i]) continue;
+        if (lanes[i].tried.empty() || lanes[i].tried.front() == 0.0) return false;
+        const double p = proposal_depth_acceptance(lanes[i], 0U, prior, std::max(1.0, weight));
+        inputs[i] = {p, 1.0, true, rooms[i]};
+        available += rooms[i];
+    }
+    if (!available) return false;
+    const auto cap = n + std::min<std::size_t>(available, spare);
+    std::vector<double> curve(cap + 1U);
+    const auto measured = cost.measured_verify_ms;
+    const auto marginal = std::max(0.0, cost.draft_row_ms - draft_ms);
+    for (auto rows = n; rows <= cap; ++rows) {
+        const double wall = rows <= measured.size() && measured[rows - 1U] > 0.0
+            ? measured[rows - 1U]
+            : cost.fixed_ms + cost.lane_ms * static_cast<double>(n) + cost.row_ms * static_cast<double>(rows)
+                + marginal * static_cast<double>(rows - n);
+        curve[rows] = wall + (rows == n ? 0.0 : cost.draft_fixed_ms);
+    }
+    auto plan = spec::BatchVerifyPlanner::plan(std::span(inputs).first(n), spare, cap,
+                                                      {draft_ms, curve, true});
+    if (plan.round_ms == 0.0) return false;
+    // Match the priced planner's rotating retry. At capacity, move a row
+    // from the deepest grant so the probe never displaces an anchor.
+    const auto cadence = std::max<std::size_t>(1U, 16U / n);
+    const auto probe = (round / cadence) % n;
+    if (round % cadence == 0U && rooms[probe] && !lanes[probe].last_depth && !plan.depths[probe]) {
+        if (plan.verify_rows == cap) --*std::max_element(plan.depths.begin(), plan.depths.end());
+        plan.depths[probe] = 1U;
+    }
+    for (std::size_t i = 0; i < n; ++i) rooms[i] = static_cast<std::uint32_t>(plan.depths[i]);
+    return true;
 }
 
 struct ProposalPrefixEstimate {

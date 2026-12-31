@@ -64,7 +64,7 @@ constexpr std::string_view usage =
     "             [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
     "             (run also takes -p/--prompt TEXT)\n"
     "             (serve also takes --serve-config/--config FILE, --print-serve-config, --host/--bind H, --port P and --prefix-cache-intermediate-limit N)\n"
-    "       strix serve MODEL (--pair|--cluster|--replicas) --replica URL ... (2..64) [--profile exact|fast|turbo] [--bind ADDRESS] [--port N]\n";
+    "       strix serve MODEL [--replica URL ...] (2..64; auto-launches strix-router) [--pair|--cluster|--replicas] [--profile exact|fast|turbo] [--bind ADDRESS] [--port N]\n";
 
 using Route = model::LaunchRoute;
 
@@ -605,7 +605,7 @@ Request parse(const std::vector<std::string>& args) {
                 invalid("--placement requires single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode or ring");
         } else if (r.verb == Verb::serve && arg != "--placement" && serve::router_options::find(arg) &&
                    serve::router_options::find(arg)->forwarded) {
-            // A strix-router option (strix/serve/router_options.hpp): only a --pair launch accepts it.
+            // A strix-router option (strix/serve/router_options.hpp): only a replica-routed launch (--pair or 2+ --replica) accepts it.
             std::optional<std::string_view> inline_value;
             const auto* option = serve::router_options::find(arg, &inline_value);
             r.router_args.push_back(arg);
@@ -852,9 +852,12 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     bool catalog_loaded = false;
     const auto& entry = resolve_launch_model(req, entries, data, catalog, catalog_loaded);
     if (req.pair || !req.pair_replicas.empty()) {
-        if (!req.pair || req.verb != Verb::serve) invalid("--replica requires serve --pair");
-        if (req.pair_replicas.size() < 2U || req.pair_replicas.size() > serve::ReplicaRouter::kMaxReplicas)
+        if (req.verb != Verb::serve) invalid("--replica requires serve");
+        if (req.pair_replicas.size() < 2U || req.pair_replicas.size() > serve::ReplicaRouter::kMaxReplicas) {
+            if (!req.pair && req.pair_replicas.size() == 1U)
+                invalid("a single --replica is not supported; pass 2..64 --replica endpoints to launch strix-router, or omit --replica for direct single-node serving");
             invalid("--pair requires 2..64 --replica endpoints");
+        }
         if (!req.rot_lut.empty() || !req.asset.empty() || !req.store_dir.empty() || !req.catalog.empty() ||
             !req.store_profile.empty() || !req.backend.empty() || !req.topology.empty() || !req.pair_mode.empty() ||
             !req.rank.empty() || req.native_profile || req.kv.given() || req.all_on ||
@@ -882,6 +885,11 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         for (const auto& endpoint : req.pair_replicas)
             command.args.insert(command.args.end(), {"--replica", endpoint});
         if (req.profile) command.args.insert(command.args.end(), {"--profile", std::string(profile::tier_word(*req.profile))});
+        const bool has_preset = std::ranges::any_of(router_args, [](const std::string& arg) {
+            return arg == "--preset" || arg.starts_with("--preset=");
+        });
+        if (!has_preset)
+            command.args.insert(command.args.end(), {"--preset", "optimal"});
         command.args.insert(command.args.end(), router_args.begin(), router_args.end());
         if (req.print_effective_config) command.args.emplace_back("--print-effective-config");
         if (!req.dry_run) return execute(command);
@@ -889,7 +897,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         return 0;
     }
     if (!req.router_args.empty())
-        invalid(req.router_args.front() + " is a strix-router option: it requires serve --pair --replica URL --replica URL");
+        invalid(req.router_args.front() + " is a strix-router option: it requires serve --replica URL --replica URL (or --pair)");
     const bool explicit_store = !req.store_dir.empty() || !req.catalog.empty() || !req.store_profile.empty();
     if (description && !explicit_store && req.asset.empty() && req.args.empty() && alias(entry, req.model)) {
         auto local = profile::load_model_launch_defaults(entry.name, req.verb == Verb::serve ? "serve" : "run");

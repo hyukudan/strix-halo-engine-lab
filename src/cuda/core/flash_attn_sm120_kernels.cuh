@@ -4,6 +4,7 @@
 //   2. FP16 D64 batched (BM=64, BN=64, 4 warps, 32 KB smem, head-interleaved QKV)
 //   3. 64-key / 128-query centroid router (sink + diagonal band + mu + tau * sd)
 
+#include "flash_attn_sm120_layout.hpp"
 #include "ptx.cuh"
 
 #include <cuda_bf16.h>
@@ -47,10 +48,6 @@ __device__ __forceinline__ int swz(int r, int c16) {
 // 1. BF16 D128 Flash Attention v2 (BM=128, BN=64, 8 warps = 256 threads, 64 KB smem)
 // =================================================================================================
 
-constexpr int kBM128 = 128, kBN128 = 64, kD128 = 128, kHeads128 = 56;
-constexpr int kThreads128 = 256;
-constexpr int kStageElems128 = kBN128 * kD128;  // 8192 bf16 = 16 KB
-
 template <bool kSparse>
 __global__ __launch_bounds__(kThreads128) void flash_attn_bf16_d128_v2_kernel(
     const std::uint16_t* __restrict__ Q,
@@ -65,8 +62,9 @@ __global__ __launch_bounds__(kThreads128) void flash_attn_bf16_d128_v2_kernel(
     std::uint32_t list_stride) {
     // 2 stages of K [64][128] + V [64][128] = 64 KB total.
     // Stage 0's (sK[0], sV[0]) doubles as temporary staging for Q [128][128] (32 KB).
-    __shared__ __align__(16) std::uint16_t sK[2][kStageElems128];
-    __shared__ __align__(16) std::uint16_t sV[2][kStageElems128];
+    extern __shared__ D128Storage storage[];
+    auto& sK = storage[0].k;
+    auto& sV = storage[0].v;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;

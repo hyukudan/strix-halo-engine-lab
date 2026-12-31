@@ -223,7 +223,8 @@ public:
         : forward_(forward),
           lanes_(forward.slots()),
           vocab_(forward.config().vocab),
-          speculative_(speculative && lanes_ == 1U),
+          max_verify_rows_(std::min<std::uint32_t>(kMaxCudaVerifyRows, std::max<std::uint32_t>(1U, forward.max_chunk_rows()))),
+          speculative_(speculative && lanes_ == 1U && max_verify_rows_ > 1U),
           dfly_forward_(forward),
 #ifdef STRIX_HY4_SERVE_VISION
           image_state_(image_state),
@@ -234,7 +235,7 @@ public:
     }
 
     std::uint32_t lanes() const override { return lanes_; }
-    std::uint32_t rows_per_forward() const override { return lanes_ == 1U ? (speculative_ ? kMaxCudaVerifyRows : 1U) : lanes_; }
+    std::uint32_t rows_per_forward() const override { return lanes_ == 1U ? (speculative_ ? max_verify_rows_ : 1U) : lanes_; }
     std::uint32_t max_positions() const override { return forward_.context(); }
     bool prefill_emits_first() const override { return true; }
     bool supports_final_logits() const override { return true; }
@@ -243,7 +244,7 @@ public:
 
     std::uint32_t max_window(std::uint32_t lane) const override {
         if (lanes_ > 1U || !speculative_) return 1U;
-        return speculative_window(forward_.position(lane), kMaxCudaVerifyRows, forward_.context());
+        return speculative_window(forward_.position(lane), max_verify_rows_, forward_.context());
     }
 
     std::uint32_t prefill_top(std::uint32_t lane) override { return prefill_top_.at(lane); }
@@ -386,7 +387,9 @@ public:
                                                 std::uint64_t position) override {
         if (lane != 0U || lanes_ != 1U || !speculative_ || !forward_.has_dfly()) return {};
         ensure_pricing(anchor);
-        const auto policy = spec::block_chain::override_block_policy(forward_.dfly_policy(), 0U, kMaxCudaVerifyRows);
+        const auto base = forward_.dfly_policy();
+        const auto policy = spec::block_chain::override_block_policy(
+            base, std::min(base.block, max_verify_rows_), max_verify_rows_);
         dfly_chain_.emplace(policy, dfly_forward_);
         dfly_chain_->enable_logit_offset();
         dfly_chain_->start(anchor, position);
@@ -394,18 +397,19 @@ public:
         const double flush_ms = pricing_->draft_costs.flush_ms;
         const double step_ms = pricing_->draft_costs.step_ms;
         const auto verify_curve = pricing_->verify_curve;
+        const std::uint32_t max_verify_rows = max_verify_rows_;
 
         spec::ChainArm block{&*dfly_chain_, "dfly", 0.0, true};
         block.available = [fwd = &forward_, policy](std::uint64_t pos, std::uint32_t width) {
             const std::uint32_t draft_rows = spec::block_chain::arm_draft_rows(policy, width);
             return draft_rows != 0U && fwd->dfly_room(pos, draft_rows);
         };
-        block.tune = [policy, flush_ms, step_ms](spec::BlockConfig& c) {
-            tune_base_config(c, flush_ms, step_ms);
+        block.tune = [policy, flush_ms, step_ms, max_verify_rows](spec::BlockConfig& c) {
+            tune_base_config(c, flush_ms, step_ms, max_verify_rows);
             c = spec::parallel_block_config(policy, flush_ms, std::move(c), step_ms);
         };
-        block.seed = [verify_curve, cost = pricing_->verify_cost](spec::BlockDrafter& d) {
-            d.seed_verify_curve(std::span<const double>(verify_curve), kMaxCudaVerifyRows);
+        block.seed = [verify_curve, cost = pricing_->verify_cost, max_verify_rows](spec::BlockDrafter& d) {
+            d.seed_verify_curve(std::span<const double>(verify_curve), max_verify_rows);
             d.bind_moe_fit(cost);
             d.seed_chain_survival(std::span<const double>(kCudaDflySurvival), 2.0);
         };
@@ -420,22 +424,22 @@ public:
 
     void tune_lane_speculation(spec::BlockConfig& config) const override {
         if (!pricing_) return;
-        tune_base_config(config, pricing_->draft_costs.flush_ms, pricing_->draft_costs.step_ms);
+        tune_base_config(config, pricing_->draft_costs.flush_ms, pricing_->draft_costs.step_ms, max_verify_rows_);
     }
 
     void seed_lane_speculation(spec::BlockDrafter& drafter) const override {
         if (!pricing_) return;
         drafter.bind_moe_fit(pricing_->verify_cost);
-        drafter.seed_verify_curve(std::span<const double>(pricing_->verify_curve), kMaxCudaVerifyRows);
+        drafter.seed_verify_curve(std::span<const double>(pricing_->verify_curve), max_verify_rows_);
     }
 
 private:
-    static void tune_base_config(spec::BlockConfig& c, double flush_ms, double step_ms) {
+    static void tune_base_config(spec::BlockConfig& c, double flush_ms, double step_ms, std::uint32_t max_verify_rows) {
         c.arbiter.windows.clear();
-        for (std::uint32_t w = 1U; w <= kMaxCudaVerifyRows; ++w) c.arbiter.windows.push_back(w);
+        for (std::uint32_t w = 1U; w <= max_verify_rows; ++w) c.arbiter.windows.push_back(w);
         c.copy = true;
         c.hybrid = true;
-        c.chain_max_k = kMaxCudaVerifyRows - 1U;
+        c.chain_max_k = max_verify_rows - 1U;
         c.chain_seed_step_ms = step_ms;
         c.chain_seed_flush_ms = flush_ms;
         c.fixed_costs = true;
@@ -457,7 +461,7 @@ private:
         if (forward_.position(0U) < forward_.context()) {
             probe_ms = spec::probe_verify_step(forward_, anchor);
         }
-        pricing_ = build_auto_pricing(forward_, probe_ms, kMaxCudaVerifyRows);
+        pricing_ = build_auto_pricing(forward_, probe_ms, max_verify_rows_);
     }
 
     void prefill_impl(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first, bool is_final) {
@@ -479,6 +483,7 @@ private:
     cb::Hy4CudaForward& forward_;
     std::uint32_t lanes_ = 1U;
     std::uint32_t vocab_ = 0U;
+    std::uint32_t max_verify_rows_ = kMaxCudaVerifyRows;
     bool speculative_ = false;
     bool pending_verify_ = false;
     std::uint32_t pending_rows_ = 0U;
@@ -547,10 +552,24 @@ SessionAssets load_cuda_service(const Options& options, const PackFacts& pack) {
     const auto tier = options.profile.profile.value_or(::strix::profile::Name::standard);
     const bool exact = (tier == ::strix::profile::Name::standard);
 
-    if (!decode.speculation.enabled && !options.dfly.empty() && options.dfly != "off")
+    const bool explicit_dfly = !options.dfly.empty() && options.dfly != "off";
+    if (!decode.speculation.enabled && explicit_dfly)
         throw std::invalid_argument("--dfly needs speculative decode");
 
-    const bool speculative = decode.speculation.enabled && options.slots == 1U;
+    const bool spec_disabled_for_slots = decode.speculation.enabled && options.slots > 1U;
+    if (spec_disabled_for_slots) {
+        // Intentional gate: Hy4CudaForward::forward_cohort() executes 1 token per active slot without
+        // multi-row per-slot verify/rollback, and forward_rows()/dfly_block() operate on slot 0 only.
+        std::cerr << "hy4 cuda serve warning: speculative decode disabled"
+                  << (explicit_dfly ? " (ignoring --dfly " + options.dfly + ")" : "")
+                  << " because --slots " << options.slots
+                  << " > 1: CUDA multi-slot forward_cohort executes 1 token per active slot without "
+                     "multi-row verify/rollback (use --slots 1 for DFly2/lookup speculation, or pass "
+                     "--no-mtp / STRIX_MTP=0 for plain multi-slot decode without this warning)\n";
+    }
+    const bool spec_disabled_for_prompt_rows =
+        decode.speculation.enabled && options.slots == 1U && options.prompt_rows && *options.prompt_rows == 1U;
+    const bool speculative = decode.speculation.enabled && options.slots == 1U && !spec_disabled_for_prompt_rows;
 
     cb::ForwardOptions fwd_opts{};
     fwd_opts.loader.checkpoint_path = options.gguf;
@@ -559,6 +578,14 @@ SessionAssets load_cuda_service(const Options& options, const PackFacts& pack) {
     fwd_opts.slots = options.slots;
     if (options.prompt_rows && *options.prompt_rows > 0U)
         fwd_opts.max_chunk_rows = std::min<std::uint32_t>(*options.prompt_rows, cb::kMaxChunkRows);
+    if (spec_disabled_for_prompt_rows) {
+        std::cerr << "hy4 cuda serve warning: speculative decode disabled"
+                  << (explicit_dfly ? " (ignoring --dfly " + options.dfly + ")" : "")
+                  << " because --prompt-rows 1 clamps max_verify_rows to 1\n";
+    } else if (speculative && options.prompt_rows && *options.prompt_rows > 0U && *options.prompt_rows < kMaxCudaVerifyRows) {
+        std::cerr << "hy4 cuda serve warning: clamping max_verify_rows to " << *options.prompt_rows
+                  << " to match --prompt-rows " << *options.prompt_rows << '\n';
+    }
     fwd_opts.prefill_tier = exact ? exec::PrefillTier::exact
                                   : (tier == ::strix::profile::Name::turbo ? exec::PrefillTier::turbo
                                                                            : exec::PrefillTier::fast);
@@ -647,7 +674,10 @@ SessionAssets load_cuda_service(const Options& options, const PackFacts& pack) {
 
     std::cerr << "hy4 cuda serve device=" << device << " (" << prop.name << " sm_" << prop.major << prop.minor
               << ") slots=" << state->forward.slots() << " ctx=" << state->forward.context()
-              << " speculation=" << (speculative ? (state->forward.has_dfly() ? "dfly+lookup" : "lookup") : "off")
+              << " speculation="
+              << (speculative ? (state->forward.has_dfly() ? "dfly+lookup" : "lookup")
+                              : (spec_disabled_for_slots ? "off (disabled: slots>1)"
+                                 : (spec_disabled_for_prompt_rows ? "off (disabled: prompt-rows=1)" : "off")))
               << '\n';
 
     SessionAssets assets;

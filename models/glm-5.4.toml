@@ -164,7 +164,7 @@ kind = "model"
 
 # Shared resolver columns only; no lever is qualified for GLM-5.4 yet.
 [presets]
-default = "fast"
+default = "turbo"
 
 [presets.exact]
 levers = "exact"
