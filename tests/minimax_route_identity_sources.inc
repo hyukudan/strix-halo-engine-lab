@@ -552,7 +552,7 @@
 {"src/xport/exchange_format_hip.hpp", 0x934a3295f01af4cbULL},
 {"src/xport/exchange_join_hip.hpp", 0x628eacc8c07d9927ULL},
 {"src/xport/failure_log.hpp", 0x763ccf736466b978ULL},
-{"src/xport/framed_exchange.hpp", 0xdbb896d8223a1c6bULL},
+{"src/xport/framed_exchange.hpp", 0x88e7c3911aca2f1eULL},
 {"src/xport/half_sum_wire.hpp", 0x9fcc0ec2756b5ad5ULL},
 {"src/xport/hip_bulk_channel.hpp", 0x55e9a84f51eab9dfULL},
 {"src/xport/hip_bulk_channel_impl.hpp", 0x8e6f6a3138401e53ULL},
