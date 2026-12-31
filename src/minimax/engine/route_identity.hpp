@@ -64,14 +64,19 @@ inline unsigned moe_grid_mode(const char* setting) {
 
 // Physical decode selectors; arithmetic identity is unchanged (see route registry gates).
 STRIX_MM_ROUTE_HD inline constexpr bool moe_interleave(unsigned rows, bool enabled) { return enabled && rows == 8; }
-STRIX_MM_ROUTE_HD inline constexpr bool moe_single_slot(unsigned rows, unsigned count, unsigned singles,
-                                      bool shared, unsigned slot_rows) {
-    return rows == 8 && count >= 25 && singles >= 18 && !shared && slot_rows == 1;
+STRIX_MM_ROUTE_HD inline constexpr bool moe_single_rows(unsigned rows, unsigned mode) {
+    return (mode == 1 && rows == 8) || (mode == 2 && rows >= 5 && rows <= 8);
 }
-STRIX_MM_ROUTE_HD inline constexpr bool moe_single_reader(bool enabled, unsigned rows, unsigned count, unsigned singles,
+STRIX_MM_ROUTE_HD inline constexpr bool moe_single_slot(unsigned rows, unsigned count, unsigned singles,
+                                      bool shared, unsigned slot_rows, unsigned mode = 1) {
+    // Scale the B8 density thresholds upward to whole experts (four choices per row).
+    return moe_single_rows(rows, mode) && !shared && slot_rows == 1 &&
+           count >= (25U * rows + 7U) / 8U && singles >= (18U * rows + 7U) / 8U;
+}
+STRIX_MM_ROUTE_HD inline constexpr bool moe_single_reader(unsigned mode, unsigned rows, unsigned count, unsigned singles,
                                         bool shared, unsigned slot_rows, unsigned bits, bool wide, unsigned waves, unsigned depth) {
-    return enabled && depth == 4 && !wide && waves == 4 && bits == 3 &&
-           moe_single_slot(rows, count, singles, shared, slot_rows);
+    return depth == 4 && !wide && waves == 4 && bits == 3 &&
+           moe_single_slot(rows, count, singles, shared, slot_rows, mode);
 }
 // Decode MoE down partials + one stream-ordered 48-CTA finish (STRIX_MMX_MOE_DOWN_SPLIT): mode 1 = the measured
 // winning regime only (N=4 wide W4 Depth4; host-known, no sync to read U/S), 2 = every v4 down, 0 = off.

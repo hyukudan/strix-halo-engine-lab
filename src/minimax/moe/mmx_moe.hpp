@@ -23,6 +23,7 @@
 // The engine resolver supplies 1 for both switches; raw-library unset is 0 for both.
 // STRIX_MMX_MOE_SINGLE=1 enables the coalesced singleton reader: device dispatch selects it
 // only at N=8, U>=25, S>=18, nrows=1, K3, narrow W=4, Depth=4. Other slots use the existing reader in the same launch.
+// Mode 2 also admits N=5..7 at ceil(25*N/8) distinct and ceil(18*N/8) singleton experts.
 // STRIX_MMX_MOE_DOWN_SPLIT (read per call; resolver default 1, raw-library unset 0) makes v4 down partial-only and runs
 // one stream-ordered finish/combine launch (48 CTAs), removing (U+1)*8 narrow / (U+1)*4 wide arrivals per output tile.
 // 1 = only the measured winning regime (route::moe_down_split: N=4, wide, W=4, Depth=4), 2 = every v4 down (diagnostic,

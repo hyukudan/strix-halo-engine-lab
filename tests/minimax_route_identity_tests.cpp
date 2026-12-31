@@ -312,6 +312,14 @@ void decode_moe_selectors() {
                                 "down split N/wide/W/depth admission");
                         compare_tuple("decode-moe-down-split", {0,0,0,0}, {got ? 1U : 0U,0,0,0});
                     }
+    for (unsigned n = 0; n <= 9; ++n)
+        for (unsigned u = 0; u <= 4 * n; ++u)
+            for (unsigned s = 0; s <= u; ++s) {
+                const bool expected = n >= 5 && n <= 8 && 8 * u >= 25 * n && 8 * s >= 18 * n;
+                require(route::moe_single_reader(2, n, u, s, false, 1, 3, false, 4, 4) == expected &&
+                        !route::moe_single_slot(n, u, s, true, 1, 2) &&
+                        !route::moe_single_slot(n, u, s, false, 2, 2), "partial singleton density and bounds");
+            }
     require(!route::moe_single_slot(8, 24, 16, false, 1) &&
             route::moe_single_slot(8, 25, 18, false, 1) &&
             !route::moe_single_slot(8, 25, 17, false, 1) &&

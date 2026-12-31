@@ -1010,6 +1010,7 @@ Removal candidates, not proven dead.
 | `STRIX_F422_WY` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_FINAL_STATE_DIGEST` | flag | off | unclassified | `docs/engine/decode/sampled-decoding.md` |
 | `STRIX_FLASH_SCREEN_HEAD_IU4` | choice | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_FLASH_W2_PAIR_VERIFY34` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_FMOE_TIMES` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_FORWARD_GRAPH_UMA_ZERO_COPY` | flag | on | unclassified | `docs/toggles.md` |
 | `STRIX_FRACTIONAL_WMMA` | flag | off | unclassified | `docs/toggles.md` |
@@ -1242,6 +1243,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_MOE` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_GLM_MOE_PIPE` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_GLM_MOE_SG` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_GLM_MOE_TRIM_ROWS` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_GLM_MTP_DIRECT_HANDOFF` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_MTP_PINNED_REPLY` | flag | off | operational | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_GLM_OOM_SCORE_ADJ` | text | site | unclassified | **UNDOCUMENTED** |

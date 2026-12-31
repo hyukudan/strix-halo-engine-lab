@@ -14,7 +14,7 @@ namespace strix::moe {
 // Routed rows have independent expert IDs, weights and activations. Grid Y
 // indexes the flattened [token, choice] array, including nonlocal slots.
 constexpr unsigned w2_pair_slots(unsigned rows, unsigned choices) {
-    return (rows == 1 || rows == 2) && choices <= 65535U / rows ? rows * choices : 0U;
+    return (rows >= 1 && rows <= 4) && choices <= 65535U / rows ? rows * choices : 0U;
 }
 
 // Global IDs select resident experts in [first, first + count).
