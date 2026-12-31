@@ -1930,7 +1930,16 @@ int main(int argc, char **argv) try {
             const size_t already_loaded_vram = vram
                 ? (fast_model.total_dense_bytes() + (fast_ragged ? fast_ragged->total_compact_bytes : 0ULL))
                 : 0ULL;
-            const size_t fixed_vram = already_loaded_vram + state;
+            // Reserve only excess prefill scratch beyond the default 2048-row workspace slack
+            // (1 GiB inside `state` + TierStream margin) so default 2048 residency is unchanged.
+            const size_t pf_scratch_vram = prefill_chunk > 2048U
+                ? fast_model.prefill_scratch_bytes(unsigned(prefill_chunk), !rot_lut_dir.empty())
+                : 0ULL;
+            const size_t pf_scratch_slack = size_t(1) * gib;
+            const size_t pf_scratch_extra = pf_scratch_vram > pf_scratch_slack
+                ? (pf_scratch_vram - pf_scratch_slack)
+                : 0ULL;
+            const size_t fixed_vram = already_loaded_vram + state + pf_scratch_extra;
             const size_t ts_vram = total_vram_budget > fixed_vram ? (total_vram_budget - fixed_vram) : 0;
             const size_t ts_ram = ram
                 ? (total_ram_budget > 2 * gib ? (total_ram_budget - 2 * gib) : 0)
@@ -1969,7 +1978,9 @@ int main(int argc, char **argv) try {
                 std::cerr << "flash_fast_cuda budgets: dense=" << fast_model.dense_gib()
                           << " GiB head=" << fast_model.head_gib()
                           << " GiB ragged=" << double(fast_ragged ? fast_ragged->total_compact_bytes : 0ULL) / double(gib)
-                          << " GiB ts_vram=" << double(ts_vram) / double(gib)
+                          << " GiB pf_scratch=" << double(pf_scratch_vram) / double(gib)
+                          << " GiB prefill_chunk=" << prefill_chunk
+                          << " ts_vram=" << double(ts_vram) / double(gib)
                           << " GiB ts_ram=" << double(ts_ram) / double(gib)
                           << " GiB ts_layers=" << remaining_ts_layers
                           << " policy=(" << strix::tier::describe(tier_policy) << ")\n";

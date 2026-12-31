@@ -3029,6 +3029,7 @@ class FlashFastCudaRunner {
     bool ts_1pass_enabled_ = true; // default on; override with STRIX_F422_TS_1PASS=0
     bool ts_t1_overlap_enabled_ = true; // default on; override with STRIX_F422_TS_T1_OVERLAP=0
     bool ts_prefetch_misses_enabled_ = false; // opt-in: STRIX_F422_PREFETCH_MISSES=1
+    bool pf_miss_log_enabled_ = false; // diagnostic only; opt-in via STRIX_F422_PF_MISS_LOG=1
     bool ts_1pass_open_ = false;
     std::unique_ptr<gpu::Buffer<unsigned>> ts_route_view_buf_;
     std::vector<std::vector<int32_t>> ts_last_hot_;
@@ -3871,6 +3872,15 @@ class FlashFastCudaRunner {
         }
 
         // Phase 1: already-resident VRAM hits (writes into deterministic d_slot_idx_ positions).
+        if (pf_miss_log_enabled_) {
+            std::cerr << "[pf_miss] ts_slot=" << ts_slot
+                      << " g=" << g
+                      << " T=" << T
+                      << " unique=" << h_union_.size()
+                      << " hits=" << h_hits_.size()
+                      << " misses=" << h_misses_.size()
+                      << "\n";
+        }
         bool hits_held = false;
         if (!h_hits_.empty()) {
             const auto tw0 = std::chrono::steady_clock::now();
@@ -4626,6 +4636,7 @@ class FlashFastCudaRunner {
         ts_1pass_enabled_ = strix::envcfg::strict_flag("STRIX_F422_TS_1PASS", true);
         ts_t1_overlap_enabled_ = strix::envcfg::strict_flag("STRIX_F422_TS_T1_OVERLAP", true);
         ts_prefetch_misses_enabled_ = strix::envcfg::strict_flag("STRIX_F422_PREFETCH_MISSES", false);
+        pf_miss_log_enabled_ = strix::envcfg::strict_flag("STRIX_F422_PF_MISS_LOG", false);
 #endif
         cuda_graphs_enabled_ = strix::envcfg::strict_flag("STRIX_F422_CUDA_GRAPHS", true);
         emb_tensor_ = &w_.require("tok_embeddings.weight", {kVocab, kD}, "BF16");
@@ -4856,6 +4867,86 @@ class FlashFastCudaRunner {
                   << " kv_bpt=" << kv_bpt << "\n";
     }
     void sync() const { gpu::check(cudaStreamSynchronize(stream_)); }
+    // Upper-bound device bytes allocated by ensure_scratch(T) and lazy prefill temporaries
+    // so TierStream VRAM sizing reserves prefill scratch up front (prevents OOM at 4096/8192).
+    std::size_t prefill_scratch_bytes(unsigned T, bool has_rot_lut = false) const noexcept {
+        if (T == 0U) return 0U;
+        const std::size_t t = std::size_t(T);
+        const std::size_t act_rows = std::size_t(std::max(T, kMaxVerifyGraphBm * kTopK));
+        // float buffers in ensure_scratch(T)
+        const std::size_t f32_elems =
+            t * kD +                              // d_emb_
+            t * 3U * kD +                         // d_lanes_
+            t * kD +                              // d_x_
+            t * kD +                              // d_shortcut_
+            t * kD +                              // d_y_
+            t * 8192U +                           // d_q_
+            t * kGdpHeads * kGdpKw +              // d_k_
+            t * kGdpHeads * kGdpVw +              // d_v_
+            t * kGdpHeads * kGdpW +               // d_qkv_
+            t * kGdpHeads * kGdpR +               // d_beta_
+            t * kGdpHeads +                       // d_decay_
+            t * kGdpHeads * kGdpV +               // d_ogate_
+            t * kGdpHeads * kGdpV +               // d_gout_
+            t * kDsaIdxDim +                      // d_ik_
+            t * kDsaIdxHeads * kDsaIdxDim +       // d_iq_raw_
+            t * kDsaIdxHeads * kDsaIdxDim +       // d_iq_
+            t * kDsaIdxHeads +                    // d_iw_
+            t * 8192U +                           // d_att_out_
+            t * 22528U +                          // d_ffn_h_
+            t * kLatent +                         // d_z_
+            t * kExperts +                        // d_logits_
+            t * kLatent +                         // d_mixed_
+            t * kLatent +                         // d_up_norm_
+            t * kHidden +                         // d_sh_h_
+            t * kD +                              // d_sh_out_
+            t * kTopK +                           // d_wts_
+            act_rows * kHidden +                  // d_act_slots_
+            t * kTopK * kLatent +                 // d_y_slots_
+            t * kD;                               // d_h_final_
+        // unsigned buffers in ensure_scratch(T)
+        const std::size_t u32_elems =
+            1U +                                  // d_dsa_pos_
+            t * kTopK +                           // d_route_ids_
+            t * kTopK +                           // d_row_idx_
+            t * kTopK;                            // d_slot_idx_
+        // uint16_t / __nv_bfloat16 buffers in ensure_scratch(T)
+        const std::size_t u16_elems =
+            t * kD +                              // d_emb_bf16_
+            t * 22528U;                           // d_x_bf16_
+        std::size_t bytes =
+            f32_elems * sizeof(float) +
+            u32_elems * sizeof(unsigned) +
+            u16_elems * sizeof(__nv_bfloat16);
+#ifdef STRIX_ROW_TIERSTREAM
+        bytes += (kExperts / 32U) * sizeof(uint32_t);                                // d_res_mask_
+        bytes += std::size_t(kMaxVerifyGraphBm * kTopK) * sizeof(VerifyExpertGroup); // d_verify_groups_
+        // Lazy MoE prefill expert buffers (worst-case n_rows <= T)
+        bytes += std::size_t(kHidden) * kLatent * sizeof(__nv_bfloat16);             // d_exp_w_bf16_
+        bytes += t * kHidden * sizeof(__nv_bfloat16);                                // d_exp_x_bf16_ (also bounds mxf8 q+s)
+        bytes += t * kHidden * sizeof(float);                                        // d_exp_y_f32_
+        if (has_rot_lut) {
+            const std::size_t rt = std::size_t(std::max(T, 4U));
+            const std::size_t rslots = rt * kTopK;
+            bytes += rt * kLatent;                                                   // d_rlut_z_codes_
+            bytes += rt * rot_lut_ts::kW1Groups * sizeof(float);                     // d_rlut_z_steps_
+            bytes += rslots * kHidden;                                               // d_rlut_h_codes_
+            bytes += rslots * rot_lut_ts::kW2Groups * sizeof(float);                 // d_rlut_h_steps_
+        }
+#endif
+        if (dsa_layers_ > 0U) {
+            bytes += t * kDsaTop * sizeof(unsigned);                                 // d_idx_ids_
+            if (T > 1U)
+                bytes += (64ULL << 20);                                              // d_idx_scores_ (64 MiB tile)
+        }
+        // Lazy GDP tile buffer (run_gdp non-save_snaps)
+        bytes += std::size_t(std::min(T, 256U)) * kGdpHeads * kGdpW * sizeof(float); // d_g_x_
+        // Lazy dense IU4->BF16 dequant buffer (largest linear_proj matrix is g.wk: kGdpHeads*kGdpKw x kD)
+        if (dense_iu4_)
+            bytes += std::size_t(kGdpHeads) * kGdpKw * kD * sizeof(__nv_bfloat16);   // d_dense_w_bf16_
+        return bytes;
+    }
+
     double dense_gib() const { return double(dense_bytes_) / double(1ULL << 30); }
     double head_gib() const { return double(head_bytes_) / double(1ULL << 30); }
     bool has_mtp() const { return mtp_ != nullptr; }

@@ -682,6 +682,7 @@
 {"STRIX_F422_MTP_PROF", "text", "site", "unclassified", ""},
 {"STRIX_F422_MXFP4_MULTI", "text", "site", "unclassified", ""},
 {"STRIX_F422_PF_AR_OVERLAP", "integer", "site", "unclassified", ""},
+{"STRIX_F422_PF_MISS_LOG", "text", "off", "diagnostic", ""},
 {"STRIX_F422_PF_MXF8", "text", "off", "unclassified", "README.md"},
 {"STRIX_F422_PF_PROF", "text", "site", "unclassified", ""},
 {"STRIX_F422_PLAN_IU4A4", "integer", "site", "unclassified", ""},
