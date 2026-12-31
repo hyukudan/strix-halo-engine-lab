@@ -92,6 +92,10 @@ struct RuntimeLayerClassification {
     std::vector<std::uint32_t> q5k_with_q80_down_layers;
     // GSQ-RCO Q2_0 gate/up layers (STRIX_GSQ_Q20_A8=1 only); their down is Q2_0, Q5_1 or Q8_0.
     std::vector<std::uint32_t> q20_layers;
+    // Paired gate/up and K-quant down inventory only. No grouped down admission.
+    std::vector<std::uint32_t> q4k_with_q5k_down_layers;
+    std::vector<std::uint32_t> q4k_with_q6k_down_layers;
+    std::vector<std::uint32_t> q5k_with_q6k_down_layers;
 };
 // True when every routed layer is a Q2_0 gate/up layer (GSQ-RCO file or hybrid, opt-in).
 [[nodiscard]] bool q20_manifest(const RuntimeLayerClassification&);

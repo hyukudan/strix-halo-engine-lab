@@ -29,6 +29,7 @@ std::uint64_t weight_bytes(std::uint32_t type, std::uint64_t input,
     case 8: block = 32; bytes = 34; break;
     case 12: block = 256; bytes = 144; break;
     case 13: block = 256; bytes = 176; break;
+    case 14: block = 256; bytes = 210; break;  // Q6_K
     case 20: block = 32; bytes = 18; break;
     case 23: block = 256; bytes = 136; break;
     case 18: block = 256; bytes = 98; break;    // GSQ-RCO IQ3_XXS
@@ -150,6 +151,11 @@ RuntimeLayerClassification classify_runtime_manifest(
             result.q4k_with_q80_down_layers.push_back(layer);
         if(ts[0]->ggml_type==13 && ts[2]->ggml_type==8)
             result.q5k_with_q80_down_layers.push_back(layer);
+        if (ts[0]->ggml_type == 12 && ts[2]->ggml_type == 13)
+            result.q4k_with_q5k_down_layers.push_back(layer);
+        if (ts[2]->ggml_type == 14)
+            (ts[0]->ggml_type == 12 ? result.q4k_with_q6k_down_layers :
+                result.q5k_with_q6k_down_layers).push_back(layer);
     }
     if (result.quantized_layers.empty() && result.q20_layers.size() != model.hidden_layers)
         throw std::invalid_argument("Q4K A8 requires a Q4K routed layer");
