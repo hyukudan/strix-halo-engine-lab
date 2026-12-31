@@ -162,6 +162,14 @@ void env_switches_not_frozen() {
 }  // namespace
 
 int main() {
+    plan::CandidateStats stats;
+    stats.add({0.F, 1U, plan::kAllRows, 0U}, plan::kCapacity);
+    expect(stats.samples == 0 && stats.average() == 0.0 && stats.overflows == 0, "guard has no count");
+    stats.add({0.F, 0U, plan::kCapacity, 0U}, plan::kCapacity);
+    stats.add({0.F, 0U, plan::kCapacity + 1U, 0U}, plan::kCapacity);
+    expect(stats.steps == 3 && stats.fallbacks == 2 && stats.overflows == 1, "strict capacity overflow");
+    expect(stats.samples == 2 && stats.minimum == plan::kCapacity && stats.maximum == plan::kCapacity + 1U &&
+           stats.average() == plan::kCapacity + 0.5, "include real overflow counts");
     static_assert(plan::Q8Window::admits(129280, 5120, 1));
     static_assert(plan::Q8Window::admits(129280, 5120, 8));
     static_assert(!plan::Q8Window::admits(129280, 5120, 0));

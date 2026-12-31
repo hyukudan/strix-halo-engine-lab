@@ -462,6 +462,33 @@ inline LaneOutcome outcome(const State& s, unsigned rows, unsigned capacity) noe
     return {fallback ? rows : s.count, fallback};
 }
 
+// Unlike OutcomeLog, retain real overflow counts. A guard forces kAllRows
+// without producing a candidate count, so it contributes only to steps and fallbacks.
+struct CandidateStats {
+    std::uint64_t steps = 0, fallbacks = 0, overflows = 0, samples = 0, sum = 0;
+    unsigned minimum = 0, maximum = 0;
+
+    void add(const State& state, unsigned capacity) noexcept {
+        ++steps;
+        if (state.flag || state.count == kAllRows) {
+            ++fallbacks;
+            return;
+        }
+        if (state.count > capacity) {
+            ++overflows;
+            ++fallbacks;
+        }
+        if (!samples || state.count < minimum) minimum = state.count;
+        maximum = std::max(maximum, state.count);
+        ++samples;
+        sum += state.count;
+    }
+
+    [[nodiscard]] double average() const noexcept {
+        return samples ? static_cast<double>(sum) / static_cast<double>(samples) : 0.0;
+    }
+};
+
 // Host log of outcomes (diagnostics of a run: how many rows pass 2 recomputed per pick).
 class OutcomeLog {
 public:
