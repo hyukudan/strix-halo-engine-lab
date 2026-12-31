@@ -3764,6 +3764,13 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-mtp-history-copy-tests)
     add_test(NAME strix-mtp-history-copy-tests COMMAND strix-mtp-history-copy-tests)
     set_tests_properties(strix-mtp-history-copy-tests PROPERTIES LABELS "cpu")
+
+    add_executable(strix-copy-views-tests tests/copy_views_tests.cpp)
+    target_link_libraries(strix-copy-views-tests PRIVATE strix_serve_json)
+    target_compile_features(strix-copy-views-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-copy-views-tests)
+    add_test(NAME strix-copy-views-tests COMMAND strix-copy-views-tests)
+    set_tests_properties(strix-copy-views-tests PROPERTIES LABELS "cpu;spec;exactness")
     # 64-token block-tiled paged KV + index pool (strix/session/paged_kv_pool.hpp, attn_core/paged_kv_block_tiled.hpp):
     # layout bytes, addressing, BF16 / FP16 / int8 round trips, incremental index sealing, lifecycle, cohort budget.
     add_executable(strix-paged-kv-pool-tests tests/paged_kv_pool_tests.cpp)
