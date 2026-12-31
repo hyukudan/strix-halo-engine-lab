@@ -54,9 +54,30 @@ def _split_blender_argv(argv: list[str]) -> list[str]:
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    stream = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
+    )
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _publish_report(path, report, status):
+    try:
+        _write_json_atomic(path, report)
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"cannot write report {path}: {exc}", file=sys.stderr)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as cleanup:
+            print(f"cannot remove stale report {path}: {cleanup}", file=sys.stderr)
+        return 2
+    return status
 
 
 @dataclass(kw_only=True)
@@ -205,7 +226,7 @@ def _scene_anchors(scene):
 
 
 def _evaluate(parts, job):
-    uv = {"allow_flipped_islands": True, **job.get("uv", {})}
+    uv = {"allow_flipped_islands": True, **job.get("uv", {}), "convention": "blender"}
     report = checks.evaluate_asset(parts, {**job, "uv": uv}, frame="blender_z_up")
     metrics = report["metrics"]
     outcomes = report["checks_run"]
@@ -259,10 +280,14 @@ def _evaluate(parts, job):
         record(f"view/{ref['id']}", False)
         outcomes["silhouettes_landmarks"] = "unavailable"
 
-    pairs = spec.get("key_pairs", [])
+    pairs = sorted(set(map(tuple, spec.get("key_pairs", []))))
     for a, b in pairs:
-        record(f"keys/{a}/{b}", a != b and {a, b} <= keys)
-    values = sorted(set(spec.get("sample_values", [])) | {0.25, 0.5, 0.75, 1.0})
+        record(f"keys/{a}/{b}", False)
+    # evaluate_asset already samples each single key at the requested values and 1.
+    shared = {1.0, *spec.get("sample_values", [])}
+    interior = {0.25, 0.5, 0.75}
+    extra_values = sorted(interior - shared)
+    pair_values = sorted((interior | shared) - {0.0})
     for p in parts:
         detail = metrics["parts"][f"{p.region}/{p.name}"]
         record(f"mesh/{p.name}", detail["triangles"] > detail["degenerate"]["degenerate_count"])
@@ -284,14 +309,12 @@ def _evaluate(parts, job):
                     )
                 )
         groups = [(key,) for key in p.morphs]
-        groups.extend((a, b) for a, b in pairs if a in p.morphs and b in p.morphs)
+        groups.extend((a, b) for a, b in pairs if a != b and a in p.morphs and b in p.morphs)
         for group in groups:
             delta = p.morphs[group[0]]
             if len(group) == 2:
                 delta = delta + p.morphs[group[1]]
-            for value in values:
-                if value == 0 or (value == 1 and len(group) == 1):
-                    continue  # already evaluated by the shared checks
+            for value in (pair_values if len(group) == 2 else extra_values):
                 _, failures = checks.check_degenerate_tris(
                     p,
                     p.vertices + value * delta,
@@ -301,6 +324,8 @@ def _evaluate(parts, job):
                     value,
                 )
                 violations.extend(failures)
+            if len(group) == 2:
+                record(f"keys/{group[0]}/{group[1]}", True)
 
     violations.sort(key=lambda v: (v["code"], v["region"], str(v["morph"]), str(v["value"]), v["msg"]))
     report["complete"] = report["complete"] and all(s == "ok" for s in outcomes.values())
@@ -326,6 +351,14 @@ def main(argv: list[str] | None = None) -> int:
     glb_path = Path(args.glb)
     job_path = Path(args.job)
     out_path = Path(args.out)
+
+    try:
+        for source in (glb_path, job_path):
+            if out_path.resolve() == source.resolve() or (out_path.exists() and out_path.samefile(source)):
+                raise ValueError(f"report aliases input {source}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"invalid output path: {exc}", file=sys.stderr)
+        return 2
 
     try:
         job = job_validation._read(job_path, job_validation.MAX_FRAME)
@@ -372,8 +405,7 @@ def _check_snapshot(snapshot, job, out_path, pf):
             ],
             "summary": {"violation_count": len(pf["errors"]), "preflight_ok": False},
         }
-        _write_json_atomic(out_path, report)
-        return 1
+        return _publish_report(out_path, report, 1)
 
     # 2. Import GLB into fresh empty Blender scene
     try:
@@ -400,11 +432,8 @@ def _check_snapshot(snapshot, job, out_path, pf):
 
     report["preflight"] = pf
     report["summary"]["preflight_ok"] = True
-    _write_json_atomic(out_path, report)
-
-    if not report["complete"]:
-        return 2
-    return 0 if report["summary"]["violation_count"] == 0 else 1
+    status = int(bool(report["summary"]["violation_count"])) if report["complete"] else 2
+    return _publish_report(out_path, report, status)
 
 
 if __name__ == "__main__":

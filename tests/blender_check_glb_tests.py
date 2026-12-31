@@ -65,10 +65,12 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["parts"]["jaw/jaw"]["pivot_m"], [3, 4, 5])
         self.assertNotIn("uv_flipped", report["summary"]["violation_codes"])
         strict = cli._evaluate([part], {"uv": {"allow_flipped_islands": False}})
-        self.assertIn("uv_flipped", strict["summary"]["violation_codes"])
+        self.assertNotIn("uv_flipped", strict["summary"]["violation_codes"])
 
     def test_uv_once_and_zero_area(self):
         np.testing.assert_array_equal(self.extract().uvs, [[[0, 0], [1, 0], [0, 1]]])
+        strict = cli._evaluate([self.extract()], {"uv": {"allow_flipped_islands": False}})
+        self.assertIn("uv_flipped", strict["summary"]["violation_codes"])
         self.layer.data[2].uv = (0, 0)
         self.assertIn("uv_zero_area", cli._evaluate([self.extract()], {})["summary"]["violation_codes"])
 
@@ -150,12 +152,30 @@ class ShellTests(unittest.TestCase):
         a.morphs["open"] = np.zeros_like(a.vertices)
         self.assertTrue(cli._evaluate([a, b], job)["complete"])
 
+    def test_single_collapse_once_with_or_without_requested_midpoint(self):
+        part = self.extract()
+        part.morphs["a"] = -2 * part.vertices
+        for values in ([], [0, 0.5, 0.5, 1]):
+            report = cli._evaluate([part], {"morphs": {"sample_values": values}})
+            rows = [v for v in report["violations"] if v["morph"] == "a" and v["value"] == 0.5]
+            self.assertEqual(len(rows), 1, rows)
+
+    def test_disjoint_keys_unresolved(self):
+        a, b = self.extract(), self.extract()
+        b.name = b.region = "other"
+        a.morphs["a"] = np.zeros_like(a.vertices)
+        b.morphs["b"] = np.zeros_like(b.vertices)
+        report = cli._evaluate([a, b], {"morphs": {"key_pairs": [["a", "b"]]}})
+        self.assertEqual(report["checks_run"]["keys/a/b"], "unresolved")
+        self.assertFalse(report["complete"])
+
     def test_paired_interior_collapse(self):
         part = self.extract()
         delta = np.zeros_like(part.vertices)
         delta[1] = -part.vertices[1]
         part.morphs = {"a": delta, "b": delta}
-        report = cli._evaluate([part], {"morphs": {"key_pairs": [["a", "b"]]}})
+        report = cli._evaluate([part], {"morphs": {"key_pairs": [["a", "b"]], "sample_values": [0.5]}})
+        self.assertEqual(report["checks_run"]["keys/a/b"], "ok")
         self.assertIn(("a+b", 0.5), [(v["morph"], v["value"]) for v in report["violations"]])
 
     def test_cancelled(self):
@@ -181,6 +201,45 @@ class DirectAdmission(unittest.TestCase):
         _make_minimal_glb(self.asset)
         self.argv = ["cli", "--glb", str(self.asset), "--job", str(self.job),
                      "--out", str(self.job.parent / "report.json")]
+
+    def test_output_cannot_replace_inputs(self):
+        self.job.write_text(json.dumps(self.spec))
+        alias = self.asset.parent / "alias"
+        alias.hardlink_to(self.asset)
+        for path in (self.asset, self.job, alias):
+            original = path.read_bytes()
+            with patch.object(cli.preflight, "snapshot_file") as snapshot:
+                self.assertEqual(cli.main([*self.argv[:-1], str(path)]), 2)
+                snapshot.assert_not_called()
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_random_sibling_preserves_predictable_tmp(self):
+        out = Path(self.argv[-1])
+        sentinel = out.with_suffix(".json.tmp")
+        sentinel.write_text("untouched")
+        cli._write_json_atomic(out, {"ok": True})
+        self.assertEqual(json.loads(out.read_text()), {"ok": True})
+        self.assertEqual(sentinel.read_text(), "untouched")
+
+    def test_failed_publication_clears_stale_report_and_temp(self):
+        out = Path(self.argv[-1])
+        bpy = Mock()
+        bpy.ops.import_scene.gltf.return_value = {"FINISHED"}
+        bpy.context.scene.objects = []
+        for ok in (False, True):
+            out.write_text("stale")
+            report = {"metrics": {}, "summary": {"violation_count": 1}, "complete": True}
+            with (
+                patch.dict(sys.modules, bpy=bpy),
+                patch.object(cli, "_extract_parts_from_blender"),
+                patch.object(cli, "_evaluate", return_value=report),
+                patch.object(Path, "replace", side_effect=OSError("write failed")) as replace,
+            ):
+                status = cli._check_snapshot(self.asset, {}, out, {"ok": ok, "errors": []})
+                replace.assert_called_once_with(out)
+            self.assertEqual(status, 2)
+            self.assertFalse(out.exists())
+            self.assertEqual(list(out.parent.glob("*.tmp")), [])
 
     def test_invalid_schema_or_digest_never_imports(self):
         bpy = mock.Mock()
