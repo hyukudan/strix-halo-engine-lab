@@ -48,6 +48,16 @@ enum class RecurrentStateCadence : std::uint8_t { row = 0, window = 1 };
     return type == RecurrentStateType::f16 ? "recurrent-state-f16-window-rne-v1" : "recurrent-state-bf16-window-rne-v1";
 }
 
+// Serial kernel IDs predate reduced-precision state, so FP32 has no marker.
+[[nodiscard]] constexpr const char* recurrent_state_kernel_marker(RecurrentStateType type,
+    RecurrentStateCadence cadence) noexcept {
+    if (type == RecurrentStateType::f32) return "";
+    const bool window = cadence == RecurrentStateCadence::window;
+    return type == RecurrentStateType::bf16
+        ? (window ? ".state-bf16-window-rne-v1" : ".state-bf16-rne-v1")
+        : (window ? ".state-f16-window-rne-v1" : ".state-f16-rne-v1");
+}
+
 // Bytes of `elements` state elements of `type` (sizing of buffers, snapshots and cache records).
 [[nodiscard]] constexpr std::uint64_t recurrent_state_bytes(std::uint64_t elements, RecurrentStateType type) noexcept {
     return elements * recurrent_state_element_bytes(type);

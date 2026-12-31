@@ -1821,6 +1821,43 @@ void known_window_trellis_profile_tests(const strix::ModelContract& model) {
     }
 }
 
+void known_window_recurrent_state_tests() {
+    using Type = strix::RecurrentStateType;
+    using Cadence = strix::RecurrentStateCadence;
+    auto model = strix::ModelContract::qwen4_35b_a3b();
+    model.recurrent_state = Type::bf16;
+    for (const auto cadence : {Cadence::row, Cadence::window}) {
+        model.recurrent_state_cadence = cadence;
+        const auto fixture = make_known_fixture(model, 0U);
+        const auto marker = cadence == Cadence::row ? ".scalar.state-bf16-rne-v1.wave8-input-v1" :
+            ".scalar.state-bf16-window-rne-v1.wave8-input-v1";
+        expect(strix::KnownWindowGeometry::of(model).gdn_wave8_head().find(marker) != std::string::npos,
+            "BF16 window geometry preserves the serial rounding identity");
+        auto other = model;
+        other.recurrent_state_cadence = cadence == Cadence::row ? Cadence::window : Cadence::row;
+        auto fp32 = model;
+        fp32.recurrent_state = Type::f32;
+        fp32.recurrent_state_cadence = Cadence::row;
+        for (const bool deferred : {false, true}) {
+            strix::KnownWindowRequest request{false, true, true, 8U};
+            request.deferred_gdn = deferred;
+            const auto compile = [&](const strix::ModelContract& contract) {
+                return strix::compile_known_prefix_window(contract, fixture.serial, fixture.manifest, fixture.access, request);
+            };
+            const auto plan = compile(model);
+            strix::validate_compiled_known_prefix_window(plan, fixture.serial);
+            expect(plan.gdn_rows_steps == (deferred ? 0U : model.gdn_layers) &&
+                plan.gdn_deferred_rows_steps == (deferred ? model.gdn_layers : 0U),
+                "matching BF16 cadence promotes every Qwen4 GDN layer");
+            for (const auto* mismatch : {&other, &fp32}) {
+                const auto rejected = compile(*mismatch);
+                expect(rejected.gdn_rows_steps == 0U && rejected.gdn_deferred_rows_steps == 0U,
+                    "different recurrent storage or rounding cadence excludes GDN promotion");
+            }
+        }
+    }
+}
+
 void expanded_moe_window_tests() {
     const auto model = strix::ModelContract::qwen4_35b_a3b();
     struct Case { std::uint32_t k; ExactExpertTypes experts; };
@@ -3028,6 +3065,7 @@ int main() {
     known_window_routed_union_runtime_tests(model);
     known_window_hyper_rows_tests(model);
     known_prefill_issue758_tests(model);
+    known_window_recurrent_state_tests();
     expanded_moe_window_tests();
     grouped_moe_prefill_budget_tests();
     known_window_qsa_tests(model);
