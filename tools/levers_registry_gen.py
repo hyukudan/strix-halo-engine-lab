@@ -288,6 +288,8 @@ SITE_TIERS = {
     "STRIX_HY4_CUDA_ENGRAM_SPEC_BATCH": "exact",
     # Opt-in bounded host grace wait (us) before choosing the 5-graph split path; same Engram data and kernels.
     "STRIX_HY4_CUDA_ENGRAM_HOST_WAIT_US": "exact",
+    # Opt-in THREAD_PRIORITY_HIGHEST on Windows (best-effort setpriority on POSIX) for the Hy4 async Engram worker thread.
+    "STRIX_HY4_CUDA_ENGRAM_RT_PRIORITY": "exact",
     # docs/models/hy4-flash/README.md: the served tensor pair's speculation switch in every tier; drafts change which
     # rows are verified, never an emitted id (0 = the plain tensor lane).
     "STRIX_HY4_TP_SERVE_SPEC": "operational",

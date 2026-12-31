@@ -57,6 +57,9 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/resource.h>
+#endif
 #endif
 
 namespace strix::hy4::cuda_backend {
@@ -532,6 +535,7 @@ struct Hy4CudaForward::Impl {
     bool engram_wait_stats = false;
     std::uint32_t engram_spec_batch = 2U;
     std::uint32_t engram_host_wait_us = 0U;
+    bool engram_rt_priority = false;
     std::uint64_t engram_whole_steps = 0U;
     std::uint64_t engram_whole_all_staged = 0U;
     std::uint64_t engram_whole_split_launches = 0U;
@@ -793,6 +797,7 @@ struct Hy4CudaForward::Impl {
         engram_spec_batch = ::strix::envcfg::number<std::uint32_t>("STRIX_HY4_CUDA_ENGRAM_SPEC_BATCH", 2U, 0U, 2U);
         engram_host_wait_us =
             ::strix::envcfg::number<std::uint32_t>("STRIX_HY4_CUDA_ENGRAM_HOST_WAIT_US", 0U, 0U, 5000U);
+        engram_rt_priority = ::strix::envcfg::flag("STRIX_HY4_CUDA_ENGRAM_RT_PRIORITY", false);
         short_mla_buckets = ::strix::envcfg::flag("STRIX_HY4_CUDA_SHORT_MLA_BUCKETS", false);
         const bool env_mma1_r2 = ::strix::envcfg::flag("STRIX_HY4_CUDA_MMA1_R2", true);
         mma1_r2_enabled = opts.q8_prefill_mma1 && env_mma1_r2;
@@ -965,11 +970,28 @@ struct Hy4CudaForward::Impl {
     }
 
     void start_engram_worker() {
-        async_engram.row_ids.resize(cfg.engram_heads());
-        async_engram.worker = std::thread([this] {
+        const std::size_t init_eheads = cfg.engram_heads();
+        const std::size_t max_job_rows = std::max<std::size_t>(max_rows, 1U);
+        async_engram.row_ids.resize(init_eheads);
+        async_engram.reqs_ord0.reserve(max_job_rows * init_eheads);
+        async_engram.reqs_rest.reserve(max_job_rows * std::size_t{active_engram_ordinals} * init_eheads);
+        async_engram.worker = std::thread([this, max_job_rows] {
+            if (engram_rt_priority) {
+#if defined(_WIN32)
+                if (!::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST)) {
+                    std::fprintf(stderr, "warning: SetThreadPriority(THREAD_PRIORITY_HIGHEST) failed (%lu)\n",
+                                 ::GetLastError());
+                }
+#elif defined(__unix__) || defined(__APPLE__)
+                if (::setpriority(PRIO_PROCESS, 0, -5) != 0) {
+                    std::fprintf(stderr, "warning: setpriority(-5) failed (errno=%d)\n", errno);
+                }
+#endif
+            }
             const cudaError_t worker_dev_err = cudaSetDevice(opts.loader.device_index);
             std::uint64_t seen_gen = 0ULL;
             AsyncEngram::Job local_job;
+            local_job.row_tails.reserve(max_job_rows);
             for (;;) {
                 std::chrono::steady_clock::time_point local_submit_ts{};
                 {
@@ -1057,7 +1079,10 @@ struct Hy4CudaForward::Impl {
                     for (std::uint32_t slot = 0U; slot < first_batch; ++slot) {
                         const std::uint32_t table_ord = active_engram_table_ords[slot];
                         async_engram.reqs_ord0.clear();
-                        async_engram.reqs_ord0.reserve(std::size_t{R} * eheads);
+                        const std::size_t need_ord0 = std::size_t{R} * eheads;
+                        if (async_engram.reqs_ord0.capacity() < need_ord0) {
+                            async_engram.reqs_ord0.reserve(need_ord0);
+                        }
                         for (std::uint32_t r = 0U; r < R; ++r) {
                             fill_row_reqs(r, table_ord, async_engram.reqs_ord0);
                         }
@@ -1079,7 +1104,10 @@ struct Hy4CudaForward::Impl {
                     if (first_batch < n_ord) {
                         const std::uint32_t rest_ords = n_ord - first_batch;
                         async_engram.reqs_rest.clear();
-                        async_engram.reqs_rest.reserve(std::size_t{rest_ords} * R * eheads);
+                        const std::size_t need_rest = std::size_t{rest_ords} * R * eheads;
+                        if (async_engram.reqs_rest.capacity() < need_rest) {
+                            async_engram.reqs_rest.reserve(need_rest);
+                        }
                         for (std::uint32_t r = 0U; r < R; ++r) {
                             for (std::uint32_t slot = first_batch; slot < n_ord; ++slot) {
                                 fill_row_reqs(r, active_engram_table_ords[slot], async_engram.reqs_rest);
