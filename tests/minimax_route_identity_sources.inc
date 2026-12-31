@@ -44,7 +44,7 @@
 // Refreshed CMakeLists.txt receipt after adding include directory to strix-host-lane-tests (byte_budget.hpp includes strix/env_flags.hpp); no MiniMax selector changed.
 {"CMakeLists.txt", 0x2657b6234ed76e80ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
-{"apps/minimax_rank_main.cpp", 0x047a9d7bf502ce2cULL},
+{"apps/minimax_rank_main.cpp", 0x4584ce6cc0db9ee4ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
 {"cmake/StrixCli.cmake", 0x1cbce6a22bb6729cULL},
 {"cmake/StrixModelFamilies.cmake", 0x6144d9a774782e57ULL},
