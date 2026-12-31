@@ -1524,6 +1524,7 @@ Removal candidates, not proven dead.
 | `STRIX_HIP_MOE_ROUTE_PLAN` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_HIP_MOE_ROUTE_TOPK` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_HIP_MOE_ROUTE_TOPK_UNGROUPED` | flag | off | unclassified | `docs/optimizations.md` |
+| `STRIX_HIP_MOE_SCATTER_REDUCE` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_HIP_MOE_SHORT_DEPTH` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_MOE_SHORT_LDS_PAD` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_MOE_SHORT_PERSIST` | number | site | unclassified | **UNDOCUMENTED** |

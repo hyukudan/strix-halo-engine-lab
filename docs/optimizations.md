@@ -1927,6 +1927,12 @@ formed by the consumer: the folded HC inject prologue (merge + shared add + HC i
 or, where no such fold runs, the combine (merge + shared add), so the routed rows are never written and read back
 (`include/strix/moe_routed_merge.hpp`). An observed or multi-reader routed step, a multi-pass step, the exact
 chain and unadmitted geometries keep the earlier step and record a `strix-decline/v1` line.
+
+`STRIX_HIP_MOE_SCATTER_REDUCE=1` opts the HIP wave-row gate/up and down launches into a 256-leaf
+scatter reduction where they use the virtual block tree. Restart with the switch unset or `=0` to restore
+the default. The schedule requests 12 lane exchanges instead of 40 and preserves ordered addition pairs.
+Native instruction counts, NaN payload identity and workload performance remain unverified.
+
 `STRIX_MOE_WAVE_AHEAD` (default on; exact) selects the shared loads-ahead trait for admitted Q4_K and Q5_1 wave rows
 in decode and grouped verification and for the Q5_1 slot-parallel raw dots of the A8 gate/up route (whole 256-feature
 chunks): a wave issues the packed codes, scales and activations of several chunks before the first FMA, then applies
