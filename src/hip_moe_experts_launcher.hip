@@ -760,11 +760,17 @@ __global__ void batched_routed_activation_kernel(
     routed_activation_element(slots + 2ULL * blockIdx.y * intermediate_size, index, intermediate_size);
 }
 
+template <bool InitializeStatus>
 __global__ void validate_routes_kernel(
     const std::uint32_t* routes, const float* weights,
     std::uint32_t count, std::uint32_t experts,
     std::uint32_t* status, std::uint32_t* graph_status, const std::uint32_t* halt) {
     if (mtp_stage_halted(halt)) return;
+    if constexpr (InitializeStatus) {
+        // Single CTA. Only the local word belongs to this launch, never the graph aggregate.
+        if (threadIdx.x == 0U) *status = 0U;
+        __syncthreads();
+    }
     for (std::uint32_t slot = threadIdx.x; slot < count; slot += blockDim.x) {
         if (moe_core::route_slot_status(routes[slot], weights[slot], experts) != 0U) {
             atomicOr(status, moe_core::invalid_route);
@@ -1580,26 +1586,33 @@ void launch_typed(
         throw std::invalid_argument("split experts require native BF16 wave rows with deferred status");
     }
 
-    check_hip(
-        hipMemsetAsync(
-            accumulation,
-            0,
-            static_cast<std::size_t>(config.hidden_size) * sizeof(float) + sizeof(std::uint32_t),
-            hip_execution_stream()),
-        "clear routed-expert FP32 accumulation and status");
-    if (!producer_status) {
-        STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel, dim3(1), dim3(kThreads), 0,
-            hip_execution_stream(), routes, weights, config.top_k,
-            config.expert_count, local_status, hip_graph_status(), nullptr);
-        check_hip(hipGetLastError(), "validate routed-expert routes");
-    }
-
     // moe-wave-rows: the per-slot sequence as three launches over all slots (gate+up, activation, ordered down);
     // the slot workspace follows the incumbent's [2I gate/up | H accumulation | status] block (wave_rows_slots_offset).
     const auto rot_lut = h256 ? RotLutRoutedBanks{} : rot_lut_routed_banks(config, tensors, temporary);
     const bool wave_rows = h256 || rot_lut || (config.wave_rows && !tensors.fused_gate_up &&
         moe_core::moe_wave_rows_triplet(tensors.gate.manifest->ggml_type, tensors.up.manifest->ggml_type,
             tensors.down.manifest->ggml_type));
+    // Wave down starts at +0 in registers (narrow initializes on slot zero), and
+    // H32 staging writes its own input. Invalid rows never commit. Other routes
+    // retain the full clear, including the additive per-slot fallback.
+    static const bool fold_enabled = envcfg::flag("STRIX_MOE_WAVE_LAUNCH_FOLD", false, EnvFlagMatch::exact);
+    const bool fold = fold_enabled && wave_rows && !rot_lut && !h256;
+    if (!fold) {
+        check_hip(hipMemsetAsync(accumulation, 0,
+            static_cast<std::size_t>(config.hidden_size) * sizeof(float) + sizeof(std::uint32_t),
+            hip_execution_stream()), "clear routed-expert FP32 accumulation and status");
+    }
+    if (!producer_status) {
+        const auto validate = [&]<bool InitializeStatus>() {
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(validate_routes_kernel<InitializeStatus>),
+                dim3(1), dim3(kThreads), 0, hip_execution_stream(), routes, weights, config.top_k,
+                config.expert_count, local_status, hip_graph_status(), nullptr);
+        };
+        if (fold) validate.template operator()<true>();
+        else validate.template operator()<false>();
+        check_hip(hipGetLastError(), "validate routed-expert routes");
+    }
+
     if (rot_lut) {
         auto* slots = reinterpret_cast<float*>(temporary.address +
             wave_rows_slots_offset(config.intermediate_size, config.hidden_size));
@@ -2477,7 +2490,7 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
             static_cast<std::size_t>(layout.accumulation_bytes + (producer_status ? 0U : sizeof(std::uint32_t))),
             hip_execution_stream()), "clear Q4K A8 runtime accumulation/status");
         if (!producer_status) {
-            STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel,dim3(1),dim3(kThreads),0,hip_execution_stream(),
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(validate_routes_kernel<false>),dim3(1),dim3(kThreads),0,hip_execution_stream(),
                 routes,weights,config.top_k,config.expert_count,status,aggregate,nullptr);
             check_hip(hipGetLastError(),"Q4K A8 route/weight validation");
         }
@@ -3437,7 +3450,7 @@ namespace {
 void enqueue_preflight(const Request& request,const Bindings& b,hipStream_t stream) {
     validate(request,b);
     check_hip(hipPeekAtLastError(),"Q5_1 grouped-down pre-enqueue stale error");
-    STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel,dim3(1),dim3(kThreads),0,stream,
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(validate_routes_kernel<false>),dim3(1),dim3(kThreads),0,stream,
         reinterpret_cast<const std::uint32_t*>(b.routes.address),
         reinterpret_cast<const float*>(b.route_weights.address),request.shape.top_k,
         request.shape.experts,reinterpret_cast<std::uint32_t*>(b.status.address),nullptr,nullptr);
@@ -6183,7 +6196,7 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     for (std::uint32_t r = 0; r < rows; ++r) {
         auto* acc = serial_ws + 2U * I; auto* status = reinterpret_cast<std::uint32_t*>(acc + H);
         check_hip(hipMemsetAsync(acc, 0, H * 4U + 4U, nullptr), "self-test clear");
-        STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel, dim3(1), dim3(kThreads), 0, nullptr, droute + r * K, dweight + r * K, K, E, status,
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(validate_routes_kernel<false>), dim3(1), dim3(kThreads), 0, nullptr, droute + r * K, dweight + r * K, K, E, status,
             static_cast<std::uint32_t*>(nullptr), nullptr);
         for (std::uint32_t s = 0; s < K; ++s) {
             STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_projection_kernel<std::uint16_t, WeightKind::q4_k>), dim3(I), dim3(kThreads), 0, nullptr,
@@ -6322,7 +6335,7 @@ void mtp_routed_q8_stage(const HipMtpFfnGeometry& g,const std::uint16_t* input,c
     const auto stream=static_cast<hipStream_t>(raw_stream);const unsigned h=g.hidden,f=g.intermediate,e=g.experts,k=g.top_k;
     auto* accumulation=temp+2U*f;
     check_hip(hipMemsetAsync(accumulation,0,static_cast<std::size_t>(h)*4U,stream),"MTP routed clear local accumulation");
-    STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel,dim3(1),dim3(kThreads),0,stream,routes,rw,k,e,status,nullptr,halt);
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(validate_routes_kernel<false>),dim3(1),dim3(kThreads),0,stream,routes,rw,k,e,status,nullptr,halt);
     check_hip(hipGetLastError(),"MTP routed dynamic route validation");
     for(unsigned slot=0;slot<k;++slot){
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_projection_kernel<std::uint16_t,WeightKind::q8_0>),dim3(f),dim3(kThreads),0,stream,

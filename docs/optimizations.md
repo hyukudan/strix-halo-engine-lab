@@ -1949,6 +1949,11 @@ whole 256-feature chunks and no Dot2 or H32 staging qualify. Unset or `0` keeps 
 these formats. This schedule preserves the source accumulation order. Device bit identity, register use,
 spills and timing remain unverified.
 
+`STRIX_MOE_WAVE_LAUNCH_FOLD=1` skips one asynchronous clear per ordinary HIP wave-row decode layer.
+Down writes every valid output from a zero seed. The single validation block initializes local status
+before checking routes, or the launcher reuses validated producer status. Commit and status reporting
+are unchanged. Unset or `0` retains the clear. Device identity and timing are pending.
+
 The exact grouped routed experts (the full-T EXACT prompt step and the serial-chain window rows) run the tile trait
 of the grouped projection by default (`STRIX_MOE_EXACT_TILE`, `=0` restores the wave form). The exact dot keeps its
 256 leaves and fixed tree; the tree's depth-first leaf order is bitrev8 of the leaf index, so one thread walks a
