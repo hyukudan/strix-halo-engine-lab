@@ -948,6 +948,7 @@ Removal candidates, not proven dead.
 | `STRIX_ENGRAM_ASYNC_PREFETCH` | text | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_ENGRAM_CACHE_I8` | text | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ENGRAM_CACHE_MIB` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_ENGRAM_CACHE_SPEC_REJECTED` | text | on | exact | **UNDOCUMENTED** |
 | `STRIX_ENGRAM_PAYLOAD_CACHE_MIB` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_ENGRAM_SNAPSHOT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_ENGRAM_SNAPSHOT_LOAD` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1014,6 +1015,7 @@ Removal candidates, not proven dead.
 | `STRIX_F422_PF_AR_OVERLAP` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_PF_MISS_LOG` | text | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_F422_PF_MXF8` | text | off | unclassified | `README.md` |
+| `STRIX_F422_PF_PHASE_LOG` | text | off | operational | **UNDOCUMENTED** |
 | `STRIX_F422_PF_PROF` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_PLAN_IU4A4` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_PREFETCH_MISSES` | text | off | exact | **UNDOCUMENTED** |
@@ -1596,13 +1598,13 @@ Removal candidates, not proven dead.
 | `STRIX_HTTP_SLOT_TIMING` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HTTP_SPARE_SLOTS` | flag | on | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_HY4_CUDA_ENGRAM_HOST_WAIT_US` | number | site | exact | **UNDOCUMENTED** |
-| `STRIX_HY4_CUDA_ENGRAM_RT_PRIORITY` | flag | off | exact | **UNDOCUMENTED** |
+| `STRIX_HY4_CUDA_ENGRAM_RT_PRIORITY` | flag | off | exact | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_CUDA_ENGRAM_SPEC_BATCH` | number | site | exact | **UNDOCUMENTED** |
 | `STRIX_HY4_CUDA_ENGRAM_WAIT_STATS` | flag | off | operational | **UNDOCUMENTED** |
 | `STRIX_HY4_CUDA_FUSE_VB_A8` | text | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_CUDA_GRAPHS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_CUDA_HC_TILE2` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_HY4_CUDA_INLINE_ROUND` | flag | off | turbo | `docs/models/hy4-flash/README.md` |
+| `STRIX_HY4_CUDA_INLINE_ROUND` | flag | on | turbo | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_CUDA_MMA1_MIN_ROWS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_CUDA_MMA1_R2` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_CUDA_NVFP4_DENSE` | text | site | unclassified | `docs/optimizations.md` |

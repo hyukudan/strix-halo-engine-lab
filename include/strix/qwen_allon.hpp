@@ -37,7 +37,7 @@ inline constexpr std::array levers{
     Lever{"ple_panel_reuse", "STRIX_QPF2K_PLE_TILE", "1", false,
         "PLE operator exact on both nodes; engine gain not shown"},
     Lever{"hc_recompute", "STRIX_QPF2K_HC_RECOMPUTE_NORM", "1", false,
-        "HC normalized rows recomputed in consumers; OUT16 17.006 -> 14.991 ms per call; engine bytes pending"},
+        "Qwen4 HIP FAST and TURBO default on eligible FP16 HC inject+norm routes with OUT16 and projection bit 3. TURBO logits matched at 8K and 32K"},
     Lever{"hc_inverse_reuse", "STRIX_QPF2K_HC_OUT16_INVERSE_REUSE", "1", false,
         "needs hc_recompute; 1,327 host cases, native ISA/byte gates pending"},
     Lever{"moe_tiers", "STRIX_QPF2K_MOE_TIERS", "1", false,

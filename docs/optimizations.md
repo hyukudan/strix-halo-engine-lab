@@ -6588,7 +6588,7 @@ End to end, same binary with the route off and on: 8K prefill -2.3 %, 32K prefil
 
 OFF: `STRIX_QPF2K_HC_RECOMPUTE_NORM=0`; restart. `=1` also admits the route with the lane-chain output forms, which
 were not measured and therefore keep the image by default. Unsupported sites retain the image.
-Qwen4 defaults to recompute in HIP TURBO with inject+norm, FP16 WMMA operands, OUT16 and qpf2k projection bit 3.
+Qwen4 defaults to recompute in HIP FAST and TURBO with inject+norm, FP16 WMMA operands, OUT16 and qpf2k projection bit 3.
 Use `STRIX_QPF2K_HC_RECOMPUTE_NORM=0` to restore the normalized image or `=1` to request recompute explicitly on an
 eligible OUT16 route. The projection preserves the ascending WMMA K16 order and the
 epilogue rebuilds the two pinned multiplies from the BF16 stream and its RMS inverse. Page-aligned input pitches

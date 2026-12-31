@@ -3066,6 +3066,30 @@ class FlashFastCudaRunner {
     double prof_mh_sync_s_ = 0.0, prof_mh_bucket_s_ = 0.0;
     double prof_mh_h2d_s_ = 0.0, prof_mh_pf_s_ = 0.0;
     std::uint64_t prof_prefetch_calls_ = 0, prof_prefetch_units_ = 0;
+    bool pf_phase_log_enabled_ = false; // opt-in via STRIX_F422_PF_PHASE_LOG=1
+    bool pf_phase_active_ = false;
+    struct PfPhaseAccum {
+        unsigned chunk_idx = 0;
+        double scratch_ms = 0.0;
+        double emb_ms = 0.0;
+        double attn_ms = 0.0;
+        double dense_router_ms = 0.0;
+        double moe_route_ms = 0.0;
+        double ts_hold_wait_ms = 0.0;
+        double ts_rel_ms = 0.0;
+        double moe_gpu_ms = 0.0;
+        double hits_sync_ms = 0.0;
+        double moe_reduce_ms = 0.0;
+        std::uint64_t hits_only_layers = 0;
+        std::uint64_t miss_layers = 0;
+        std::uint64_t scratch_realloc = 0;
+        void reset_chunk() noexcept {
+            scratch_ms = emb_ms = attn_ms = dense_router_ms = moe_route_ms = 0.0;
+            ts_hold_wait_ms = ts_rel_ms = moe_gpu_ms = hits_sync_ms = moe_reduce_ms = 0.0;
+            hits_only_layers = miss_layers = scratch_realloc = 0;
+        }
+    };
+    PfPhaseAccum pf_phase_{};
     DevBuf<float> d_idx_scores_;
     DevBuf<unsigned> d_idx_ids_;
     DevBuf<float> d_arg_val_;
@@ -3837,7 +3861,10 @@ class FlashFastCudaRunner {
         }
         const auto th_end = std::chrono::steady_clock::now();
         prof_mh_pf_s_ += std::chrono::duration<double>(th_end - th_h2d).count();
-        prof_moe_host_s_ += std::chrono::duration<double>(th_end - th0).count();
+        const double mh_total_s = std::chrono::duration<double>(th_end - th0).count();
+        prof_moe_host_s_ += mh_total_s;
+        if (pf_phase_active_)
+            pf_phase_.moe_route_ms += mh_total_s * 1000.0;
     }
 
     // Hit-first execution: hold already-resident VRAM experts (records prompt heat and protects
@@ -3895,15 +3922,23 @@ class FlashFastCudaRunner {
             } else {
                 hits_held = (ts_bank_->hold(ts_slot, h_hits_, h_hits_.size()) == h_hits_.size());
             }
-            prof_ts_wait_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+            const double tw_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+            prof_ts_wait_s_ += tw_s;
+            if (pf_phase_active_)
+                pf_phase_.ts_hold_wait_ms += tw_s * 1000.0;
             const auto tg0 = std::chrono::steady_clock::now();
             for (unsigned eid : h_hits_)
                 launch_ts_expert(g, eid, w1_bytes, w2_bytes, T);
-            prof_moe_gpu_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+            const double tg_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+            prof_moe_gpu_s_ += tg_s;
+            if (pf_phase_active_)
+                pf_phase_.moe_gpu_ms += tg_s * 1000.0;
         }
 
         // Phase 2: Host/File misses (only wait for queued GDP/DSA/shared_expert + hits if any miss exists).
         if (!h_misses_.empty()) {
+            if (pf_phase_active_)
+                ++pf_phase_.miss_layers;
             // If resident hits could not be held for capacity, sync stream_ so their kernels
             // finish before hold() can evict unheld slots of this layer.
             if (!h_hits_.empty() && !hits_held)
@@ -3938,10 +3973,16 @@ class FlashFastCudaRunner {
                     }
                     const auto tr0 = std::chrono::steady_clock::now();
                     ts_bank_->release();
-                    prof_ts_release_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count();
+                    const double rel0_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count();
+                    prof_ts_release_s_ += rel0_s;
+                    if (pf_phase_active_)
+                        pf_phase_.ts_rel_ms += rel0_s * 1000.0;
                 }
                 hits_held = false;
-                prof_ts_wait_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+                const double tw1_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+                prof_ts_wait_s_ += tw1_s;
+                if (pf_phase_active_)
+                    pf_phase_.ts_hold_wait_ms += tw1_s * 1000.0;
 
                 // Overlap NVMe reads for the NEXT exact miss group of THIS layer (or next layer's
                 // predicted hot set on the final group) with GPU dequant + cuBLAS GEMMs of this group.
@@ -3972,22 +4013,48 @@ class FlashFastCudaRunner {
                 for (std::size_t ui = 0; ui < taken; ++ui)
                     launch_ts_expert(g, h_misses_[pos + ui], w1_bytes, w2_bytes, T);
                 gpu::check(cudaStreamSynchronize(stream_));
-                prof_moe_gpu_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+                const double tg1_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+                prof_moe_gpu_s_ += tg1_s;
+                if (pf_phase_active_)
+                    pf_phase_.moe_gpu_ms += tg1_s * 1000.0;
                 const auto tr1 = std::chrono::steady_clock::now();
                 ts_bank_->release();
-                prof_ts_release_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tr1).count();
+                const double rel1_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr1).count();
+                prof_ts_release_s_ += rel1_s;
+                if (pf_phase_active_)
+                    pf_phase_.ts_rel_ms += rel1_s * 1000.0;
                 pos += taken;
             }
         } else if (hits_held) {
+            const auto ths0 = std::chrono::steady_clock::now();
             gpu::check(cudaStreamSynchronize(stream_));
+            const double hs_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ths0).count();
+            prof_moe_gpu_s_ += hs_s;
+            if (pf_phase_active_) {
+                const double hs_ms = hs_s * 1000.0;
+                pf_phase_.hits_sync_ms += hs_ms;
+                pf_phase_.moe_gpu_ms += hs_ms;
+                ++pf_phase_.hits_only_layers;
+            }
             const auto tr2 = std::chrono::steady_clock::now();
             ts_bank_->release();
-            prof_ts_release_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tr2).count();
+            const double rel2_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr2).count();
+            prof_ts_release_s_ += rel2_s;
+            if (pf_phase_active_)
+                pf_phase_.ts_rel_ms += rel2_s * 1000.0;
         }
 
         const std::size_t n_mix = std::size_t(T) * kLatent;
-        reduce_routed_slots_batch_kernel<<<(n_mix + 255U) / 256U, 256, 0, stream_>>>(
-            d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale, T);
+        if (pf_phase_active_) {
+            const auto trd0 = std::chrono::steady_clock::now();
+            reduce_routed_slots_batch_kernel<<<(n_mix + 255U) / 256U, 256, 0, stream_>>>(
+                d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale, T);
+            pf_phase_.moe_reduce_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - trd0).count();
+        } else {
+            reduce_routed_slots_batch_kernel<<<(n_mix + 255U) / 256U, 256, 0, stream_>>>(
+                d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale, T);
+        }
     }
 
     template <bool Batched>
@@ -4413,7 +4480,17 @@ class FlashFastCudaRunner {
 
     void forward_rows(std::span<const unsigned> ids, bool save_snaps) {
         const unsigned T = unsigned(ids.size());
-        ensure_scratch(T);
+        if (pf_phase_active_) {
+            const bool will_realloc = (T > scratch_T_);
+            const auto ts0 = std::chrono::steady_clock::now();
+            ensure_scratch(T);
+            pf_phase_.scratch_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - ts0).count();
+            if (will_realloc)
+                pf_phase_.scratch_realloc = 1;
+        } else {
+            ensure_scratch(T);
+        }
         last_row_ = T > 0 ? (T - 1U) : 0U;
         const auto te0 = std::chrono::steady_clock::now();
         h_emb_bf16_.resize(std::size_t(T) * kD);
@@ -4454,7 +4531,10 @@ class FlashFastCudaRunner {
         d_emb_bf16_.upload(h_emb_bf16_.data(), std::size_t(T) * kD, stream_);
         init_lanes_bf16_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
             d_emb_bf16_.ptr, d_lanes_.ptr, kD, T);
-        prof_emb_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count();
+        const double emb_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count();
+        prof_emb_s_ += emb_s;
+        if (pf_phase_active_)
+            pf_phase_.emb_ms += emb_s * 1000.0;
 
 #ifdef STRIX_ROW_TIERSTREAM
         struct TsPassGuard {
@@ -4519,7 +4599,10 @@ class FlashFastCudaRunner {
                     linear_proj(L.moe->gate, d_shortcut_.ptr, d_logits_.ptr, T);
                     route_batch_kernel<<<T, 32, 0, stream_>>>(
                         d_logits_.ptr, L.moe->router_biases.ptr, d_route_ids_.ptr, d_wts_.ptr, T);
-                    prof_moe_proj_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+                    const double tp0_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+                    prof_moe_proj_s_ += tp0_s;
+                    if (pf_phase_active_)
+                        pf_phase_.dense_router_ms += tp0_s * 1000.0;
                     if (ts_1pass_open_) {
                         record_ts_routes(ts_slot, T, ids.data(), false);
                         ts_bank_->export_layer(
@@ -4535,10 +4618,16 @@ class FlashFastCudaRunner {
                     const auto ta0 = std::chrono::steady_clock::now();
                     if (L.kind == 'M') {
                         run_gdp(*L.gdp, T, save_snaps);
-                        prof_gdp_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta0).count();
+                        const double ta_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ta0).count();
+                        prof_gdp_s_ += ta_s;
+                        if (pf_phase_active_)
+                            pf_phase_.attn_ms += ta_s * 1000.0;
                     } else {
                         run_dsa(*L.dsa, T);
-                        prof_dsa_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta0).count();
+                        const double ta_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ta0).count();
+                        prof_dsa_s_ += ta_s;
+                        if (pf_phase_active_)
+                            pf_phase_.attn_ms += ta_s * 1000.0;
                     }
                     wide_write_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
                         d_lanes_.ptr, d_y_.ptr, L.attn_write, kD, T);
@@ -4549,7 +4638,10 @@ class FlashFastCudaRunner {
                     const auto tsh0 = std::chrono::steady_clock::now();
                     linear_proj(L.moe->shared_w1, d_x_.ptr, d_sh_h_.ptr, T, kClamp);
                     linear_proj(L.moe->shared_w2, d_sh_h_.ptr, d_sh_out_.ptr, T);
-                    prof_moe_proj_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsh0).count();
+                    const double tsh_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tsh0).count();
+                    prof_moe_proj_s_ += tsh_s;
+                    if (pf_phase_active_)
+                        pf_phase_.dense_router_ms += tsh_s * 1000.0;
 
                     if (ts_1pass_open_) {
                         ts_bank_->wait_layer(ts_slot, stream_);
@@ -4566,7 +4658,10 @@ class FlashFastCudaRunner {
                     linear_proj(L.moe->up_proj, d_up_norm_.ptr, d_y_.ptr, T);
                     const std::size_t n_out = std::size_t(T) * kD;
                     add_inplace_kernel<<<(n_out + 255U) / 256U, 256, 0, stream_>>>(d_y_.ptr, d_sh_out_.ptr, n_out);
-                    prof_moe_proj_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp1).count();
+                    const double tp1_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp1).count();
+                    prof_moe_proj_s_ += tp1_s;
+                    if (pf_phase_active_)
+                        pf_phase_.dense_router_ms += tp1_s * 1000.0;
                     wide_write_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
                         d_lanes_.ptr, d_y_.ptr, L.ffn_write, kD, T);
 #endif
@@ -4598,7 +4693,10 @@ class FlashFastCudaRunner {
                 do_norm(d_x_.ptr, d_x_.ptr, L.attn_norm, nullptr, kD, T, 1e-5f);
                 const auto tg0 = std::chrono::steady_clock::now();
                 run_gdp(*L.gdp, T, save_snaps);
-                prof_gdp_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+                const double tg_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+                prof_gdp_s_ += tg_s;
+                if (pf_phase_active_)
+                    pf_phase_.attn_ms += tg_s * 1000.0;
                 wide_write_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
                     d_lanes_.ptr, d_y_.ptr, L.attn_write, kD, T);
             } else {
@@ -4610,7 +4708,10 @@ class FlashFastCudaRunner {
                 linear_proj(L.dense_ffn->w2, d_ffn_h_.ptr, d_y_.ptr, T);
                 wide_write_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
                     d_lanes_.ptr, d_y_.ptr, L.ffn_write, kD, T);
-                prof_ffn_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count();
+                const double tf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count();
+                prof_ffn_s_ += tf_s;
+                if (pf_phase_active_)
+                    pf_phase_.dense_router_ms += tf_s * 1000.0;
             }
         }
         wide_read_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
@@ -4660,6 +4761,7 @@ class FlashFastCudaRunner {
         ts_weighted_hold_enabled_ = strix::envcfg::strict_flag("STRIX_F422_WEIGHTED_HOLD", false);
 #endif
         cuda_graphs_enabled_ = strix::envcfg::strict_flag("STRIX_F422_CUDA_GRAPHS", true);
+        pf_phase_log_enabled_ = strix::envcfg::strict_flag("STRIX_F422_PF_PHASE_LOG", false);
         emb_tensor_ = &w_.require("tok_embeddings.weight", {kVocab, kD}, "BF16");
         if (emb_tensor_->payload.source) {
             const auto ms = emb_tensor_->payload.source->map(emb_tensor_->payload.range, emb_map_);
@@ -5050,7 +5152,43 @@ class FlashFastCudaRunner {
     }
 
     void forward_prefill_chunk(std::span<const unsigned> ids) {
+        if (!pf_phase_log_enabled_) {
+            forward_rows(ids, false);
+            return;
+        }
+        pf_phase_.reset_chunk();
+        pf_phase_active_ = true;
+        const auto tc0 = std::chrono::steady_clock::now();
+        struct PhaseGuard {
+            bool &active;
+            ~PhaseGuard() { active = false; }
+        } guard{pf_phase_active_};
         forward_rows(ids, false);
+        const double total_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tc0).count();
+        const double summed_ms = pf_phase_.scratch_ms + pf_phase_.emb_ms + pf_phase_.attn_ms +
+                                 pf_phase_.dense_router_ms + pf_phase_.moe_route_ms +
+                                 pf_phase_.ts_hold_wait_ms + pf_phase_.ts_rel_ms +
+                                 pf_phase_.moe_gpu_ms + pf_phase_.moe_reduce_ms;
+        const double other_ms = total_ms - summed_ms;
+        std::cerr << "[pf_phase] chunk=" << pf_phase_.chunk_idx++
+                  << " T=" << ids.size()
+                  << " scratch_realloc=" << pf_phase_.scratch_realloc
+                  << " scratch=" << pf_phase_.scratch_ms
+                  << " emb=" << pf_phase_.emb_ms
+                  << " attn=" << pf_phase_.attn_ms
+                  << " dense_router=" << pf_phase_.dense_router_ms
+                  << " moe_route=" << pf_phase_.moe_route_ms
+                  << " ts_hold_wait=" << pf_phase_.ts_hold_wait_ms
+                  << " ts_rel=" << pf_phase_.ts_rel_ms
+                  << " moe_gpu=" << pf_phase_.moe_gpu_ms
+                  << " (hits_sync=" << pf_phase_.hits_sync_ms
+                  << " hits_only_layers=" << pf_phase_.hits_only_layers
+                  << " miss_layers=" << pf_phase_.miss_layers
+                  << ") moe_reduce=" << pf_phase_.moe_reduce_ms
+                  << " other=" << other_ms
+                  << " total_chunk_ms=" << total_ms
+                  << "\n";
     }
 
     bool cuda_graphs_enabled() const { return cuda_graphs_enabled_; }

@@ -806,7 +806,7 @@ struct Hy4CudaForward::Impl {
         fused_hc_expand_enabled = ::strix::envcfg::flag("STRIX_HY4_FUSED_HC_EXPAND", true);
         q8_split_pack_enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_Q8_SPLIT_PACK", true);
         q8_split_multi_enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_Q8_SPLIT_MULTI", true);
-        inline_round = ::strix::envcfg::flag("STRIX_HY4_CUDA_INLINE_ROUND", false);
+        inline_round = ::strix::envcfg::flag("STRIX_HY4_CUDA_INLINE_ROUND", true);
         fuse_vb_a8 = ::strix::envcfg::strict_flag("STRIX_HY4_CUDA_FUSE_VB_A8", false);
         a8_producer_fusion_enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_A8_PRODUCER_FUSE", true);
         // Promote BF16 MoE rawdots under FAST/TURBO tall-prefill IMMA (cos ~ 0.999993 vs F32 rawdots;
@@ -3109,7 +3109,7 @@ struct Hy4CudaForward::Impl {
                           q8a8::SigmoidGateA8 gated = {}) {
         if (nvfp4_decode && tw->nvfp4_data) {
             const auto w = compact_weight(tw, in_cols, out_rows);
-            if (inline_round && (round_bf16 || bias)) {
+            if (inline_round && R <= 8U && (round_bf16 || bias)) {
                 const cc::Nvfp4Job job{w, y, nullptr};
                 check_cuda(cc::nvfp4_dense_rows_round(&job, 1, x, R, bias, stream), "Hy4 NVFP4 round bias");
                 return false;
@@ -3207,7 +3207,7 @@ struct Hy4CudaForward::Impl {
                     jobs[n++] = {compact_weight(tws[i], in_cols, outs[i]), ys[i], nullptr};
             }
             if (n) {
-                const bool fuse_round = inline_round && round_bf16;
+                const bool fuse_round = inline_round && R <= 8U && round_bf16;
                 check_cuda(fuse_round ? cc::nvfp4_dense_rows_round(jobs, n, x, R, nullptr, stream)
                                       : cc::nvfp4_dense_rows_multi(jobs, n, x, R, stream), "Hy4 NVFP4 multi");
                 for (std::uint32_t i = 0; i < count; ++i) {

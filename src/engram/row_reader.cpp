@@ -162,7 +162,7 @@ struct RowReader::PayloadCache {
         std::uint64_t offset = 0;
         std::uint16_t hits = 0;        // saturating hit counter [0, 65535] inside former 7-byte padding
         std::uint8_t referenced = 0;   // CLOCK second-chance bit (0 or 1)
-        std::uint8_t reserved = 0;
+        std::uint8_t spec_only = 0;    // 1 iff inserted only from a rejected speculative draft (evict first)
     };
     static_assert(sizeof(Entry) == 16U);
     static constexpr std::size_t kMaxCapacity = std::size_t{1} << 29U;  // up to 536M entries (~64+ GiB)
@@ -172,6 +172,7 @@ struct RowReader::PayloadCache {
     std::unique_ptr<std::uint8_t[]> payload;  // [slot][row_bytes]
     std::vector<std::uint32_t> index;  // slot + 1; zero = empty
     std::size_t used = 0, hand = 0;
+    std::size_t spec_only_count = 0;
     std::uint64_t evictions = 0;
 
     // Reusable per-batch flat open-addressed dedupe table & scratch buffers (serialized by RowReader::read_mutex_).
@@ -260,14 +261,23 @@ struct RowReader::PayloadCache {
         offset ^= offset >> 31U;
         return static_cast<std::size_t>(offset) & (index.size() - 1U);
     }
-    bool get(std::uint64_t offset, std::uint8_t* out) {
+    bool get(std::uint64_t offset, std::uint8_t* out, bool speculative = false) {
         if (entries.empty()) return false;
         std::size_t p = bucket(offset);
         while (index[p] != 0U) {
             auto& e = entries[index[p] - 1U];
             if (e.offset == offset) {
-                e.referenced = 1U;
-                e.hits = static_cast<std::uint16_t>(e.hits + static_cast<std::uint16_t>(e.hits < 0xFFFFU));
+                if (speculative && e.spec_only != 0U) {
+                    // Do not promote hits/referenced or clear spec_only on a speculative hit:
+                    // a row drafted and rejected repeatedly must stay score == 0 and snapshot-excluded.
+                } else {
+                    if (e.spec_only != 0U) {
+                        e.spec_only = 0U;
+                        --spec_only_count;
+                    }
+                    e.referenced = 1U;
+                    e.hits = static_cast<std::uint16_t>(e.hits + static_cast<std::uint16_t>(e.hits < 0xFFFFU));
+                }
                 std::memcpy(out, bytes(index[p] - 1U), row_bytes);
                 return true;
             }
@@ -301,6 +311,10 @@ struct RowReader::PayloadCache {
             const std::size_t existing_slot = index[probe] - 1U;
             auto& existing = entries[existing_slot];
             if (existing.offset == offset) {
+                if (existing.spec_only != 0U) {
+                    existing.spec_only = 0U;
+                    --spec_only_count;
+                }
                 existing.referenced = 1U;
                 existing.hits =
                     static_cast<std::uint16_t>(existing.hits + static_cast<std::uint16_t>(existing.hits < 0xFFFFU));
@@ -311,15 +325,31 @@ struct RowReader::PayloadCache {
         std::size_t slot = used;
         if (used < entries.size()) ++used;
         else {
-            while (entries[hand].referenced != 0U) {
-                entries[hand].referenced = 0U;
-                if (entries[hand].hits > 1U) {
-                    entries[hand].hits = static_cast<std::uint16_t>((entries[hand].hits + 1U) >> 1U);
+            bool evicted_spec = false;
+            if (spec_only_count != 0U) {
+                const std::size_t n = entries.size();
+                for (std::size_t step = 0U; step < n; ++step) {
+                    const std::size_t cand = (hand + step) % n;
+                    if (entries[cand].spec_only != 0U) {
+                        slot = cand;
+                        hand = (cand + 1U) % n;
+                        --spec_only_count;
+                        evicted_spec = true;
+                        break;
+                    }
                 }
+            }
+            if (!evicted_spec) {
+                while (entries[hand].referenced != 0U) {
+                    entries[hand].referenced = 0U;
+                    if (entries[hand].hits > 1U) {
+                        entries[hand].hits = static_cast<std::uint16_t>((entries[hand].hits + 1U) >> 1U);
+                    }
+                    hand = (hand + 1U) % entries.size();
+                }
+                slot = hand;
                 hand = (hand + 1U) % entries.size();
             }
-            slot = hand;
-            hand = (hand + 1U) % entries.size();
             erase(entries[slot].offset);
             ++evictions;
         }
@@ -327,7 +357,7 @@ struct RowReader::PayloadCache {
         e.offset = offset;
         e.hits = initially_referenced ? 1U : 0U;
         e.referenced = initially_referenced ? 1U : 0U;
-        e.reserved = 0U;
+        e.spec_only = 0U;
         std::size_t p = bucket(offset);
         while (index[p] != 0U) p = (p + 1U) & mask;
         index[p] = static_cast<std::uint32_t>(slot + 1U);
@@ -344,10 +374,35 @@ struct RowReader::PayloadCache {
         }
         return inserted;
     }
+    // Insert a cold (hits = 0, referenced = 0) entry without ever evicting, and only while occupancy
+    // is strictly below 90% of capacity so rejected speculative drafts cannot displace committed rows.
+    // Never modifies hits/referenced of an existing entry (preserves snapshot hotness determinism).
+    bool put_if_headroom(std::uint64_t offset, const std::uint8_t* src) {
+        if (entries.empty()) return false;
+        const std::uint64_t cap = static_cast<std::uint64_t>(entries.size());
+        if (static_cast<std::uint64_t>(used) * 10ULL >= cap * 9ULL) return false;
+        const auto mask = index.size() - 1U;
+        std::size_t probe = bucket(offset);
+        while (index[probe] != 0U) {
+            if (entries[index[probe] - 1U].offset == offset) return false;
+            probe = (probe + 1U) & mask;
+        }
+        const std::size_t slot = used++;
+        auto& e = entries[slot];
+        e.offset = offset;
+        e.hits = 0U;
+        e.referenced = 0U;
+        e.spec_only = 1U;
+        ++spec_only_count;
+        index[probe] = static_cast<std::uint32_t>(slot + 1U);
+        std::memcpy(bytes(slot), src, row_bytes);
+        return true;
+    }
     void clear() noexcept {
         std::fill(index.begin(), index.end(), 0U);
         used = 0U;
         hand = 0U;
+        spec_only_count = 0U;
     }
 };
 
@@ -375,6 +430,7 @@ void RowReader::init(const std::filesystem::path* default_file, const ReaderOpti
     adaptive_direct_ = options.adaptive_direct;
     cache_i8_bf16_ = options.cache_i8_bf16;
     engram_stats_enabled_ = engram_stats_enabled();
+    cache_spec_rejected_ = cache_spec_rejected_enabled();
     disk_row_scale_ = options.disk_row_scale;
     if (options.snapshot.has_value()) {
         snapshot_opts_ = *options.snapshot;
@@ -608,7 +664,7 @@ RowReader::~RowReader() {
     }
     if (cache_) {
         const auto s = stats();
-        std::fprintf(stderr, "engram_payload_cache requests=%llu hits=%llu misses=%llu duplicates=%llu hit_bytes=%llu duplicate_bytes=%llu read_bytes=%llu output_bytes=%llu capacity=%llu entries=%llu storage_bytes=%llu evictions=%llu committed=%llu discarded_spec=%llu snap_loaded=%llu snap_saved=%llu\n",
+        std::fprintf(stderr, "engram_payload_cache requests=%llu hits=%llu misses=%llu duplicates=%llu hit_bytes=%llu duplicate_bytes=%llu read_bytes=%llu output_bytes=%llu capacity=%llu entries=%llu storage_bytes=%llu evictions=%llu committed=%llu discarded_spec=%llu snap_loaded=%llu snap_saved=%llu spec_rejected_inserts=%llu\n",
                      static_cast<unsigned long long>(s.requests), static_cast<unsigned long long>(s.payload_hits),
                      static_cast<unsigned long long>(s.payload_misses), static_cast<unsigned long long>(s.batch_duplicates),
                      static_cast<unsigned long long>(s.payload_hit_bytes), static_cast<unsigned long long>(s.duplicate_bytes),
@@ -616,7 +672,8 @@ RowReader::~RowReader() {
                      static_cast<unsigned long long>(s.cache_capacity), static_cast<unsigned long long>(s.cache_entries),
                      static_cast<unsigned long long>(s.cache_storage_bytes), static_cast<unsigned long long>(s.cache_evictions),
                      static_cast<unsigned long long>(s.committed_inserts), static_cast<unsigned long long>(s.discarded_spec_misses),
-                     static_cast<unsigned long long>(s.snapshot_loaded_entries), static_cast<unsigned long long>(s.snapshot_saved_entries));
+                     static_cast<unsigned long long>(s.snapshot_loaded_entries), static_cast<unsigned long long>(s.snapshot_saved_entries),
+                     static_cast<unsigned long long>(s.spec_rejected_inserts));
     }
     ring_.reset();
     files_.clear();
@@ -803,7 +860,7 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
             const auto [first_idx, unique] = cache_->dedupe_insert(key, i);
             canonical[i] = first_idx;
             if (!unique) { ++duplicates; continue; }
-            if (cache_->get(key, out.data() + i * output_row_bytes_)) ++hits;
+            if (cache_->get(key, out.data() + i * output_row_bytes_, speculative)) ++hits;
             else { misses.push_back(r); miss_keys.push_back(key); destinations.push_back(i); }
         }
         todo = std::span<const RowRequest>(misses);
@@ -1074,6 +1131,9 @@ void RowReader::commit_speculative(std::uint32_t kept_tokens, std::uint32_t hot_
             const bool hot = m.column_index < hot_prefix_cols;
             if (cache_->put(m.key, staged_payload_.data() + m.payload_offset, hot)) ++stats_.committed_inserts;
         } else {
+            if (cache_spec_rejected_ && cache_->put_if_headroom(m.key, staged_payload_.data() + m.payload_offset)) {
+                ++stats_.spec_rejected_inserts;
+            }
             ++stats_.discarded_spec_misses;
         }
     }
@@ -1095,6 +1155,9 @@ void RowReader::commit_speculative_mask(std::span<const std::uint8_t> keep_token
             const bool hot = m.column_index < hot_prefix_cols;
             if (cache_->put(m.key, staged_payload_.data() + m.payload_offset, hot)) ++stats_.committed_inserts;
         } else {
+            if (cache_spec_rejected_ && cache_->put_if_headroom(m.key, staged_payload_.data() + m.payload_offset)) {
+                ++stats_.spec_rejected_inserts;
+            }
             ++stats_.discarded_spec_misses;
         }
     }
@@ -1105,6 +1168,13 @@ void RowReader::commit_speculative_mask(std::span<const std::uint8_t> keep_token
 
 void RowReader::discard_speculative() {
     std::lock_guard<std::mutex> caller(read_mutex_);
+    if (cache_ && cache_spec_rejected_) {
+        for (const auto& m : staged_misses_) {
+            if (cache_->put_if_headroom(m.key, staged_payload_.data() + m.payload_offset)) {
+                ++stats_.spec_rejected_inserts;
+            }
+        }
+    }
     stats_.discarded_spec_misses += staged_misses_.size();
     staged_misses_.clear();
     staged_payload_.clear();
@@ -1240,11 +1310,12 @@ SnapshotLoadResult RowReader::load_snapshot_unlocked(const std::filesystem::path
                 e.offset = cache_key;
                 e.referenced = 1U;
                 e.hits = std::max<std::uint16_t>(1U, static_cast<std::uint16_t>(heat >> 1U));
-                e.reserved = 0U;
+                e.spec_only = 0U;
                 cache->index[p] = static_cast<std::uint32_t>(i + 1U);
             }
             cache->used = packed_keys.size();
             cache->hand = 0U;
+            cache->spec_only_count = 0U;
             return cache->payload.get();
         };
 
@@ -1421,6 +1492,10 @@ bool async_prefetch_enabled() {
 
 bool engram_stats_enabled() {
     return ::strix::envcfg::strict_flag("STRIX_ENGRAM_STATS", false);
+}
+
+bool cache_spec_rejected_enabled() {
+    return ::strix::envcfg::strict_flag("STRIX_ENGRAM_CACHE_SPEC_REJECTED", true);
 }
 
 bool should_use_buffered_read(const AdaptiveDirectPolicy& policy,

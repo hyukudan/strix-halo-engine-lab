@@ -47,6 +47,7 @@ struct ReaderStats {
     std::uint64_t cache_capacity = 0, cache_entries = 0, cache_storage_bytes = 0, cache_evictions = 0;
     // Commit-gated speculative cache telemetry: rows admitted vs rejected/discarded drafts vs currently staged.
     std::uint64_t committed_inserts = 0, discarded_spec_misses = 0, staged_spec_misses = 0;
+    std::uint64_t spec_rejected_inserts = 0;
     // Persistent hot-set snapshot telemetry (STRXEHS1).
     std::uint64_t snapshot_loaded_entries = 0, snapshot_saved_entries = 0;
     // Adaptive O_DIRECT vs buffered-read policy batch routing telemetry.
@@ -148,6 +149,10 @@ struct PayloadCacheBudgetPolicy {
 // Opt-in RowReader hit/latency summary on destruction: STRIX_ENGRAM_STATS (default OFF).
 [[nodiscard]] bool engram_stats_enabled();
 
+// Opt-in admission of rejected speculative-draft rows into PayloadCache headroom (<90% occupancy,
+// zero evictions, score=0 so snapshot hotness is untouched): STRIX_ENGRAM_CACHE_SPEC_REJECTED (default ON; W13-316).
+[[nodiscard]] bool cache_spec_rejected_enabled();
+
 class RowReader {
 public:
     RowReader(const std::filesystem::path& file, std::vector<Table> tables, const ReaderOptions& options);
@@ -240,6 +245,7 @@ private:
     AdaptiveDirectPolicy adaptive_direct_{};
     bool cache_i8_bf16_ = false;
     bool engram_stats_enabled_ = false;
+    bool cache_spec_rejected_ = false;
     RowScale disk_row_scale_ = RowScale::none;
     SnapshotOptions snapshot_opts_{};
     unsigned thread_count_ = 0;

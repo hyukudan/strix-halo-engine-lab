@@ -176,7 +176,7 @@ this section for Qwen, `STRIX_QWEN_ALLON=fast` also the FAST rows. An explicit p
 |---|---|---|---|---|---|
 | qwen | prompt_group_by_load | `STRIX_PROMPT_BATCH_AUTO` | 1 | exact | serve scheduling; 8x1024 burst first-token p50 -21 %, tokens equal |
 | qwen | ple_panel_reuse | `STRIX_QPF2K_PLE_TILE` | 1 | exact | PLE operator exact on both nodes; engine gain not shown |
-| qwen | hc_recompute | `STRIX_QPF2K_HC_RECOMPUTE_NORM` | 1 | exact | HC normalized rows recomputed in consumers; OUT16 17.006 -> 14.991 ms per call; engine bytes pending |
+| qwen | hc_recompute | `STRIX_QPF2K_HC_RECOMPUTE_NORM` | 1 | exact | Qwen4 HIP FAST and TURBO default on eligible FP16 HC inject+norm routes with OUT16 and projection bit 3. TURBO logits matched at 8K and 32K |
 | qwen | hc_inverse_reuse | `STRIX_QPF2K_HC_OUT16_INVERSE_REUSE` | 1 | exact | needs hc_recompute; 1,327 host cases, native ISA/byte gates pending |
 | qwen | moe_tiers | `STRIX_QPF2K_MOE_TIERS` | 1 | exact | narrow routed MoE tier in a 3-CTA LDS budget; byte gate and timing pending |
 | qwen | moe_down_lds_epilogue | `STRIX_QPF2K_MOE_DOWN_LDS_EPI` | 1 | exact | down LDS-backed vector stores; byte gate and timing pending |

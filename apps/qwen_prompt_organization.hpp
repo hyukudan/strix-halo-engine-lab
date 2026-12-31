@@ -63,7 +63,7 @@ inline void bind_prompt_capability(HipLauncherCatalogConfig& catalog, const Opti
     catalog.product_tier_fast = !options.baseline && !options.product_profile.moe_expansion.active() &&
         (tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo);
     catalog.prefill_hc_recompute_default = !options.baseline &&
-        options.product_profile.profile == profile::Name::turbo &&
+        (tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo) &&
         (catalog.capability_prefill_f16 & kFastPrefillCapHcInjectNorm) != 0U;
 }
 

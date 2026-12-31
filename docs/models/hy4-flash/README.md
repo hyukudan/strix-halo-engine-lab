@@ -297,9 +297,18 @@ Sampled-request parity on the device pair and broader serving qualification rema
 
 ### CUDA NVFP4 rounding
 
-On CUDA, `STRIX_HY4_CUDA_INLINE_ROUND=1` folds the requested BF16 rounding into the final
-NVFP4 projection store for TURBO decode and verification (1–8 rows). Column bias precedes
-rounding. The default (`0`) keeps separate launches pending device parity checks.
+On CUDA, `STRIX_HY4_CUDA_INLINE_ROUND` (default `1`; set `0` to fall back to separate launches) folds the
+requested BF16 rounding into the final NVFP4 projection store for TURBO decode and verification (1–8 rows).
+Column bias precedes rounding. Promoted in `W13-311` on RTX PRO 6000 (exact 256/256 parity:
+`0138c19fc734` Code / `8f15e1e159d0` Edits): Code Plain `+2.33%`, Edits Plain `+2.35%`, Edits DFly2
+`213.395 -> 215.855 tok/s` (`+1.15%`), Code verify pass `13.93 -> 13.54 ms`.
+
+### CUDA Engram worker priority
+
+On CUDA, `STRIX_HY4_CUDA_ENGRAM_RT_PRIORITY` (default `1`; set `0` to leave default OS thread priority)
+raises the async Engram worker thread priority (with a non-fatal warning on failure). Promoted in
+`W13-312` on RTX PRO 6000 (exact 256/256 parity: `0138c19fc734` Code / `8f15e1e159d0` Edits):
+Plain `102.55 / 102.50 tok/s`, Edits DFly2 `216.10 tok/s` (`+0.07 tok/s`).
 
 ### Rot-lut pack (explicit draft)
 

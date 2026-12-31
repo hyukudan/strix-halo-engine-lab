@@ -427,6 +427,10 @@ SITE_TIERS = {
     "STRIX_F422_PREFETCH_MISSES": "exact",
     # Opt-in RowReader hit/latency summary printed in ~RowReader() (operational telemetry, default OFF).
     "STRIX_ENGRAM_STATS": "operational",
+    # Opt-in per-chunk prefill phase timing breakdown for NemoChonk Flash 422B (default OFF, zero overhead when OFF).
+    "STRIX_F422_PF_PHASE_LOG": "operational",
+    # Opt-in admission of rejected speculative-draft rows into PayloadCache headroom (<90% occupancy, zero evictions).
+    "STRIX_ENGRAM_CACHE_SPEC_REJECTED": "exact",
 }
 
 

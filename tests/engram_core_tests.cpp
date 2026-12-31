@@ -3652,6 +3652,219 @@ void test_adaptive_direct_io_policy() {
     }
 }
 
+void test_speculative_cache_rejected_opt_in() {
+    using strix::engram::ReaderOptions;
+    using strix::engram::RowReader;
+    using strix::engram::RowRequest;
+    using strix::engram::Table;
+    using strix::engram::cache_spec_rejected_enabled;
+
+    ScopedEnv guard("STRIX_ENGRAM_CACHE_SPEC_REJECTED");
+    set_test_env("STRIX_ENGRAM_CACHE_SPEC_REJECTED", nullptr);
+    expect(!cache_spec_rejected_enabled(), "STRIX_ENGRAM_CACHE_SPEC_REJECTED defaults to OFF");
+    set_test_env("STRIX_ENGRAM_CACHE_SPEC_REJECTED", "bogus");
+    expect(throws([&] { (void)cache_spec_rejected_enabled(); }),
+           "STRIX_ENGRAM_CACHE_SPEC_REJECTED rejects invalid boolean values");
+
+    const auto path = std::filesystem::temp_directory_path() / "strix_engram_keep_spec_test.bin";
+    constexpr std::size_t kRows = 64U;
+    constexpr std::size_t kRowBytes = 96U;
+    std::vector<std::uint8_t> bytes(kRows * kRowBytes);
+    for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<std::uint8_t>((i * 29U + 11U) & 0xFFU);
+    {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+
+    // 1. Headroom available: rejected drafts cached as cold (hits=0, referenced=0) without changing committed_inserts.
+    {
+        set_test_env("STRIX_ENGRAM_CACHE_SPEC_REJECTED", "1");
+        ReaderOptions opts{};
+        opts.row_bytes = static_cast<std::uint32_t>(kRowBytes);
+        opts.threads = 2U;
+        opts.direct_io = false;
+        opts.ring_io = false;
+        opts.payload_cache_bytes = 4096U;  // ample headroom for 20+ rows of 96 B
+        opts.async_prefetch = false;
+        RowReader reader(path, {Table{0U, kRows, {}}}, opts);
+
+        // Hot committed row.
+        std::vector<RowRequest> hot{{0U, 0U}, {0U, 1U}};
+        std::vector<std::uint8_t> out(hot.size() * kRowBytes);
+        reader.read(hot, out);
+        reader.read(hot, out);  // promote hits/referenced
+
+        // Reject all via commit_speculative(0).
+        std::vector<RowRequest> draft{{0U, 10U}, {0U, 11U}, {0U, 12U}, {0U, 13U}};
+        std::vector<std::uint8_t> dout(draft.size() * kRowBytes);
+        reader.read_speculative(draft, dout, 1U, 0U);
+        const auto before_c = reader.stats();
+        reader.commit_speculative(0U);
+        const auto after_c = reader.stats();
+        expect(after_c.committed_inserts == before_c.committed_inserts &&
+                   after_c.spec_rejected_inserts == before_c.spec_rejected_inserts + 4U &&
+                   after_c.discarded_spec_misses == before_c.discarded_spec_misses + 4U &&
+                   after_c.cache_evictions == 0U,
+               "keep-spec commit_speculative(0) preserves committed_inserts and counts spec_rejected_inserts");
+        reader.read(draft, dout);
+        expect(reader.stats().payload_hits == after_c.payload_hits + 4U,
+               "keep-spec commit_speculative(0) rows hit cache on next read");
+        for (std::size_t i = 0; i < draft.size(); ++i) {
+            expect(std::memcmp(dout.data() + i * kRowBytes, bytes.data() + draft[i].row * kRowBytes, kRowBytes) == 0,
+                   "keep-spec cached rejected row bytes match file exactly");
+        }
+
+        // Mask reject path.
+        std::vector<RowRequest> multi{{0U, 20U}, {0U, 21U}, {0U, 22U}, {0U, 23U}};
+        reader.read_speculative(multi, dout, 1U, 0U);
+        const std::array<std::uint8_t, 4> mask{0U, 1U, 0U, 0U};
+        const auto before_m = reader.stats();
+        reader.commit_speculative_mask(mask);
+        const auto after_m = reader.stats();
+        expect(after_m.committed_inserts == before_m.committed_inserts + 1U &&
+                   after_m.discarded_spec_misses == before_m.discarded_spec_misses + 3U,
+               "keep-spec commit_speculative_mask counts committed/discarded cleanly");
+        reader.read(multi, dout);
+        expect(reader.stats().payload_hits == after_m.payload_hits + 4U,
+               "keep-spec commit_speculative_mask keeps rejected rows warm");
+
+        // discard_speculative path.
+        std::vector<RowRequest> disc{{0U, 30U}, {0U, 31U}};
+        std::vector<std::uint8_t> disc_out(disc.size() * kRowBytes);
+        reader.read_speculative(disc, disc_out, 1U, 0U);
+        const auto before_d = reader.stats();
+        reader.discard_speculative();
+        const auto after_d = reader.stats();
+        expect(after_d.committed_inserts == before_d.committed_inserts &&
+                   after_d.discarded_spec_misses == before_d.discarded_spec_misses + 2U,
+               "keep-spec discard_speculative keeps committed/discarded accounting");
+        reader.read(disc, disc_out);
+        expect(reader.stats().payload_hits == after_d.payload_hits + 2U,
+               "keep-spec discard_speculative rows hit cache on next read");
+    }
+
+    // 2. Eviction priority: commit A,B -> reject up to 90% cap -> commit past cap evicts rejected, NOT A/B.
+    {
+        set_test_env("STRIX_ENGRAM_CACHE_SPEC_REJECTED", "1");
+        ReaderOptions opts{};
+        opts.row_bytes = static_cast<std::uint32_t>(kRowBytes);
+        opts.threads = 2U;
+        opts.direct_io = false;
+        opts.ring_io = false;
+        opts.payload_cache_bytes = 1280U;  // ~10 entries
+        opts.async_prefetch = false;
+        RowReader reader(path, {Table{0U, kRows, {}}}, opts);
+        const std::uint64_t cap = reader.stats().cache_capacity;
+        const std::uint64_t limit90 = (cap * 9ULL + 9ULL) / 10ULL;  // first count failing used*10 < cap*9
+        expect(cap >= 6U && limit90 >= 4U, "eviction-priority cache has usable capacity");
+
+        // Commit A, B (2 slots; promote hits/referenced).
+        std::vector<RowRequest> ab{{0U, 0U}, {0U, 1U}};
+        std::vector<std::uint8_t> about(ab.size() * kRowBytes);
+        reader.read(ab, about);
+        reader.read(ab, about);
+
+        // Reject (limit90 - 2) rows (fills right up to 90% ceiling).
+        const std::uint64_t rej_count = limit90 - 2ULL;
+        std::vector<RowRequest> rej;
+        for (std::uint64_t i = 0U; i < rej_count; ++i) rej.push_back({0U, 20U + i});
+        std::vector<std::uint8_t> rout(rej.size() * kRowBytes);
+        reader.read_speculative(rej, rout, 1U, 0U);
+        reader.commit_speculative(0U);
+        expect(reader.stats().spec_rejected_inserts == rej_count && reader.stats().cache_entries == limit90 &&
+                   reader.stats().cache_evictions == 0U,
+               "keep-spec fills up to 90% boundary without evicting");
+
+        // Commit enough new rows to exceed capacity and force eviction.
+        const std::uint64_t extra = (cap - limit90) + 1ULL;
+        std::vector<RowRequest> more;
+        for (std::uint64_t i = 0U; i < extra; ++i) more.push_back({0U, 40U + i});
+        std::vector<std::uint8_t> mout(more.size() * kRowBytes);
+        reader.read(more, mout);
+        expect(reader.stats().cache_evictions >= 1U, "keep-spec overflow triggered eviction");
+
+        // A and B must still be cache hits because spec_only entries were evicted first.
+        const auto before_ab = reader.stats();
+        reader.read(ab, about);
+        expect(reader.stats().payload_hits == before_ab.payload_hits + 2U &&
+                   reader.stats().payload_misses == before_ab.payload_misses,
+               "committed rows A,B survive eviction ahead of spec_only entries");
+    }
+
+    // 3. 90% boundary: starting at >= 90% occupancy, rejected drafts must NOT insert or evict.
+    {
+        set_test_env("STRIX_ENGRAM_CACHE_SPEC_REJECTED", "1");
+        ReaderOptions opts{};
+        opts.row_bytes = static_cast<std::uint32_t>(kRowBytes);
+        opts.threads = 2U;
+        opts.direct_io = false;
+        opts.ring_io = false;
+        opts.payload_cache_bytes = 1280U;
+        opts.async_prefetch = false;
+        RowReader reader(path, {Table{0U, kRows, {}}}, opts);
+        const std::uint64_t cap = reader.stats().cache_capacity;
+        const std::uint64_t limit90 = (cap * 9ULL + 9ULL) / 10ULL;
+
+        std::vector<RowRequest> fill;
+        for (std::uint64_t r = 0U; r < limit90; ++r) fill.push_back({0U, r});
+        std::vector<std::uint8_t> fout(fill.size() * kRowBytes);
+        reader.read(fill, fout);
+
+        std::vector<RowRequest> rej{{0U, 50U}, {0U, 51U}};
+        std::vector<std::uint8_t> rout(rej.size() * kRowBytes);
+        reader.read_speculative(rej, rout, 1U, 0U);
+        const auto before_r = reader.stats();
+        reader.commit_speculative(0U);
+        const auto after_r = reader.stats();
+        expect(after_r.spec_rejected_inserts == before_r.spec_rejected_inserts &&
+                   after_r.cache_entries == limit90 && after_r.cache_evictions == 0U,
+               "keep-spec inserts 0 entries and triggers 0 evictions at >= 90% occupancy");
+        reader.read(rej, rout);
+        expect(reader.stats().payload_misses == after_r.payload_misses + 2U,
+               "rows rejected at >= 90% occupancy miss on next read");
+    }
+
+    // 4. Snapshot exclusion: reject -> re-draft (speculative hit) -> reject keeps score == 0 and snapshot-excluded.
+    {
+        set_test_env("STRIX_ENGRAM_CACHE_SPEC_REJECTED", "1");
+        const auto snap_path = std::filesystem::temp_directory_path() / "strix_engram_keep_spec_snap.bin";
+        std::error_code sec;
+        std::filesystem::remove(snap_path, sec);
+        ReaderOptions opts{};
+        opts.row_bytes = static_cast<std::uint32_t>(kRowBytes);
+        opts.threads = 2U;
+        opts.direct_io = false;
+        opts.ring_io = false;
+        opts.payload_cache_bytes = 4096U;
+        opts.async_prefetch = false;
+        RowReader reader(path, {Table{0U, kRows, {}}}, opts);
+
+        // One committed hot row.
+        std::vector<RowRequest> hot{{0U, 2U}};
+        std::vector<std::uint8_t> one(kRowBytes);
+        reader.read(hot, one);
+        reader.read(hot, one);
+
+        // Draft row 35, reject, re-draft (must hit cache without promoting!), reject again.
+        std::vector<RowRequest> spec_row{{0U, 35U}};
+        reader.read_speculative(spec_row, one, 1U, 0U);
+        reader.commit_speculative(0U);
+        const auto after_first = reader.stats();
+        reader.read_speculative(spec_row, one, 1U, 0U);
+        expect(reader.stats().payload_hits == after_first.payload_hits + 1U,
+               "re-drafted rejected row hits cache");
+        reader.commit_speculative(0U);
+
+        const auto saved = reader.save_snapshot(snap_path, 1ULL << 20U);
+        expect(saved.ok && saved.saved_entries == 1U,
+               "snapshot saves only the committed hot row and excludes re-drafted spec_only row");
+        std::filesystem::remove(snap_path, sec);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 } // namespace
 
 int main() {
@@ -3668,6 +3881,7 @@ int main() {
     test_multi_shard_row_reader();
     test_clock_cold_insert_referenced_false();
     test_speculative_commit_gating();
+    test_speculative_cache_rejected_opt_in();
     test_dynamic_payload_cache_sizing();
     test_cache_i8_bf16_codec_and_reader();
     test_hot_snapshot_comprehensive();
