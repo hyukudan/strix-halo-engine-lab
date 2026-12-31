@@ -1943,6 +1943,11 @@ them in the incumbent order with the incumbent expressions, so the bits are the 
 tip (Qwen4 35B-A3B Q4_K EXACT, one Strix node, 256 tokens, ABAB): logits and ids equal with the switch on and off; decode 6634 / 6602 ms ->
 6356 / 6338 ms; one MTP pair 5590 -> 5073 ms.
 
+With loads-ahead enabled, `STRIX_MOE_WAVE_FUSED_AHEAD=1` pairs Q4_K gate and up loads in groups of up to
+four 256-feature chunks and fuses activation. This HIP decode experiment requires one row per wave, whole
+chunks and no Dot2 or H32 staging. Unset or `0` keeps separate activation with loads-ahead. Device identity,
+register use and spills remain unverified.
+
 With loads-ahead enabled, `STRIX_MOE_WAVE_KQUANT_AHEAD=1` also issues two chunks at a time for HIP decode
 wave rows using Q5_K, Q8_0 or plain IQ4_NL gate/up and down, and Q6_K down. Only single-row waves with
 whole 256-feature chunks and no Dot2 or H32 staging qualify. Unset or `0` keeps the original loops for

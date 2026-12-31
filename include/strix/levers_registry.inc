@@ -1670,6 +1670,7 @@
 {"STRIX_MOE_W4A4_ARM", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_MOE_W4A4_IMAGE", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_MOE_W4A4_SMOOTH", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
+{"STRIX_MOE_WAVE_FUSED_AHEAD", "flag", "off", "exact", "docs/optimizations.md"},
 {"STRIX_MOE_WAVE_KQUANT_AHEAD", "flag", "off", "exact", "docs/optimizations.md"},
 {"STRIX_MOE_WINDOW_SINGLETON", "flag", "off", "exact", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_MOE_WINDOW_SINGLE_READ", "flag", "off", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},

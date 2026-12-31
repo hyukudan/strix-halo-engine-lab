@@ -30,6 +30,7 @@ struct WaveLeaf {
 inline constexpr WaveLeaf kWaveLeafIncumbent{};
 inline constexpr WaveLeaf kWaveLeafStageH32{true, 0U};
 inline constexpr WaveLeaf kWaveLeafFusedActivation{false, 0U, true, false};
+inline constexpr WaveLeaf kWaveLeafFusedAhead{false, 4U, true, false};
 inline constexpr WaveLeaf kWaveLeafPairedWeights{false, 0U, false, true};
 inline constexpr WaveLeaf kWaveLeafH256A8{false, 0U, true, false, true};
 
@@ -462,11 +463,11 @@ template <WeightKind Kind>
 inline constexpr bool wave_ahead_kind = Kind == WeightKind::q4_k || Kind == WeightKind::q5_1 ||
     Kind == WeightKind::q5_k || Kind == WeightKind::q6_k || Kind == WeightKind::q8_0 || Kind == WeightKind::iq4_nl;
 
-template <WeightKind Kind, typename Input>
+template <WeightKind Kind, bool LaneInput = false, typename Input>
 __device__ __forceinline__ void wave_raw_load(const Input* input, const void* weights, std::uint32_t width,
     std::uint64_t row, std::uint32_t chunk, std::uint32_t lane, WaveRawChunk<Kind, Input>& raw) {
 #pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) raw.act[j] = input[chunk + 8U * lane + j];
+    for (unsigned j = 0; j < 8U; ++j) raw.act[j] = input[LaneInput ? j : chunk + 8U * lane + j];
     if constexpr (Kind == WeightKind::q4_k || Kind == WeightKind::q5_k) {
         const auto group = lane / 4U, g4 = group & 3U;
         using Block = std::conditional_t<Kind == WeightKind::q4_k, Q4KBlock, Q5KBlock>;
@@ -605,7 +606,8 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     const auto expert = route_indices[slot];
     if (expert >= expert_count) return;
     if constexpr (Leaf.fused_activation) {
-        static_assert(Rows == 1U && Kind == WeightKind::q4_k && !Dot2 && !Leaf.stage_h32 && Leaf.ahead == 0U);
+        static_assert(Rows == 1U && Kind == WeightKind::q4_k && !Dot2 && !Leaf.stage_h32);
+        static_assert(Leaf.ahead == 0U || (!Leaf.h256_a8 && Leaf.ahead == 4U));
         // One wave, one output, two tensors. Down consumes the post-activation slot.
         // Down reads only the first half of each slot, so the up projection stays in registers.
         const std::uint64_t row = static_cast<std::uint64_t>(expert) * output_width + out;
@@ -615,10 +617,31 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
             const float u = core::iu4r::dot_row(static_cast<const std::uint8_t*>(up) + offset, input, input_width, lane);
             if (lane == 0U) slots[2ULL * slot * output_width + out] = routed_activation_value(g, u);
         } else {
-            const std::uint64_t pair[2] = {row, row};
             float partial[2][8] = {};
-            for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U)
-                kquant_wave_chunk<2U, Q4KBlock, kWaveLeafPairedWeights>(input, gate, input_width, pair, chunk, lane, partial, up);
+            if constexpr (Leaf.ahead > 0U) {
+                const auto chunks = input_width / 256U;
+                for (std::uint32_t base = 0; base < chunks; base += Leaf.ahead) {
+                    WaveRawChunk<Kind, Input> g[Leaf.ahead], u[Leaf.ahead];
+#pragma unroll
+                    for (unsigned i = 0; i < Leaf.ahead; ++i) {
+                        if (base + i >= chunks) break;
+                        const auto chunk = 256U * (base + i);
+                        wave_raw_load<Kind>(input, gate, input_width, row, chunk, lane, g[i]);
+                        // Reuse the lane's eight activation values for the up projection.
+                        wave_raw_load<Kind, true>(g[i].act, up, input_width, row, chunk, lane, u[i]);
+                    }
+#pragma unroll
+                    for (unsigned i = 0; i < Leaf.ahead; ++i) {
+                        if (base + i >= chunks) break;
+                        wave_raw_apply<Kind>(g[i], lane, partial[0]);
+                        wave_raw_apply<Kind>(u[i], lane, partial[1]);
+                    }
+                }
+            } else {
+                const std::uint64_t pair[2] = {row, row};
+                for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U)
+                    kquant_wave_chunk<2U, Q4KBlock, kWaveLeafPairedWeights>(input, gate, input_width, pair, chunk, lane, partial, up);
+            }
             wave_reduce_expert<Kind, Scatter>(partial[0], lane);
             wave_reduce_expert<Kind, Scatter>(partial[1], lane);
             if (lane == 0U)

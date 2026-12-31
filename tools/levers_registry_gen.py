@@ -275,6 +275,7 @@ SITE_TIERS = {
     "STRIX_HC_LOADS_AHEAD": "exact",
     "STRIX_HC_C1_INJECT_NORM": "exact",
     "STRIX_MOE_WAVE_AHEAD": "exact",
+    "STRIX_MOE_WAVE_FUSED_AHEAD": "exact",
     "STRIX_MOE_WAVE_KQUANT_AHEAD": "exact",
     # docs/engine/transport/communicator.md. Scheduling only. The scatter's
     # system-release event remains mandatory under both prepost schedules.
