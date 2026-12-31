@@ -6511,6 +6511,8 @@ int main(int argc, char** arguments) {
             actual.organization.automatic_applied == expected.automatic_applied,
             "complete fallback resolution equals the frozen historical resolver");
         Environment expected_env = input.environment;
+        if (actual.options.product_profile.is_turbo())
+            expected_env[std::string(strix::profile::turbo::kCacheNamespaceEnv)] = actual.options.product_profile.cache_namespace();
         if (master_off) expected_env["STRIX_QPF2K_COMPACT_IMAGES"] = "0";
         if (master_off && expected_env.contains("STRIX_QPF2K_COMPACT_INPUTS"))
             expected_env["STRIX_QPF2K_COMPACT_INPUTS"] = "0";

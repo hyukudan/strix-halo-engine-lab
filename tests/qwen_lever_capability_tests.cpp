@@ -302,33 +302,33 @@ int main() try {
         expect(!r.automatic_applied && r.reason == "checkpoint-content-not-qualified" && !o.parallel_hyper_mix &&
             !o.lever_capability_applied && r.capability_receipt.empty(), "off: qwen4 unchanged (" + r.reason + ")");
     }
-    // 2b. Implicit FAST takes the gate v2 column on a file that admits it whole (allin58 decision, k-gatev2 receipt);
-    // a file whose A8 admission fails keeps the EXACT set by default. Explicit FAST selects the qualified column.
+    // 2b. FAST takes the gate v2 column on a file that admits it whole (allin58 decision, k-gatev2 receipt);
+    // a file whose A8 admission fails keeps the EXACT set under FAST.
     set_mode(nullptr);
     {
-        auto o = parse({"decoder", "m", "1"});
+        auto o = parse({"decoder", "m", "1", "--profile", "fast"});
         expect(!o.lever_capability, "unset switch: tier decides");
         o.tokens.assign(8, 1);
         o.generate_tokens = 16;
         const auto r = resolve_optimization_profile(o, q4, info, q4k, "qwen4-content", true);
         expect(r.automatic_applied && r.selected.starts_with("capability-fast-a8-v1") &&
             o.q4k_a8g32_gate_up && o.hc_splitk_capability && o.lever_capability_applied,
-            "implicit FAST takes the gated column where it is admitted whole (" + r.selected + ")");
-        auto no_a8 = parse({"decoder", "m", "1"});
+            "FAST takes the gated column where it is admitted whole (" + r.selected + ")");
+        auto no_a8 = parse({"decoder", "m", "1", "--profile", "fast"});
         no_a8.tokens.assign(8, 1);
         no_a8.generate_tokens = 16;
         auto q4_no_prompt = q4;
         q4_no_prompt.fast_gate_v2_prompt = {};
         const auto r_no_a8 = resolve_optimization_profile(no_a8, q4_no_prompt, info, q4k, "qwen4-content", false);
         expect(!no_a8.q4k_a8g32_gate_up && !no_a8.hc_splitk_capability,
-            "implicit FAST without the A8 column admitted keeps the EXACT set (" + r_no_a8.selected + ")");
+            "FAST without the A8 column admitted keeps the EXACT set (" + r_no_a8.selected + ")");
         expect(r_no_a8.capability_receipt.find("fast-prompt-column") == std::string::npos,
             "no prompt-column receipt: no prompt column");
         // FAST prompt column ([gates] fast_v2_prompt): the same file takes split-K HC (and the FP16 prompt forms) but
         // never the A8 routed set; EXACT, an explicit set and a file admitted whole are unchanged.
         auto q4_prompt = q4;
         q4_prompt.fast_gate_v2_prompt = "test-prompt-column-v1";
-        auto pc = parse({"decoder", "m", "1"});
+        auto pc = parse({"decoder", "m", "1", "--profile", "fast"});
         pc.tokens.assign(8, 1);
         pc.generate_tokens = 16;
         const auto r_pc = resolve_optimization_profile(pc, q4_prompt, info, q4k, "qwen4-content", false);
@@ -336,12 +336,11 @@ int main() try {
             r_pc.selected.starts_with("capability-exact-v1") &&
             r_pc.capability_receipt.find(" fast-prompt-column=test-prompt-column-v1") != std::string::npos,
             "FAST prompt column: split-K HC without A8 (" + r_pc.selected + ")");
-        auto pc_exact = parse({"decoder", "m", "1"});
-        pc_exact.product_profile.profile = strix::profile::Name::standard;
+        auto pc_exact = parse({"decoder", "m", "1", "--profile", "exact"});
         const auto r_pc_exact = resolve_optimization_profile(pc_exact, q4_prompt, info, q4k, "qwen4-content", false);
         expect(!pc_exact.hc_splitk_capability && r_pc_exact.capability_receipt.find("fast-prompt-column") == std::string::npos,
             "EXACT never takes the FAST prompt column");
-        auto pc_whole = parse({"decoder", "m", "1"});
+        auto pc_whole = parse({"decoder", "m", "1", "--profile", "fast"});
         pc_whole.tokens.assign(8, 1);
         pc_whole.generate_tokens = 16;
         const auto r_pc_whole = resolve_optimization_profile(pc_whole, q4_prompt, info, q4k, "qwen4-content", true);
@@ -349,21 +348,20 @@ int main() try {
             r_pc_whole.capability_receipt.find("fast-prompt-column") == std::string::npos,
             "a file admitted whole takes the whole column, not the prompt column");
         set_splitk("0");
-        auto pc_off = parse({"decoder", "m", "1"});
+        auto pc_off = parse({"decoder", "m", "1", "--profile", "fast"});
         (void)resolve_optimization_profile(pc_off, q4_prompt, info, q4k, "qwen4-content", false);
         expect(!pc_off.hc_splitk_capability, "STRIX_HC_SPLITK_DECODE=0 turns the prompt column's split-K HC off");
         set_splitk("1");
-        auto sk = parse({"decoder", "m", "1"});
+        auto sk = parse({"decoder", "m", "1", "--profile", "fast"});
         (void)resolve_optimization_profile(sk, q4, info, q4k, "qwen4-content", false);
-        auto sk_exact = parse({"decoder", "m", "1"});
-        sk_exact.product_profile.profile = strix::profile::Name::standard;
+        auto sk_exact = parse({"decoder", "m", "1", "--profile", "exact"});
         (void)resolve_optimization_profile(sk_exact, q4, info, q4k, "qwen4-content", false);
         expect(sk.hc_splitk_capability && !sk.q4k_a8g32_gate_up,
             "explicit STRIX_HC_SPLITK_DECODE=1 inside the qualified prompt column keeps split-K HC");
         // Off the prompt column (a contract without its receipts) the explicit arm is an unqualified candidate.
-        auto sk_free = parse({"decoder", "m", "1"});
+        auto sk_free = parse({"decoder", "m", "1", "--profile", "fast"});
         (void)resolve_optimization_profile(sk_free, q4_ungated, info, q4k, "qwen4-content", false);
-        auto sk_pending = parse({"decoder", "m", "1"});
+        auto sk_pending = parse({"decoder", "m", "1", "--profile", "fast"});
         sk_pending.product_profile_inputs.allow_pending = true;
         const auto r_pending = resolve_optimization_profile(sk_pending, q4_ungated, info, q4k, "qwen4-content", false);
         expect(!sk_free.hc_splitk_capability, "explicit STRIX_HC_SPLITK_DECODE=1 off the prompt column needs the pending admission");
@@ -371,22 +369,21 @@ int main() try {
             "explicit STRIX_HC_SPLITK_DECODE=1 under --allow-pending: FAST exact set takes it");
         expect(!sk_exact.hc_splitk_capability, "explicit STRIX_HC_SPLITK_DECODE=1: EXACT never");
         set_splitk(nullptr);
-        auto u = parse({"decoder", "m", "1"});
+        auto u = parse({"decoder", "m", "1", "--profile", "fast"});
         u.tokens.assign(8, 1);
         u.generate_tokens = 16;
         const auto ru = resolve_optimization_profile(u, q4_ungated, info, q4k, "qwen4-content", true);
         expect(ru.automatic_applied && ru.selected == "capability-exact-v1-output" && u.parallel_hyper_mix &&
             u.lane_chain_hyper_output && u.wave_moe_router_topk && u.lever_capability_applied,
-            "default FAST tier without a receipt: EXACT set on (" + ru.selected + ")");
+            "FAST tier without a receipt: EXACT set on (" + ru.selected + ")");
         expect(!u.q4k_a8g32_gate_up && !u.grouped_exact_q51_down && !u.q51_slot_parallel_down && !u.batched_moe_activation,
-            "default FAST tier without a receipt: no A8");
-        expect(!u.hc_splitk_capability, "default FAST tier without a receipt: no split-K HC (EXACT lane chains)");
-        auto e = parse({"decoder", "m", "1"});
-        e.product_profile.profile = strix::profile::Name::standard;
-        auto f = parse({"decoder", "m", "1"});
+            "FAST tier without a receipt: no A8");
+        expect(!u.hc_splitk_capability, "FAST tier without a receipt: no split-K HC (EXACT lane chains)");
+        auto e = parse({"decoder", "m", "1", "--profile", "exact"});
+        auto f = parse({"decoder", "m", "1", "--profile", "fast"});
         const auto re = resolve_optimization_profile(e, q4, info, q4k, "qwen4-content", true);
         const auto rf = resolve_optimization_profile(f, q4_ungated, info, q4k, "qwen4-content", true);
-        auto g = parse({"decoder", "m", "1"});
+        auto g = parse({"decoder", "m", "1", "--profile", "fast"});
         g.lever_capability = qwen_lever::Mode::fast;
         const auto rg = resolve_optimization_profile(g, q4, info, q4k, "qwen4-content", true);
         expect(lever_values(e) == lever_values(f) && re.selected == "capability-exact-v1" && re.selected == rf.selected,
@@ -394,7 +391,7 @@ int main() try {
         expect(rg.selected == "capability-fast-a8-v1" && !e.q4k_a8g32_gate_up && !e.hc_splitk_capability,
             "EXACT keeps its set; explicit FAST takes the gated column (" + rg.selected + ")");
         auto t = parse({"decoder", "m", "1"});
-        t.product_profile.profile = strix::profile::Name::turbo;
+        expect(t.product_profile.profile == strix::profile::Name::turbo, "omitted profile selects TURBO");
         t.tokens.assign(8, 1);
         t.generate_tokens = 16;
         const auto rt = resolve_optimization_profile(t, q4, info, q4k, "qwen4-content", true);
