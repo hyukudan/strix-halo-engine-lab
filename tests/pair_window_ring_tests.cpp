@@ -800,6 +800,7 @@ int main() {
     static_assert(width(8192) == 4096 && width(12288) == 3072 && width(32768) == 4096);
     static_assert(width(10240) == 2560 && width(12384) == 3096);
     static_assert(width(20480) == 2560);  // Six windows cannot divide the prefix, eight can.
+    static_assert(width(24272) == 4096);  // Avoid 74 windows of 328 rows.
     static_assert(width(2049) == 4096 && width(4104) == 4096 && width(12287) == 4096);
     static_assert(width(0) == 4096 && width(496) == 4096 && width(512) == 256);
     static_assert(ring::pair_width(6144, 2048, 8, 256) == 1536);

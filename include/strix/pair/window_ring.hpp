@@ -60,7 +60,10 @@ namespace strix::pair::ring {
                                                   std::uint32_t align, std::uint32_t minimum) noexcept {
     if (!rows || !align || !minimum || cap < minimum || rows % align || (rows / align) % 2U) return cap;
     const auto half = rows / 2U;
-    for (auto per_rank = 1U + (half - 1U) / cap; per_rank <= half / minimum; ++per_rank) {
+    // Bound the extra communication to one additional window per rank.
+    const auto min_windows_per_rank = 1U + (half - 1U) / cap;
+    for (auto per_rank = min_windows_per_rank;
+         per_rank <= min_windows_per_rank + 1U && per_rank <= half / minimum; ++per_rank) {
         const auto width = half / per_rank;
         if (width % align == 0U && half % per_rank == 0U) return width;
     }
