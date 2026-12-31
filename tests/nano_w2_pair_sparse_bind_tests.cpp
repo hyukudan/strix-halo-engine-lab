@@ -295,6 +295,22 @@ static void check_grouped(const std::uint8_t* planes, std::size_t count) {
     namespace detail = moe::w2_pair_detail;
     static_assert(!detail::admits_pairs(1) && detail::admits_pairs(2));
     static_assert(detail::admits_pairs(160) && !detail::admits_pairs(161));
+    for (unsigned n : {0U, 1U, 2U, 3U, 40U, 64U, 80U, 128U, 160U}) {
+        for (unsigned distinct = 1; distinct <= 161; ++distinct) {
+            unsigned ids[160]{}, mates[160]{};
+            std::uint64_t masks[161][4]{};
+            for (unsigned j = 0; j < n; ++j) {
+                ids[j] = j % distinct;
+                masks[ids[j]][j / 64] |= 1ULL << (j % 64);
+                mates[j] = 999;
+            }
+            const unsigned words = n <= 64 ? 1U : n <= 128 ? 2U : 4U;
+            for (unsigned u = distinct; u; --u)
+                detail::emit_pair_mates(masks[u - 1], words, n, mates);
+            for (unsigned j = 0; j < n; ++j)
+                check(mates[j] == detail::pair_mate(ids, n, j));
+        }
+    }
     for (unsigned distinct : {1U, 54U, 65U, 80U}) {
         unsigned ids[80]{}, writes[80]{}, groups = 0;
         for (unsigned j = 0; j < 80; ++j) ids[j] = j % distinct;

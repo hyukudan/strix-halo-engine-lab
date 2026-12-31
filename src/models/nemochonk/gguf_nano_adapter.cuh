@@ -6352,12 +6352,13 @@ inline void prepare_pair_down(ResidentStore& store, unsigned experts, STRIX_GN_A
 
 inline bool launch_pair_down(STRIX_GN_API(Stream_t) stream, const ResidentTensor& down, unsigned rows,
                              unsigned experts, unsigned latent, const unsigned* ids, unsigned slots,
-                             const float* act, float* out, bool wide = false) {
+                             const float* act, float* out, bool wide = false,
+                             moe::W2PairMasks route = {}) {
     namespace pair = nano_w2_pair_sparse;
     if (!down.pair_planes || !pair::routed_slots(rows, slots, !down.dev, wide) || latent != pair::D) return false;
     STRIX_GN_API(Error_t) status{};
     if (!pair::try_launch_routed(down.pair_planes->p, experts, ids, slots,
-                                 act, out, stream, status)) return false;
+                                 act, out, stream, status, route)) return false;
     gpu::check(status);
     return true;
 }
@@ -16879,10 +16880,14 @@ struct NanoRunner {
             } else
 #endif
             {
-            const auto pair_down = [&](unsigned first, unsigned count) {
+            const auto pair_down = [&](unsigned first, unsigned count, unsigned words = 0U) {
+                // W1 consumes at most count compact IDs. Reuse the tail on the same stream.
+                moe::W2PairMasks route{};
+                if (words && pf.d_uniq_eid->n >= 2U * count && pf.d_uniq_mask->n >= words * count)
+                    route = {pf.d_uniq_mask->p, pf.d_uniq_count->p, words, pf.d_uniq_eid->p + count};
                 const bool ok = launch_pair_down(stream, dn_exps, T, cfg.experts, cfg.latent,
                                         pf.moe_ids->p + first, count, pf.moe_act->p + size_t(first) * INTER,
-                                        pf.moe_slots->p + size_t(first) * cfg.latent, pair_target_rows != 0);
+                                        pf.moe_slots->p + size_t(first) * cfg.latent, pair_target_rows != 0, route);
                 if (!ok && !dn_exps.dev) throw std::logic_error("pair-only W2 dispatch rejected");
                 return ok;
             };
@@ -16899,7 +16904,7 @@ struct NanoRunner {
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                 }
-                if (!pair_down(0, total_slots)) {
+                if (!pair_down(0, total_slots, 1U)) {
                     if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                         moe_mxfp4_soa_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
                             dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
@@ -16983,7 +16988,8 @@ struct NanoRunner {
                                 cfg.expert_clamp, dedup_grid_y, stream, cfg.experts);
                         }
                         if ((narrow || pair_target_rows) && full_batch && !dn_exps.dev && dn_exps.dtype == GgmlType::MXFP4) {
-                            pair_down(0U, total_slots);
+                            // Full16 can encode slot lists instead of bit masks.
+                            pair_down(0U, total_slots, full16 ? 0U : narrow ? 2U : unsigned(MW));
                         } else {
                             q8::launch_quantize_moe_act_q8_1_g64(
                                 act_p, q_buf, sact_buf, slot_count, INTER, stream);
@@ -17039,7 +17045,7 @@ struct NanoRunner {
                             up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                             pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                     }
-                    if (!pair_down(0, total_slots)) {
+                    if (!pair_down(0, total_slots, 2U)) {
                         if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                             strix::hip::core::nano_slot::moe_mxfp4_soa_down_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((cfg.latent + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                                 dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <strix/moe/w2_pair_block.cuh>
+#include <bit>
 #include <cstring>
 #include <strix/weight/formats/scalar_float.hpp>
 
@@ -35,6 +36,14 @@ struct W2PairShard {
     }
 };
 
+// One row per compact expert, with disjoint masks covering the routed slots.
+struct W2PairMasks {
+    const std::uint64_t* masks = nullptr;
+    const unsigned* count = nullptr;
+    unsigned words = 0;
+    unsigned* mates = nullptr;
+};
+
 namespace w2_pair_detail {
 // Flatten expert and K block together. Each pair spans all output rows.
 STRIX_PAIR_HD void pack_block(const std::uint8_t* src, std::uint8_t* planes,
@@ -61,6 +70,31 @@ STRIX_PAIR_HD unsigned pair_mate(const unsigned* ids, unsigned slots, unsigned s
     for (unsigned j = slot + 1; j < slots; ++j)
         if (ids[j] == ids[slot]) return j;
     return slots;
+}
+
+// Walk one expert in slot order, carrying an unmatched leader across words.
+STRIX_PAIR_HD void emit_pair_mates(const std::uint64_t* mask, unsigned words,
+                                   unsigned slots, unsigned* mates) {
+    unsigned leader = slots;
+    for (unsigned w = 0; w < words; ++w) {
+        for (auto bits = mask[w]; bits; bits &= bits - 1) {
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+            const unsigned bit = unsigned(__ffsll(static_cast<long long>(bits)) - 1);
+#else
+            const unsigned bit = unsigned(std::countr_zero(bits));
+#endif
+            const unsigned slot = 64U * w + bit;
+            if (slot >= slots) break;
+            if (leader == slots) {
+                leader = slot;
+            } else {
+                mates[leader] = slot;
+                mates[slot] = slot;
+                leader = slots;
+            }
+        }
+    }
+    if (leader != slots) mates[leader] = slots;
 }
 
 inline constexpr unsigned k_block = 32U;
