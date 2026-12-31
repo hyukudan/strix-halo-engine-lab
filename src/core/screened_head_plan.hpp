@@ -190,7 +190,7 @@ inline constexpr unsigned kQ8PlaneBits = 4U;
 
 inline unsigned qwen_cli_q8_plane_bits() {
     const char* raw = envcfg::text("STRIX_QWEN_CLI_SCREENED_LM_HEAD_BITS");
-    if (!raw) return kQ8PlaneBits;
+    if (!raw || !*raw) return kQ8PlaneBits;
     const std::string_view value{raw};
     if (value == "4") return 4U;
     if (value == "6") return 6U;
