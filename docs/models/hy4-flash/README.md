@@ -113,6 +113,11 @@ A layer split uses the shared pipeline's copy proposer, since each rank owns onl
 | FAST (model preset) | Qualified batched prompt, Q8 head copy and one-node MHA prefill in the measured regimes | Bundled MTP and DFly2 when present, plus lookup on one node or TP. Copy on layer splits |
 | TURBO | Admitted FAST rows | Bundled MTP and DFly2 when present, plus lookup on one node or TP. Copy on layer splits |
 
+On HIP, `STRIX_HY4_HIP_TAIL_VERIFY=1` batches the final 1–15 prompt tokens
+on whole-model ranks with verify workspace. Each pass commits up to eight rows
+within the configured capacity. Set the same value on both TP ranks.
+The default is `0` (single steps) pending bitwise logits and state checks.
+
 The FAST one-node prompt schedule can use 2,048 or 4,096 rows according to the regime.
 Each distinct routed expert is read once per eligible multirow verification window in
 all tiers. `STRIX_HY4_ROWS_EXPERT_UNION=0` restores per-row dispatch. Verify

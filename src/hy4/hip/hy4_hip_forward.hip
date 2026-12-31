@@ -268,6 +268,7 @@ struct Forward::Impl {
     bool decode_fuse = strix::envcfg::flag("STRIX_DECODE_FUSE", true);
     // STRIX_HY4_VERIFY_WINDOW: Engram and indexer token keys of a verify window as one launch set per stage (rows bitwise ==
     // the per-row path, ROWS_BITWISE 15/15; R8 verify -1.6 ms on gfx1151); 0 = the per-row launches.
+    bool tail_verify = strix::envcfg::flag("STRIX_HY4_HIP_TAIL_VERIFY", false);
     bool verify_window = strix::envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true);
     bool verify_combine_fuse = strix::envcfg::flag("STRIX_HY4_VERIFY_COMBINE_FUSE", true);
     // STRIX_HY4_FUSED_HC: shared fused HC mix_final + collapse + RMSNorm (core/hc_collapse_rms.hpp, bit-identical to
@@ -5032,7 +5033,36 @@ struct Forward::Impl {
             if (head) out = &logits;
         }
         sum.total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        for (std::uint32_t k = 0; k < plan.tail; ++k) unit_step(prompt[i++]);
+        // Layer splits exchange one seam row per step. A whole-model pass can
+        // commit the entire causal window here, including its Engram history.
+        const auto width = std::min(vr.max, rows::kMaxVerifyRows);
+        const bool can_feed = !nx.sink || (nx.ph && rmax >= width);
+        if (tail_verify && !takes && !gives && width != 0U && can_feed && plan.tail < kPromptRule.min_rows) {
+            for (auto left = plan.tail; left != 0U;) {
+                const auto count = std::min(left, width);
+                const auto p0 = pos;
+                const bool final_pass = count == left;
+                // Require full device logits even with a split TP head.
+                forward_rows({prompt.data() + i, count}, false, final_pass);
+                commit_rows(count);
+                // The drafter can reuse vr.xn before it consumes the last teacher row.
+                if (nx.sink)
+                    check(hipMemcpyAsync(nx.ph, vr.xn, std::size_t{count} * c.hidden * sizeof(float),
+                                         hipMemcpyDeviceToDevice, s), "prompt tail hidden copy");
+                if (final_pass) {
+                    const auto* row = vr.logits + std::size_t{count - 1U} * c.vocab;
+                    check(hipMemcpyAsync(logits.data(), row, logits.size() * sizeof(float), hipMemcpyDeviceToHost, s),
+                          "prompt tail logits read");
+                    check(hipStreamSynchronize(s), "prompt tail logits sync");
+                    out = &logits;
+                }
+                if (nx.sink) nx.sink(nx.ph, p0, count);
+                i += count;
+                left -= count;
+            }
+        } else {
+            for (std::uint32_t k = 0; k < plan.tail; ++k) unit_step(prompt[i++]);
+        }
         times = sum;  // the windows' stage sums (the lead / tail steps are not included)
         return *out;
     }

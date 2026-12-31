@@ -227,7 +227,8 @@ void agree_hy4_pair(strix::dist::Transport& transport, unsigned rank,
         hello.route = layout;
         hello.contract = {strix::pair::layers::fnv(14695981039346656037ULL, prompt),
             (std::uint64_t{gen} << 32U) | repeat, o.depth, o.verify_rows, static_cast<std::uint32_t>(o.nextn_head),
-            flags | (o.prefill_expert_a8 ? 1ULL << 61U : 0U) |
+            flags | (envcfg::flag("STRIX_HY4_HIP_TAIL_VERIFY", false) ? 1ULL << 60U : 0U) |
+                (o.prefill_expert_a8 ? 1ULL << 61U : 0U) |
                 (o.nextn ? 1ULL << 62U : 0U) | (o.head_q8 ? 1ULL << 63U : 0U),
             std::bit_cast<std::uint64_t>(trip_us),
             rates.empty() ? 0U : std::bit_cast<std::uint64_t>(rates[0]),

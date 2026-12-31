@@ -828,7 +828,8 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                               (hb::rows::tp_allreduce85_enabled(tp_fast) ? 256ULL : 0ULL) |
                               (hb::rows::tp_ep2_enabled() ? 512ULL : 0ULL) | dual_bits | pf_bits |
                               (hb::prime::ring_auto_width() ? 1ULL << 17U : 0ULL) |
-                              (Lane::skip_dead_heads() ? 1ULL << 18U : 0ULL),
+                              (Lane::skip_dead_heads() ? 1ULL << 18U : 0ULL) |
+                              (envcfg::flag("STRIX_HY4_HIP_TAIL_VERIFY", false) ? 1ULL << 19U : 0ULL),
                           local->options.prompt_window_band};
         if (dual_role) {
             const auto [id_hi, id_lo] = pack_instance_id(sv::worker_instance_id());
