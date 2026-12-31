@@ -2046,6 +2046,10 @@ struct ResidentTensor {
     std::unique_ptr<TensorInfo> owned_info;
     std::unique_ptr<gpu::Buffer<Byte>> pair_planes;
 
+#ifdef __HIPCC__
+    std::unique_ptr<gpu::Buffer<Byte>> w1_rows{};
+#endif
+
     const Byte *original_down() const {
         if (!dev) throw std::logic_error("original W2 required after pair conversion");
         return dev->p;
@@ -16981,6 +16985,10 @@ struct NanoRunner {
                         strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                             up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                             pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
+                    } else if (up_exps.w1_rows) {
+                        gpu::check(strix::hip::core::nano_slot::row_w1::launch(
+                            up_exps.w1_rows->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            pf.moe_z->p, pf.moe_act->p, cfg.top_k, cfg.expert_clamp, dedup_grid_y, stream));
                     } else {
                         strix::hip::core::nano_slot::moe_b17_up_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                             up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
@@ -19436,6 +19444,10 @@ struct NanoRunner {
                     strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<16, 8><<<dim3((4096U + 15U) / 16U, dedup_grid_y), 512, 0, stream>>>(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_z->p, pf.moe_act->p, mc.experts, mc.latent, 4096U, mc.top_k, mc.expert_clamp);
+                } else if (up_exps.w1_rows) {
+                    gpu::check(strix::hip::core::nano_slot::row_w1::launch(
+                        up_exps.w1_rows->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_z->p, pf.moe_act->p, mc.top_k, mc.expert_clamp, dedup_grid_y, stream));
                 } else {
                     strix::hip::core::nano_slot::moe_b17_up_compact_dedup128_kernel<16, 8><<<dim3((4096U + 15U) / 16U, dedup_grid_y), 512, 0, stream>>>(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
@@ -19722,6 +19734,46 @@ inline bool compact_mtp_drafter(std::string_view profile) {
     return profile == "turbo" || profile == "fast";
 #endif
 }
+
+#ifdef __HIPCC__
+// Keep B17 available for prefill, single-row and other non-dedup launches.
+// Budget the entire target and drafter together before allocating any copies.
+inline void prepare_w1_rows(NanoRunner& runner) {
+    namespace w1 = strix::hip::core::nano_slot::row_w1;
+    std::vector<ResidentTensor*> tensors;
+    size_t need = 0;
+    auto collect = [&](ResidentStore& store, const ModelConfig& cfg) {
+        if (cfg.latent != w1::latent || !cfg.experts || cfg.experts > 65535U) return false;
+        for (auto& [name, t] : store.map) {
+            if (!name.ends_with("ffn_up_exps.weight")) continue;
+            if (!t.info || !t.dev || t.dtype != GgmlType::MXFP4) return false;
+            const auto& d = t.info->dims;
+            const size_t bytes = w1::stride * cfg.experts;
+            if (!(d.size() == 3 || (d.size() == 4 && d[3] == 1)) ||
+                d[0] != w1::latent || d[1] != w1::rows || d[2] != cfg.experts ||
+                t.dev->n != bytes || t.info->nbytes != bytes || bytes > SIZE_MAX - need) return false;
+            need += bytes;
+            tensors.push_back(&t);
+        }
+        return true;
+    };
+    if (!collect(runner.store, runner.cfg) || tensors.empty() ||
+        (runner.mtp_drafter && !collect(runner.mtp_drafter->store, runner.mtp_drafter->cfg)))
+        throw std::invalid_argument("STRIX_NANO_W1_ROW_PACK requires full B17 W1 [768,4096,experts]");
+    size_t available = 0, total = 0;
+    gpu::check(hipMemGetInfo(&available, &total));
+    if (need > available || available - need < (1ULL << 30))
+        throw std::runtime_error("STRIX_NANO_W1_ROW_PACK needs " + std::to_string(need) +
+            " additional bytes plus 1 GiB headroom, free " + std::to_string(available) + " (0 disables)");
+    for (auto* t : tensors) {
+        t->w1_rows = std::make_unique<gpu::Buffer<Byte>>(t->dev->n);
+        gpu::check(w1::prepare(t->dev->p, t->w1_rows->p, unsigned(t->info->dims[2]), runner.stream));
+    }
+    gpu::check(hipStreamSynchronize(runner.stream));
+    std::cerr << "HIP W1 row pack enabled for B17 dedup128, extra bytes=" << need << "\n";
+}
+
+#endif
 
 inline void setup_mtp_drafter(NanoRunner &runner, const GgufSet &set, DenseFmt draft_fmt,
                               unsigned draft_shortlist_k, const std::string &draft_shortlist_file) {
@@ -21205,6 +21257,14 @@ inline int run_main(int argc, char **argv) {
             std::cout << "Host draft, CUDA target verification (draft timing includes transfers)\n";
 #endif
     }
+#ifdef __HIPCC__
+    if (strix::envcfg::flag("STRIX_NANO_W1_ROW_PACK", false)) {
+        if (!is_gfx1151_wave32() || eff_ep_world != 1 || runner.tp2_moe || moe_soa || moe_q8_1_enabled())
+            throw std::invalid_argument("STRIX_NANO_W1_ROW_PACK requires single-device gfx1151 wave32 "
+                                        "B17 with STRIX_NANO_MOE_Q8_1=0 and STRIX_NANO_MOE_SOA unset");
+        prepare_w1_rows(runner);
+    }
+#endif
 #ifndef __HIPCC__
     // The symmetric sweep also passes --spec-timing to its target-only baseline.
     if (spec_timing && (use_external || use_mtp)) {

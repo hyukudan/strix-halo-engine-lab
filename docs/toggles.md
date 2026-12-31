@@ -477,6 +477,14 @@ Nano single-sequence verification can prioritize split KV for 9–16 rows with
 use split KV when available. At 16 rows this changes the reduction order.
 The master split KV switch and scratch requirements still apply.
 
+Nano HIP `STRIX_NANO_W1_ROW_PACK=1` (experimental, default `0`) enables a
+row-interleaved W1 copy for FP32-input B17 dedup128 launches on single-device
+gfx1151 wave32. Use `STRIX_NANO_MOE_Q8_1=0` and leave `STRIX_NANO_MOE_SOA`
+unset. Startup checks full 768 by 4096 experts and requires room for all
+target and drafter copies (17 bytes per block) plus 1 GiB free. Other
+launches retain the original weights. Set `0` to disable and restart.
+Device identity and performance remain unqualified.
+
 Split KV defaults on in fast and turbo (`STRIX_NANO_SPLIT_KV=0`). Exact mode
 forbids it because it changes reduction order. Single-request CUDA turbo enables
 fused GDP verification (`STRIX_NANO_GDP_FUSE_VERIFY=0`). The token-changing
