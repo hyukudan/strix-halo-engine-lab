@@ -4,6 +4,7 @@
 #include "rows_fp4.cuh"
 #include "strix/cuda_core/packed_rows.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/numeric/declared.hpp"
 #include "strix/core/rows_plan.hpp"
 #include "core/dense_row_plan.hpp"
 #include "strix/cuda_core/dense.hpp"
@@ -24,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 
 #include "../common.cuh"
 #include "../norms/row_math.cuh"
@@ -286,8 +288,24 @@ struct Mxfp8Decoder {
     }
 };
 
-template <int RB, int MT, bool Packed>
-__global__ void __launch_bounds__(kWarpsPerBlock * 32) fp4_gemv(const Jobs jobs, PackedRows layout, const After<const float> xa, std::uint32_t in, std::uint32_t rows) {
+// Only the rounded specialization carries bias. Plain and grouped jobs keep their ABI.
+struct RoundedJobs : Jobs {
+    After<const float> bias;
+};
+
+template <class Table>
+__device__ __forceinline__ float finish_projection(const Table&, const PdlWaited&, float v, unsigned) {
+    return v;
+}
+
+__device__ __forceinline__ float finish_projection(const RoundedJobs& jobs, const PdlWaited& waited,
+                                                    float v, unsigned col) {
+    if (const float* bias = jobs.bias(waited)) v = __fadd_rn(v, bias[col]);
+    return ::strix::numeric::round_to_bf16(v);
+}
+
+template <int RB, int MT, bool Packed, class Table>
+__global__ void __launch_bounds__(kWarpsPerBlock * 32) fp4_gemv(const Table jobs, PackedRows layout, const After<const float> xa, std::uint32_t in, std::uint32_t rows) {
     extern __shared__ uint2 xs_dyn[];
     // PDL (scheduling only): this block's first weight records (constant data) are requested BEFORE pdl_wait, so the
     // weight stream overlaps the predecessor's tail. x, part and y are touched only after pdl_wait, and the dependent
@@ -368,10 +386,11 @@ __device__ __forceinline__ void reduce_split_k(const Table& jobs, std::uint32_t 
     } else if (resid != nullptr) {
         v = __fadd_rn(resid[idx], v);
     }
-    J.y(waited)[idx] = v;
+    J.y(waited)[idx] = finish_projection(jobs, waited, v, static_cast<unsigned>(idx % J.out));
 }
 
-__global__ void fp4_reduce(const Jobs jobs, std::uint32_t rows, PackedRows layout) {
+template <class Table>
+__global__ void fp4_reduce(const Table jobs, std::uint32_t rows, PackedRows layout) {
     const auto b = layout.size ? layout.locate(blockIdx.x) : PackedRows::Block{blockIdx.y, blockIdx.x};
     reduce_split_k(jobs, rows, b.job, b.local);
 }
@@ -724,8 +743,8 @@ using WorkspaceKey = std::pair<int, cudaStream_t>;
 std::mutex workspace_mutex;
 std::map<WorkspaceKey, std::unique_ptr<Nvfp4Workspace>> workspaces;
 
-template <int RB, int MT>
-cudaError_t launch_gemv(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t rows, cudaStream_t s,
+template <int RB, int MT, class Table>
+cudaError_t launch_gemv(Table& jobs, const float* x, std::uint32_t in, std::uint32_t rows, cudaStream_t s,
                         const NormTail* tail = nullptr) {
     std::uint32_t gx = 0, maxks = 1, maxout = 0;
     bool fused = false, any_split = false;
@@ -755,11 +774,11 @@ cudaError_t launch_gemv(Jobs& jobs, const float* x, std::uint32_t in, std::uint3
     }
     const bool mixed = pack && gemv.blocks() < static_cast<std::uint64_t>(gx) * maxks;
     // In the packed argument copy g0 carries the per-split width.
-    Jobs args = jobs;
+    Table args = jobs;
     if (mixed)
         for (int q = 0; q < jobs.n; ++q)
             args.j[q].g0 = (q + 1 < jobs.n ? jobs.j[q + 1].g0 : gx) - jobs.j[q].g0;
-    const auto kernel = mixed ? fp4_gemv<RB, MT, true> : fp4_gemv<RB, MT, false>;
+    const auto kernel = mixed ? fp4_gemv<RB, MT, true, Table> : fp4_gemv<RB, MT, false, Table>;
     const dim3 grid = mixed ? dim3(gemv.blocks()) : dim3(gx, maxks, fused ? 2 : 1);
     e = launch_pdl_smem(kernel, grid, dim3(kWarpsPerBlock * 32),
                         static_cast<std::size_t>(kSlab) * RB * 2048, s, args, gemv, x, in, rows);
@@ -768,7 +787,7 @@ cudaError_t launch_gemv(Jobs& jobs, const float* x, std::uint32_t in, std::uint3
     if (tail) return launch_reduce_norm(jobs, rows, *tail, s);  // nvfp4_dense_rows_norm: one unpacked split job
     const std::size_t n = static_cast<std::size_t>(maxout) * rows;
     const dim3 reductions = pack ? dim3(reduce.blocks()) : dim3(static_cast<unsigned>((n + 255) / 256), static_cast<unsigned>(jobs.n));
-    return launch_pdl(fp4_reduce, reductions, dim3(256), s, jobs, rows, pack ? reduce : PackedRows{});
+    return launch_pdl(fp4_reduce<Table>, reductions, dim3(256), s, jobs, rows, pack ? reduce : PackedRows{});
 }
 
 cudaError_t launch_by_rows(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t rows, cudaStream_t s,
@@ -1009,7 +1028,8 @@ void nvfp4_set_norm_tail(int mode) { g_norm_tail_mode = mode < 0 ? -1 : (mode ? 
 namespace {
 // Shared by the single, fused and multi entry points: builds the job table (split-K partial buffers carved from the
 // workspace) and launches. ks per job is nvfp4_split_k(out, in), independent of rows.
-cudaError_t run_jobs(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t rows, cudaStream_t s,
+template <class Table>
+cudaError_t run_jobs(Table& jobs, const float* x, std::uint32_t in, std::uint32_t rows, cudaStream_t s,
                      const NormTail* tail = nullptr) {
     if (const auto e = cuda::arch::native_nvfp4_status(); e != cudaSuccess) return e;
     std::size_t need = 0;
@@ -1031,9 +1051,36 @@ cudaError_t run_jobs(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t
             off += static_cast<std::size_t>(J.w[1] ? 2 : 1) * J.ks * rows * J.out * 4;
         }
     }
+    if constexpr (std::is_same_v<Table, RoundedJobs>) return launch_gemv<1, 4>(jobs, x, in, rows, s, tail);
     return launch_by_rows(jobs, x, in, rows, s, tail);
 }
 }  // namespace
+
+template <class Table>
+static cudaError_t project_rows(Table& J, const Nvfp4Job* jobs, std::uint32_t n, const float* x,
+                                std::uint32_t rows, cudaStream_t s) {
+    J.n = static_cast<int>(n);
+    for (std::uint32_t q = 0; q < n; ++q) {
+        const DenseWeight& w = jobs[q].w;
+        if (!ok(w, rows) || w.in != jobs[0].w.in) return cudaErrorInvalidValue;
+        J.j[q].w[0] = static_cast<const unsigned char*>(w.data);
+        J.j[q].y = jobs[q].y;
+        J.j[q].resid = jobs[q].residual;
+        J.j[q].gs[0] = w.gscale;
+        J.j[q].gs[1] = 1.0f;
+        J.j[q].out = w.out;
+        J.j[q].ks = w.nvfp4_splits;
+    }
+    return run_jobs(J, x, jobs[0].w.in, rows, s);
+}
+
+cudaError_t nvfp4_dense_rows_round(const Nvfp4Job* jobs, std::uint32_t n, const float* x, std::uint32_t rows,
+                                   const float* bias, cudaStream_t s) {
+    if (!jobs || !x || !n || n > 4 || !rows || rows > 8 || (bias && n != 1)) return cudaErrorInvalidValue;
+    RoundedJobs table{};
+    table.bias = bias;
+    return project_rows(table, jobs, n, x, rows, s);
+}
 
 cudaError_t nvfp4_dense_rows_multi(const Nvfp4Job* jobs, std::uint32_t n, const float* x, std::uint32_t rows, cudaStream_t s) {
     if (n == 0 || n > 4) return cudaErrorInvalidValue;
@@ -1052,20 +1099,7 @@ cudaError_t nvfp4_dense_rows_multi(const Nvfp4Job* jobs, std::uint32_t n, const 
             });
     }
     Jobs J{};
-    J.n = static_cast<int>(n);
-    for (std::uint32_t q = 0; q < n; ++q) {
-        const DenseWeight& w = jobs[q].w;
-        if (!ok(w, rows) || w.in != jobs[0].w.in) return cudaErrorInvalidValue;
-        J.j[q].w[0] = static_cast<const unsigned char*>(w.data);
-        J.j[q].w[1] = nullptr;
-        J.j[q].y = jobs[q].y;
-        J.j[q].resid = jobs[q].residual;
-        J.j[q].gs[0] = w.gscale;
-        J.j[q].gs[1] = 1.0f;
-        J.j[q].out = w.out;
-        J.j[q].ks = w.nvfp4_splits;
-    }
-    return run_jobs(J, x, jobs[0].w.in, rows, s);
+    return project_rows(J, jobs, n, x, rows, s);
 }
 
 cudaError_t nvfp4_dense_rows(const DenseWeight& w, const float* x, float* y, std::uint32_t rows, const float* residual,

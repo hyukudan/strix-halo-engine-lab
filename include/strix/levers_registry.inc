@@ -1255,6 +1255,7 @@
 {"STRIX_HY4_CUDA_FUSE_VB_A8", "text", "off", "unclassified", ""},
 {"STRIX_HY4_CUDA_GRAPHS", "flag", "on", "unclassified", ""},
 {"STRIX_HY4_CUDA_HC_TILE2", "flag", "off", "unclassified", ""},
+{"STRIX_HY4_CUDA_INLINE_ROUND", "flag", "off", "turbo", "docs/models/hy4-flash/README.md"},
 {"STRIX_HY4_CUDA_MMA1_MIN_ROWS", "number", "site", "unclassified", ""},
 {"STRIX_HY4_CUDA_MMA1_R2", "flag", "on", "unclassified", ""},
 {"STRIX_HY4_CUDA_NVFP4_DENSE", "text", "site", "unclassified", "docs/optimizations.md"},

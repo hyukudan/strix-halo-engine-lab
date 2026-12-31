@@ -15,7 +15,7 @@
                 if (ks == 1 && J.w[1] == nullptr) {
                     float v = __fmul_rn(acc[mt][rb][q], gs0);
                     if (resid != nullptr) v = __fadd_rn(resid[static_cast<std::size_t>(n) * out + o], v);
-                    y[static_cast<std::size_t>(n) * out + o] = v;
+                    y[static_cast<std::size_t>(n) * out + o] = finish_projection(jobs, waited, v, o);
                 } else {
                     part[((static_cast<std::size_t>(blockIdx.z) * ks + kidx) * rows + n) * out + o] = acc[mt][rb][q];
                 }

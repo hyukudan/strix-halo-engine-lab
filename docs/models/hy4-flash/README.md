@@ -280,6 +280,12 @@ receipt; EXACT refuses it, and a router compacted by `STRIX_HY4_ROUTER_BF16=1` k
 on USB4 with token IDs matching `--no-mtp`. The evidence applies to the reported greedy workload.
 Sampled-request parity on the device pair and broader serving qualification remain pending.
 
+### CUDA NVFP4 rounding
+
+On CUDA, `STRIX_HY4_CUDA_INLINE_ROUND=1` folds the requested BF16 rounding into the final
+NVFP4 projection store for TURBO decode and verification (1–8 rows). Column bias precedes
+rounding. The default (`0`) keeps separate launches pending device parity checks.
+
 ### Rot-lut pack (explicit draft)
 
 `STRIX_ROT_LUT_PACK=PACK` (unset by default; FAST or TURBO by the pack's first gate) binds a checked rot-lut pack

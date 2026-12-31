@@ -16,6 +16,7 @@
 
 #include "strix/cuda_core/norms.hpp"
 #include "strix/cuda_core/nvfp4.hpp"
+#include "strix/numeric/declared.hpp"
 #include "pdl_harness.cuh"
 
 namespace cc = strix::cuda_core;
@@ -162,6 +163,28 @@ static void test_shape(std::uint32_t out, std::uint32_t in, std::mt19937& rng) {
         bool same = std::memcmp(ya.data(), y32.data(), ya.size() * 4) == 0;
         for (std::size_t i = 0; i < yb.size(); ++i) same = same && yb[i] == res[i] + y32[i];
         expect(same, "multi-job launch bitwise == separate calls (plain + residual)");
+
+        // Exercise both final stores in one grid, with each job's own split order as reference.
+        cc::Nvfp4Job mixed[2] = {{W, d_y, nullptr}, {W, d_y2, nullptr}};
+        mixed[0].w.nvfp4_splits = 1;
+        mixed[1].w.nvfp4_splits = 2;
+        CK(cc::nvfp4_dense_rows_multi(mixed, 2, d_x, 5, 0));
+        CK(cudaMemcpy(ya.data(), d_y, ya.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(yb.data(), d_y2, yb.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cc::nvfp4_dense_rows_round(mixed, 2, d_x, 5, nullptr, 0));
+        const auto check_round = [&](const cc::Nvfp4Job& job, const std::vector<float>& ref, bool bias) {
+            CK(cudaMemcpy(y.data(), job.y, ref.size() * 4, cudaMemcpyDeviceToHost));
+            for (std::size_t i = 0; i < ref.size(); ++i) {
+                const float expected = strix::numeric::round_to_bf16(bias ? ref[i] + res[i % out] : ref[i]);
+                if (std::memcmp(&expected, &y[i], sizeof(float))) return false;
+            }
+            return true;
+        };
+        expect(check_round(mixed[0], ya, false) && check_round(mixed[1], yb, false), "mixed inline BF16");
+        for (unsigned j = 0; j < 2; ++j) {
+            CK(cc::nvfp4_dense_rows_round(&mixed[j], 1, d_x, 5, d_res, 0));
+            expect(check_round(mixed[j], j ? yb : ya, true), "inline column bias then BF16");
+        }
         cudaFree(d_y2);
     }
     {
