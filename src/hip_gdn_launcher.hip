@@ -3297,6 +3297,18 @@ void emit_gdn_recurrent_layout(const PreparedGdnLaunch& row, HipGdnRecurrentLayo
     check_hip(hipGetLastError(), "HIP GDN recurrent LDS layout launch");
 }
 
+// Only the input source changes. Keep the direct wave8 output count and weight prefetch depth.
+struct GdnStagedInput : GdnInputRowsSite<1U> {
+    static constexpr unsigned outs = 1U, prefetch = 1U;
+    static constexpr bool stage_single_row = true;
+};
+
+bool gdn_stage_input(const PreparedGdnLaunch& prepared) {
+    static const bool enabled = envcfg::flag("STRIX_GDN_WAVE8_REUSE", false);
+    return enabled && gdn::r1_stage_input(prepared.hidden, prepared.input.address,
+        q8_rows::kStageBytes, prepared.graph_capture);
+}
+
 // R1 input projections in one q8_rows launch (the rows contract of the window and prompt sites, so R1 rows
 // match them). Dense A8 (a8): every Q8_0 / GSQ matrix of qkv, z, beta, alpha. Exact (!a8): the four Q8_0
 // matrices of an all-Q8_0 layer; each output keeps the leaves, FMA chain, tree and BF16-rounded store of
@@ -3324,6 +3336,8 @@ void launch_gdn_r1_inputs(const PreparedGdnLaunch& prepared, bool a8, hipStream_
     in.width = prepared.hidden; in.outputs = in.segments.first[in.segments.count];
     if (auto* pair = dist::lockstep::column_execution(stream))
         launch_gdn_head_slice(in, prepared.key_heads * prepared.head_dim, *pair);
+    else if (!a8 && gdn_stage_input(prepared))
+        q8_rows::launch_resident_q8_rows(GdnStagedInput{in}, planes4, false, stream);
     else q8_rows::launch_resident_q8_rows(in, planes4, a8, stream);
     check_hip(hipGetLastError(), a8 ? "HIP GDN dense A8 input projection launch" : "HIP GDN R1 input projection rows launch");
 }
@@ -3342,7 +3356,7 @@ bool gdn_r1_input_rows(const PreparedGdnLaunch& prepared, const HipGdnLauncherCo
         .row_form = prepared.projection_mode == ProjectionMode::prefetch8_wave8,
         .lossy_registration = q6p::registered_count() != 0U || q6p::iu4::count() != 0U || q6p::iu4::tap_active(),
         .hidden = prepared.hidden, .q8_0 = {q8(t.qkv), q8(t.z), q8(t.beta), q8(t.alpha)},
-        .allow_qkv_z = allow_qkv_z});
+        .allow_qkv_z = allow_qkv_z || gdn_stage_input(prepared)});
 }
 
 void emit_gdn_sequence(const PreparedGdnLaunch& prepared, const HipGdnLauncherConfig& config,

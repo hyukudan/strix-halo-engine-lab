@@ -1,5 +1,13 @@
 # Known input windows
 
+For single-token HIP decode, `STRIX_GDN_WAVE8_REUSE=1` experiments with staging
+the BF16 input once per persistent block across Q8_0 QKV and Z rows. Q8_0 gates
+join the launch. Other gates keep their own reductions. This requires wave8,
+16-byte input alignment and a whole row fitting the staging budget.
+`STRIX_GDN_R1_INPUT_ROWS=0` vetoes it. Unset or set the reuse switch to 0 for
+the incumbent schedule. Device identity and performance remain unqualified.
+Window and prompt schedules are unchanged.
+
 The experimental known-prefix window compiles one layer-major traversal for 2, 4 or 8
 already known inputs of one request. It does not predict the next greedy token.
 The existing serial and speculative-verify APIs retain their behavior. The explicit `--known-prefix-window` command-line route now connects the native

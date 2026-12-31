@@ -29,6 +29,14 @@ constexpr strix::gdn::R1InputRowsQuery admitted() {
 
 int main() {
     using strix::gdn::r1_input_rows;
+    using strix::gdn::r1_stage_input;
+    static_assert(r1_stage_input(2048, 16, 4096, false));
+    static_assert(!r1_stage_input(2048, 16, 4095, false));
+    static_assert(!r1_stage_input(2048, 18, 4096, false));
+    static_assert(!r1_stage_input(2048, 0, 4096, false));
+    static_assert(!r1_stage_input(2016, 16, 4096, false));
+    static_assert(!r1_stage_input(0, 16, 4096, false));
+    static_assert(!r1_stage_input(2048, 16, 4096, true));
     static_assert(r1_input_rows(admitted()), "all-Q8_0 row form admits the rows launch");
     expect(r1_input_rows(admitted()), "all-Q8_0 row form");
     for (const unsigned hidden : {256U, 2048U, 3072U, 4096U, 5120U}) {
