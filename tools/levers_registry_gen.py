@@ -314,8 +314,6 @@ SITE_TIERS = {
     # Replay launch structure only: one fused scatter+gather launch, same words, checksums and headers.
     "STRIX_DIST_GPU_FUSED_PAIR": "exact",
     # Single-ioctl SGU_IOC_STEP batching and 1D ring collective routing: bit-exact transport scheduling.
-    # NemoChonk Flash next-layer landing prefetch: prioritize non-resident experts from previous chunk (placement only).
-    "STRIX_F422_PREFETCH_MISSES": "exact",
     "STRIX_DIST_GPU_BATCH_STEP": "exact",
     "STRIX_DIST_HOST_RX_TRYLOCK": "exact",
     "STRIX_DIST_COLLECTIVE_TOPOLOGY": "exact",
@@ -417,6 +415,8 @@ SITE_TIERS = {
     "STRIX_HYBRID_ROT_LUT_TIER": "exact",
     # NemoChonk Flash 422B: pass exp_cnt_ hit weights to ts_dg_make_resident_weighted (exact placement only, default off).
     "STRIX_F422_WEIGHTED_HOLD": "exact",
+    # NemoChonk Flash next-layer landing prefetch: prioritize non-resident experts from previous chunk (placement only).
+    "STRIX_F422_PREFETCH_MISSES": "exact",
 }
 
 

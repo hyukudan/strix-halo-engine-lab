@@ -9462,6 +9462,12 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-runtime-tier-plan-tests)
     add_test(NAME strix-runtime-tier-plan-tests COMMAND strix-runtime-tier-plan-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/models/nemochonk_flash_422b.toml")
+
+    add_executable(strix-nemochonk-seed-demotion-tests tests/nemochonk_seed_demotion_tests.cpp)
+    target_include_directories(strix-nemochonk-seed-demotion-tests PRIVATE include src)
+    target_link_libraries(strix-nemochonk-seed-demotion-tests PRIVATE strix_runtime_tier)
+    strix_target_warnings(strix-nemochonk-seed-demotion-tests)
+    add_test(NAME strix-nemochonk-seed-demotion-tests COMMAND strix-nemochonk-seed-demotion-tests)
 endif()
 
 # ---- qwen35 model family module (optional; host contract only, backends consume include/strix/qwen35/config.hpp) ----
