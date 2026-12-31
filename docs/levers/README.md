@@ -1592,7 +1592,9 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_ROWS_EXPERT_UNION` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_SCREENED_LM_HEAD` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_SEAM_BF16` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
+| `STRIX_HY4_SELECT_RADIX3` | text | off | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_SERVE_PROMPT_BAND` | flag | on | unclassified | `docs/models/hy4-flash/README.es.md` |
+| `STRIX_HY4_SKEYS_TILE` | choice | site | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_SPEC_SUFFIX_TAIL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_TP_ALLREDUCE85` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_TP_DEVICE_EXCHANGE` | flag | off | unclassified | `docs/models/hy4-flash/README.md` |

@@ -249,6 +249,11 @@ tensor-parallel step. Startup prints `hy4 serve tp2 ... speculation=... [priced 
 link=...] prompt=... head=...`. Tensor-parallel ranks
 refuse `STRIX_HY4_PROMPT_Q8_F16` and a rot-lut pack that covers the head.
 
+`STRIX_HY4_SELECT_RADIX3=1` enables experimental three-pass selection on ordered prefill group keys.
+Ties favor lower indices. The default segmented selector remains in use when disabled.
+`STRIX_HY4_SKEYS_TILE=256` independently limits prefill score and histogram scratch to 256 rows
+(default 0, full window). Both options await device parity and timing checks.
+
 `STRIX_HY4_PF_INDEX_WMMA=1` opts into experimental BF16 WMMA group scoring for indexed prefill
 on gfx1151 wave32. Windows need at least eight sparse rows and more visible groups than the
 selection budget. The scorer recomputes candidates around the cutoff in scalar order and uses

@@ -279,6 +279,8 @@ struct Forward::Impl {
     bool int4_g128_fp32_ref = strix::envcfg::strict_flag("STRIX_HY4_INT4_G128_FP32_REF", false);
     // Opt-in W4A4 iu4 (fwht128, v_wmma_i32_16x16x16_iu4 @ 118.8 TOPS) MoE prefill for native int4_g128 checkpoints.
     bool pf_w4a4_int4 = strix::envcfg::strict_flag("STRIX_HY4_PF_W4A4_INT4", false);
+    bool select_radix3 = strix::envcfg::strict_flag("STRIX_HY4_SELECT_RADIX3", false);
+    unsigned skeys_tile = strix::envcfg::choice("STRIX_HY4_SKEYS_TILE", {"0", "256"}, 0) ? 256U : 0U;
     bool pf_index_wmma = strix::envcfg::strict_flag("STRIX_HY4_PF_INDEX_WMMA", false) &&
                          strix::attn_core::group_scan::wmma_device();
     // STRIX_HY4_PF_CONCAT: 0-ULP zero-copy sibling Q8A8 projection concatenation (0=off, 1=all attn siblings, 2=small siblings only).
@@ -1398,7 +1400,8 @@ struct Forward::Impl {
         }
         pr.ik = alloc<float>(R * kIdxDim); pr.pooled = alloc<float>(R / kIdxRatio * kIdxDim);
         pr.iq = alloc<float>(R * kIdxHeads * kIdxDim); pr.hwraw = alloc<float>(R * kIdxHeads);
-        pr.skeys = alloc<std::uint32_t>(R * group_cap); pr.hist0 = alloc<std::uint32_t>(R * 256U);
+        const auto score_rows = skeys_tile ? std::min<std::size_t>(R, skeys_tile) : R;
+        pr.skeys = alloc<std::uint32_t>(score_rows * group_cap); pr.hist0 = alloc<std::uint32_t>(score_rows * 256U);
         pr.ilist = alloc<std::uint32_t>(R * kIndexListStride); pr.list_n = alloc<std::uint32_t>(R);
         pr.erows = alloc<std::uint8_t>(R * std::size_t{c.engram_heads()} * engram_raw_row_bytes()); pr.gate_off = alloc<std::uint8_t>(R);
         void* goh = nullptr;
@@ -4286,30 +4289,47 @@ struct Forward::Impl {
     // of each row's visible groups, G6 select -> pr.ilist [n][stride] / pr.list_n [n].
     void index_select_rows(std::uint32_t l, std::uint32_t p, std::uint32_t n, std::uint32_t a) {
         namespace rp = strix::ops::rope;
-        namespace gs = strix::attn_core::group_scan;
         linear_rows(blk(l, "indexer.attn_q_b.weight"), pr.qa + std::size_t{a} * c.q_lora, c.q_lora, kIdxHeads * kIdxDim, n, pr.iq);
         const auto [cs_idx, sn_idx] = rope_tables_for_slot(bound, true, p, p + n);
         rp::launch<rp::Round::bf16>({pr.iq, n, kIdxHeads, kIdxHeads * kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cs_idx, sn_idx, iota + p, false},
                                     s);
         linear_rows(blk(l, "indexer.proj.weight"), pr.xn + std::size_t{a} * c.hidden, c.hidden, kIdxHeads, n, pr.hwraw, false);
+        // Stream order makes score scratch reusable once the preceding tile has emitted its lists.
+        for (unsigned offset = 0; offset < n;) {
+            const unsigned rows = skeys_tile ? std::min(skeys_tile, n - offset) : n;
+            index_score_tile(l, p + offset, rows, offset);
+            offset += rows;
+        }
+    }
+
+    void index_score_tile(unsigned l, unsigned p, unsigned n, unsigned offset) {
+        namespace gs = strix::attn_core::group_scan;
+        const auto* query = pr.iq + std::size_t{offset} * kIdxHeads * kIdxDim;
+        const auto* weights = pr.hwraw + std::size_t{offset} * kIdxHeads;
+        auto* counts = pr.list_n + offset;
         const unsigned P = gi::visible_groups(preset::indexer, p + n - 1U);
         bool scored = false;
         if (pf_index_wmma) {
-            // list_n is dead until enqueue_select overwrites every row.
-            check(hipMemsetAsync(pr.list_n, 0, sizeof(std::uint32_t), s), "group key bound clear");
-            scored = gs::try_group_wmma<ScanView>({ScanRows{gkeys[l], iota + p}, pr.iq, pr.hwraw, pr.skeys,
-                                                   pr.hist0, pr.list_n, n, group_cap, P},
+            // Only this tile's counts are dead until selection.
+            check(hipMemsetAsync(counts, 0, sizeof(std::uint32_t), s), "group key bound clear");
+            scored = gs::try_group_wmma<ScanView>({ScanRows{gkeys[l], iota + p}, query, weights, pr.skeys,
+                                                   pr.hist0, counts, n, group_cap, P},
                                                   gi::pick_count(preset::indexer), s);
         }
         if (!scored) {
             check(hipMemsetAsync(pr.hist0, 0, std::size_t{n} * 256U * sizeof(std::uint32_t), s), "score histogram rows clear");
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gs::score_kernel<ScanView>), dim3((P + gs::kThreads - 1U) / gs::kThreads, n), dim3(gs::kThreads), 0, s,
-                               ScanRows{gkeys[l], iota + p}, static_cast<const float*>(pr.iq), static_cast<const float*>(pr.hwraw), pr.skeys, group_cap,
-                               pr.hist0);
+                               ScanRows{gkeys[l], iota + p}, query, weights, pr.skeys, group_cap, pr.hist0);
         }
         check(hipGetLastError(), "group score rows launch");
-        strix::attn_core::group_select::enqueue_select<SelectView>(strix::attn_core::group_select::PositionRows{iota + p}, n, pr.skeys, group_cap,
-                                                                  pr.hist0, pr.ilist, pr.list_n, s);
+        namespace sel = strix::attn_core::group_select;
+        auto* lists = pr.ilist + std::size_t{offset} * kIndexListStride;
+        if (select_radix3 && P > gi::pick_count(preset::indexer)) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(sel::radix3_kernel<SelectView>), dim3(n), dim3(1024), 0, s,
+                                sel::PositionRows{iota + p}, pr.skeys, group_cap, lists, counts);
+        } else {
+            sel::enqueue_select<SelectView>(sel::PositionRows{iota + p}, n, pr.skeys, group_cap, pr.hist0, lists, counts, s);
+        }
         check(hipGetLastError(), "group select rows launch");
     }
 

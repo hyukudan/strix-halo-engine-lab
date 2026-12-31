@@ -15,6 +15,7 @@
 // keys: [rows][key_stride] ordered keys of groups 0 .. P_r - 1; hist0: [rows][256] top-byte histogram of those keys;
 // tokens: [rows][kTokStride]; n_out: [rows] list lengths. Grid: rows blocks of 1024 threads.
 #include "attn_core/select.hpp"
+#include "attn_core/select_radix3.hpp"
 #include "strix/attn/group_indexer.hpp"
 
 #include <hip/hip_runtime.h>
@@ -39,6 +40,22 @@ __global__ __launch_bounds__(1024) void select_kernel(typename V::Rows d, const 
     std::uint32_t* tok = tokens + static_cast<std::size_t>(r) * V::kTokStride;
     select::select_row<select::SegmentPolicy<shape.ratio>>(kr, P, t, k, l, tok, n_out + r,
                                                            select::SegmentStorage{hist, wsum, sh_prefix, sh_rem}, hist0, r);
+}
+
+// Keep the group contract for the tail (AlwaysOwn can have a full group there).
+template <class V>
+__global__ __launch_bounds__(1024) void radix3_kernel(typename V::Rows d, const std::uint32_t* keys, unsigned key_stride,
+                                                       std::uint32_t* tokens, std::uint32_t* n_out) {
+    namespace gi = strix::attn::group_indexer;
+    constexpr auto shape = V::kShape;
+    constexpr unsigned picks = gi::pick_count(shape);
+    static_assert(V::kTokStride >= gi::max_tokens(shape));
+    const unsigned r = blockIdx.x, t = V::tpos(d, r), P = gi::visible_groups(shape, t);
+    auto* tok = tokens + std::size_t{r} * V::kTokStride;
+    select::radix3::select_blocks<1024>(keys + std::size_t{r} * key_stride, P, picks, shape.ratio,
+                                        P * shape.ratio, tok, select::radix3::NoControl{}, true);
+    if (threadIdx.x == 0)
+        select::append_tail<select::SegmentPolicy<shape.ratio>>(P, t, P < picks ? P : picks, tok, n_out + r);
 }
 
 // A ready view for binders whose rows are a device array of query slots.
