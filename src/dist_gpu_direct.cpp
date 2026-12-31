@@ -512,6 +512,25 @@ public:
         // cancellation, which may be requested by another thread.
         const std::lock_guard owner(queue_owner_);
         check_cancelled();
+        try {
+            prepare_chunk(stream, local, g, identity, next, entry, direction);
+            progress_.post([this, x = current_] {
+                try { transfer(x); } catch (const std::exception& e) {
+                    abort_links(e.what());
+                    throw;
+                } catch (...) {
+                    abort_links("unknown error");
+                    throw;
+                }
+            });
+            started_ = true;
+        } catch (const std::exception& e) {
+            cancel(e.what());
+            throw;
+        }
+    }
+    void prepare_chunk(hipStream_t stream, const void* local, const Geometry& g, const ExchangeIdentity& identity,
+                       const Geometry* next, std::uint64_t entry, ExchangeDirection direction) {
         if (next_ >= failed_flag - 1U) throw std::overflow_error("gpu-direct: exchange sequence exhausted");
         *gpu_retired_ = false;
         const std::uint64_t k = next_++;
@@ -537,44 +556,36 @@ public:
             for (std::size_t j = 0; j < used; ++j) current_.ring_sequence[j] = links_[j].take_sequence();
         }
         const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
-        try {
-            if (current_.tx) drain_tx(slot, deadline);
-            if (!current_.preposted) retire_rx(slot, deadline);
-            if (current_.tx) {
-                GpuDirectParts parts;
-                parts.count = static_cast<unsigned>(used);
-                for (std::size_t j = 0; j < used; ++j) {
-                    parts.slot[j] = links_[j].tx + std::size_t{slot} * capacity_;
-                    parts.offset[j] = current_.parts[j].first;
-                    parts.bytes[j] = current_.parts[j].second;
-                }
-                if (timing_) check(hipEventRecord(t_scatter0_, stream), "timing event");
-                untracked_ = true;
-                enqueue_scatter(parts, local, current_.identity, scratch_, produced_device_, stream, policy_.fence);
-                if (timing_) check(hipEventRecord(t_scatter1_, stream), "timing event");
-                check(hipEventRecord(send_ready_[slot], stream), "producer event");
-                sent_[slot] = true;
-                untracked_ = false;
-                trace("start: scatter enqueued, streams", current_.sequence, used);
+        if (current_.tx) drain_tx(slot, deadline);
+        if (!current_.preposted) retire_rx(slot, deadline);
+        if (current_.tx) {
+            GpuDirectParts parts;
+            parts.count = static_cast<unsigned>(used);
+            for (std::size_t j = 0; j < used; ++j) {
+                parts.slot[j] = links_[j].tx + std::size_t{slot} * capacity_;
+                parts.offset[j] = current_.parts[j].first;
+                parts.bytes[j] = current_.parts[j].second;
             }
-            progress_.post([this, x = current_] {
-                try { transfer(x); } catch (const std::exception& e) {
-                    abort_links(e.what());
-                    throw;
-                } catch (...) {
-                    abort_links("unknown error");
-                    throw;
-                }
-            });
-            started_ = true;
-        } catch (const std::exception& e) {
-            cancel(e.what());
-            throw;
+            if (timing_) check(hipEventRecord(t_scatter0_, stream), "timing event");
+            untracked_ = true;
+            enqueue_scatter(parts, local, current_.identity, scratch_, produced_device_, stream, policy_.fence);
+            if (timing_) check(hipEventRecord(t_scatter1_, stream), "timing event");
+            check(hipEventRecord(send_ready_[slot], stream), "producer event");
+            sent_[slot] = true;
+            untracked_ = false;
+            trace("start: scatter enqueued, streams", current_.sequence, used);
         }
     }
     void finish(hipStream_t stream, void* remote) override {
         check_failure();
         if (!started_) throw std::logic_error("gpu-direct: finish() without start()");
+        if (window_active_) {
+            finish_window(stream, remote);
+            return;
+        }
+        finish_chunk(stream, remote);
+    }
+    void finish_chunk(hipStream_t stream, void* remote) {
         started_ = false;
         const auto& x = current_;
         {
@@ -764,7 +775,8 @@ public:
                " depth " + std::to_string(depth_) + " slot " + std::to_string(capacity_) + " min_part " + std::to_string(options_.min_part) +
                " split " + split_rule() + " terminal " + std::to_string(terminal_) +
                " prepost " + std::to_string(policy_.prepost) + " gap " + std::to_string(policy_.prepost && policy_.gap) +
-               " event_witness 1 lazy_tx " + std::to_string(policy_.lazy_tx);
+               " event_witness 1 lazy_tx " + std::to_string(policy_.lazy_tx) +
+               " sliding_window " + std::to_string(policy_.sliding_window);
     }
     [[nodiscard]] std::string split_rule() const {
         if (!options_.weighted) return "equal-64B-ceil";
@@ -1170,11 +1182,141 @@ private:
         else if (deferred) *deferred |= 1U << op.slot;
         else retire_tx(link, op.slot);
     }
-    void transfer(const Exchange& x) {
-        const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
-        std::uint64_t batched = 0;
+    struct Submission {
+        Deadline deadline, t0, t_witness, t_submitted;
+        std::uint64_t batched;
+    };
+    struct Window {
+        std::size_t count = 0, chunk = 0;
+        const std::byte* local = nullptr;
+        ExchangeIdentity identity{};
+        Geometry full{}, tail{};
+        std::optional<Geometry> hint;
+        std::array<Exchange, SGU_MAX_QUEUE_DEPTH> exchanges{};
+        std::array<Submission, SGU_MAX_QUEUE_DEPTH> submissions{};
+    } window_;
+    bool window_active_ = false;
+
+    // The caller owns the slots between jobs. Fill on one stream (one scatter
+    // scratch), then slide by one only after collecting the oldest completion.
+    void stage_window(hipStream_t stream, std::size_t i) {
+        auto id = window_.identity;
+        id.layer += static_cast<std::uint32_t>(i);
+        const auto& g = i + 1U == window_.count ? window_.tail : window_.full;
+        prepare_chunk(stream, window_.local + i * window_.chunk, g, id, nullptr, 0, ExchangeDirection::both);
+        window_.exchanges[i % depth_] = current_;
+    }
+    void post_window(std::size_t head, std::size_t first, std::size_t end) {
+        current_ = window_.exchanges[head % depth_];
+        progress_.post([this, head, first, end] {
+            try {
+                // Supply all available receive credits before waiting on any
+                // producer. An inherited speculative RX already owns its slot.
+                const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
+                std::uint64_t batched = 0;
+                for (auto i = first; i < end; ++i) {
+                    auto& x = window_.exchanges[i % depth_];
+                    submit_rx(x, deadline, batched);
+                    x.preposted = true;
+                }
+                for (auto i = first; i < end; ++i) {
+                    const auto slot = i % depth_;
+                    window_.submissions[slot] = submit_transfer(window_.exchanges[slot]);
+                }
+                // Do not publish a later flag even if EVENT delivered that RX
+                // first. poll_one retains it until its turn. The final hint
+                // may reuse an earlier slot only after its gather was recorded.
+                const auto& oldest = window_.exchanges[head % depth_];
+                auto submission = window_.submissions[head % depth_];
+                submission.batched += batched;
+                if (head != 0) submission.deadline = std::chrono::steady_clock::now() + options_.timeout;
+                if (head + 1U == window_.count && window_.hint) {
+                    auto last = oldest;
+                    last.next = *window_.hint;
+                    prepost_next(last, submission.deadline);
+                }
+                complete_transfer(oldest, submission);
+            } catch (const std::exception& e) {
+                abort_links(e.what());
+                throw;
+            } catch (...) {
+                abort_links("unknown window error");
+                throw;
+            }
+        });
+        started_ = true;
+    }
+    bool start_window(hipStream_t stream, const void* local, std::size_t bytes, const ExchangeIdentity& identity,
+                      unsigned full_rings, unsigned tail_rings) override {
+        if (trace_ || timing_ || depth_ < 2 || bytes <= capacity() || next_direction_ != ExchangeDirection::both)
+            return false;
+        check_failure();
+        if (started_) throw std::logic_error("gpu-direct: window while an exchange is in flight");
+        const auto chunk = capacity() & ~std::size_t{63};
+        if (!chunk || !local || reinterpret_cast<std::uintptr_t>(local) % 4U)
+            throw std::invalid_argument("gpu-direct: invalid window capacity or source");
+        awake_.touch();
+        collect();
+        const auto full = geometry(chunk, full_rings);
+        const auto tail = geometry(1U + (bytes - 1U) % chunk, tail_rings);
+        if (prepost_.valid && !prepost_.geometry.same(full)) {
+            { std::lock_guard lock(stats_mutex_); ++stats_.prepost_misses; }
+            dummy(stream, &full);
+        }
+        const std::lock_guard owner(queue_owner_);
         check_cancelled();
-        trace("transfer: begin", x.sequence);
+        try {
+            window_.count = 1U + (bytes - 1U) / chunk;
+            window_.chunk = chunk;
+            window_.local = static_cast<const std::byte*>(local);
+            window_.identity = identity;
+            window_.full = full;
+            window_.tail = tail;
+            window_.hint.reset();
+            if (window_.count > failed_flag - 1U - next_)
+                throw std::overflow_error("gpu-direct: window sequence exhausted");
+            if (policy_.prepost && hint_bytes_ && hint_bytes_ <= capacity() && next_ + window_.count < failed_flag - 1U)
+                window_.hint = geometry(hint_bytes_, hint_rings_);
+            hint_bytes_ = 0;
+            const auto fill = std::min<std::size_t>(depth_, window_.count);
+            for (std::size_t i = 0; i < fill; ++i) stage_window(stream, i);
+            post_window(0, 0, fill);
+            window_active_ = true;
+        } catch (const std::exception& e) {
+            cancel(e.what());
+            throw;
+        }
+        return true;
+    }
+    void finish_window(hipStream_t stream, void* remote) {
+        try {
+            if (!remote) throw std::invalid_argument("gpu-direct: missing window destination");
+            auto end = std::min<std::size_t>(depth_, window_.count);
+            for (std::size_t i = 0; i < window_.count; ++i) {
+                finish_chunk(stream, static_cast<std::byte*>(remote) + i * window_.chunk);
+                if (i + 1U == window_.count) break;
+                collect();
+                const std::lock_guard owner(queue_owner_);
+                check_cancelled();
+                // prepare_chunk drains even lazy TX and waits for recv_done
+                // before re-recording either event. No worker owns the queue.
+                const auto first = end;
+                if (end < window_.count) stage_window(stream, end++);
+                post_window(i + 1U, first, end);
+            }
+            window_active_ = false;
+            // The final job is still allowed to run, exactly as in eager
+            // finish. Its window storage remains live until collect().
+        } catch (const std::exception& e) {
+            cancel(e.what());
+            throw;
+        }
+    }
+    void transfer(const Exchange& x) {
+        const auto submission = submit_transfer(x);
+        complete_transfer(x, submission);
+    }
+    void submit_rx(const Exchange& x, Deadline deadline, std::uint64_t& batched) {
         // RX first (same sequence and size as the peer's TX), then TX once the producer copy is complete.
         if (x.rx && !x.preposted)
             for (std::size_t j = 0; j < x.used; ++j) {
@@ -1184,6 +1326,13 @@ private:
                 const auto step = run_step(link, batch, "RX SUBMIT", deadline, &batched);
                 link.rx_ops[x.slot] = step.operations[0];
             }
+    }
+    Submission submit_transfer(const Exchange& x) {
+        const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
+        std::uint64_t batched = 0;
+        check_cancelled();
+        trace("transfer: begin", x.sequence);
+        submit_rx(x, deadline, batched);
         trace("transfer: RX submitted", x.sequence);
         // The gap policy moves only independent next-slot work. Always
         // witness the current cached scatter, even on a hit or the last TX.
@@ -1278,7 +1427,10 @@ private:
         }
         trace("transfer: TX submitted", x.sequence);
         if (trace_) times_.submitted = trace_wall_ns();
-        const auto t_submitted = std::chrono::steady_clock::now();
+        return {deadline, t0, t_witness, std::chrono::steady_clock::now(), batched};
+    }
+    void complete_transfer(const Exchange& x, Submission submission) {
+        auto [deadline, t0, t_witness, t_submitted, batched] = submission;
         auto t_flag = t_submitted;
         if (x.rx) {
             std::array<std::uint32_t, gpu_direct_max_links> deferred{};

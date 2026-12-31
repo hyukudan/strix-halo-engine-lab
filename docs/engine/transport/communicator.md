@@ -451,7 +451,14 @@ than the GPU-direct capacity).
   so the delivered bytes, and every reduction that reads them, are those of either path alone. This uses the
   host streams and the GPU-direct rings of a mixed layout together for large messages. `set_routes()` replaces the
   table between exchanges (both ranks, same table); the probe sweeps host shares with `STRIX_PROBE_MIX`.
-- **Receive posted ahead.** Each exchange on the rings posts the next exchange's receive before its own TX
+- **Sliding window** (`STRIX_DIST_GPU_SLIDING_WINDOW=1`, default 0 on both ranks). Experimental
+  EXACT schedule for symmetric multi-chunk GPU-direct payloads, including the ring portion of mixed
+  routes. Fill up to queue depth, gather in sequence and refill a slot only after TX retirement
+  and the gather event. One ordered stream per direction reuses the two checksum scratch areas.
+  Chunk boundaries, layer offsets and headers stay unchanged. Set the same policy on both ranks.
+  `STRIX_DIST_GPU_CHUNK_OVERLAP=0` delays the fill until finish. One-way, trace and GPU timing
+  runs retain the serial schedule. Device identity and performance qualification are pending.
+- **Receive posted ahead.** Outside a sliding window, each symmetric exchange on the rings posts the next exchange's receive before its own TX
   (`STRIX_DIST_GPU_PREPOST`, default on; 0 off). The peer can only send exchange k+1 after receiving exchange k, so it
   always finds its receive descriptors posted.
   - Why: on these controllers a TX that starts while the peer's GPU receive ring is empty can wait about 100-200 ms

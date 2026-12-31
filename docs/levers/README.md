@@ -549,7 +549,7 @@ Removal candidates, not proven dead.
 | `STRIX_DIST_GPU_BATCH_STEP` | flag | on | exact | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_BLOCK_WAIT` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_CABLE_SHARES` | flag | off | exact | `docs/engine/transport/communicator.md` |
-| `STRIX_DIST_GPU_CHUNK_OVERLAP` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_DIST_GPU_CHUNK_OVERLAP` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_DEBUG` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DIST_GPU_EVENT_WITNESS` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_FUSED_PAIR` | flag | on | exact | `docs/engine/transport/communicator.md` |
@@ -560,6 +560,7 @@ Removal candidates, not proven dead.
 | `STRIX_DIST_GPU_QUEUE_LEAN` | flag | on | unclassified | `docs/engine/transport/usb4-gpu-queue-integration.md` |
 | `STRIX_DIST_GPU_RX_LEAD_US` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_SCATTER_FENCE` | text | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_GPU_SLIDING_WINDOW` | flag | off | exact | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_SPIN_US` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_SPREAD_CABLES` | flag | off | exact | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_TIMING` | flag | off | diagnostic | `docs/engine/transport/communicator.md` |

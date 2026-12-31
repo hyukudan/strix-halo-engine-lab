@@ -131,7 +131,18 @@ public:
         return true;
     }
     std::vector<std::pair<std::size_t, unsigned>> predictions;
-    unsigned drains = 0;
+    unsigned drains = 0, windows = 0;
+    std::size_t window_bytes = 0;
+    bool start_window(hipStream_t stream, const void* local, std::size_t bytes, const ExchangeIdentity& id,
+                      unsigned full_rings, unsigned tail_rings) override {
+        if (full_rings != 2 || tail_rings != 2 || id.request != 14U)
+            throw std::runtime_error("window route or identity differs");
+        ++windows;
+        window_bytes = bytes;
+        for (std::size_t i = 0; i < bytes; i += capacity_)
+            start(stream, static_cast<const std::byte*>(local) + i, std::min(capacity_, bytes - i), id);
+        return true;
+    }
     void quiesce(hipStream_t) override { ++drains; }
     void expect_next(std::size_t bytes, unsigned rings) override {
         if (bytes) ++hints;
@@ -155,6 +166,15 @@ public:
         }
     }
     void finish(hipStream_t, void* remote) override {
+        if (window_bytes) {
+            for (std::size_t i = 0; i < window_bytes; i += capacity_) {
+                bytes_ = std::min(capacity_, window_bytes - i);
+                receive(static_cast<std::byte*>(remote) + i);
+            }
+            window_bytes = 0;
+        } else receive(remote);
+    }
+    void receive(void* remote) {
         if (current_ == ExchangeDirection::send) return;
         std::unique_lock lock(wire_->mutex);
         if (!wire_->ready.wait_for(lock, std::chrono::seconds(30), [&] { return !wire_->to[rank_].empty(); }))
@@ -575,7 +595,9 @@ void route_table_overrides() {
 void direct_chunk_overlap() {
     constexpr std::size_t capacity = std::size_t{256} << 10U;
     constexpr std::size_t bytes = 3U * capacity + 65U;
-    for (const bool overlap : {true, false}) {
+    for (const bool window : {false, true}) for (const bool overlap : {true, false}) {
+        if (window) setenv("STRIX_DIST_GPU_SLIDING_WINDOW", "1", 1);
+        else unsetenv("STRIX_DIST_GPU_SLIDING_WINDOW");
         if (overlap) unsetenv("STRIX_DIST_GPU_CHUNK_OVERLAP");
         else setenv("STRIX_DIST_GPU_CHUNK_OVERLAP", "0", 1);
         for (const bool mixed : {false, true}) {
@@ -593,8 +615,10 @@ void direct_chunk_overlap() {
                 const auto early = rank.direct->stats();
                 c.finish(nullptr, in.data());
 
-                if (early.exchanges != (overlap ? 1U : 0U) || early.bytes_tx != (overlap ? capacity : 0U))
-                    throw std::runtime_error("first chunk start differs");
+                if (early.exchanges != (overlap ? (window ? chunks : 1U) : 0U) ||
+                    early.bytes_tx != (overlap ? (window ? device_bytes : capacity) : 0U) ||
+                    rank.direct->windows != (window ? 1U : 0U))
+                    throw std::runtime_error("chunk start differs");
                 const auto final = rank.direct->stats();
                 if (final.exchanges != chunks || final.bytes_tx != device_bytes || final.bytes_rx != device_bytes)
                     throw std::runtime_error("device chunk count or size differs");
@@ -610,6 +634,7 @@ void direct_chunk_overlap() {
         }
     }
     unsetenv("STRIX_DIST_GPU_CHUNK_OVERLAP");
+    unsetenv("STRIX_DIST_GPU_SLIDING_WINDOW");
 }
 
 // Channel borrows the exact host wire owned by Communicator. Any hidden

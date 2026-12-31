@@ -230,7 +230,8 @@
 {"src/cuda/models/minimax/mm_rtx_weights.cpp", 0x6b3d0433e41315e9ULL},
 {"src/cuda/models/minimax/mm_rtx_weights.hpp", 0x443da877ca24bdecULL},
 {"src/cuda/models/minimax/ptxas.bat", 0x1bed18cc1bcf4a37ULL},
-{"src/dist_communicator.cpp", 0xde882b882a72b297ULL},
+// Optional GPU-direct window changes queue scheduling only. MiniMax selectors and wire identities are unchanged.
+{"src/dist_communicator.cpp", 0x78244c3cd639680fULL},
 {"src/ernie/hip/dspark/ernie_dspark_binding.hpp", 0xac82c951c8b47823ULL},
 {"src/ernie/hip/dspark/ernie_dspark_device.hpp", 0xfe8cea9a5494d6d6ULL},
 {"src/hip/weight/trellis_sources.hpp", 0x5b03c79c2e318fb3ULL},

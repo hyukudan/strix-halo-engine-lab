@@ -122,6 +122,10 @@ public:
         return impl != nullptr;
     }
     [[nodiscard]] virtual std::size_t capacity() const noexcept = 0;
+    // Symmetric, capacity-sized chunks. False leaves the ordinary start/finish path untouched.
+    virtual bool start_window(hipStream_t, const void*, std::size_t, const ExchangeIdentity&, unsigned, unsigned) {
+        return false;
+    }
     virtual void start(hipStream_t stream, const void* local, std::size_t bytes, const ExchangeIdentity& identity) = 0;
     virtual void finish(hipStream_t stream, void* remote) = 0;
     [[nodiscard]] virtual std::string name() const = 0;
