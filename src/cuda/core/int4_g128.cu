@@ -2261,11 +2261,11 @@ __global__ __launch_bounds__(256) void a8_int4_g128_imma_prefill_kernel(
     }
 }
 
-// Re-tiles an already-built CSR (`csr.offsets[0..experts]`) into balanced tiles of max size `kImmaTileM = 64`
-// for A8 IMMA MoE prefill (cutting weight re-reads by ~1.6x at p2048 vs 32-token tiles with zero straggler tail!).
+// Both projections must consume the same expert boundaries.
 constexpr std::uint32_t kImmaTileM = 64U;
 
-__global__ __launch_bounds__(256) void build_imma_tiles64_kernel(PrefillCsrPlan csr, std::uint32_t experts) {
+template <unsigned TileM>
+__global__ __launch_bounds__(256) void build_imma_tiles_kernel(PrefillCsrPlan csr, std::uint32_t experts) {
     const unsigned t = threadIdx.x;
     const unsigned w = t >> 5U;
     const unsigned lane = t & 31U;
@@ -2277,7 +2277,7 @@ __global__ __launch_bounds__(256) void build_imma_tiles64_kernel(PrefillCsrPlan 
         const std::uint32_t e = e0 + t;
         const std::uint32_t off = (e < experts) ? csr.offsets[e] : 0U;
         const std::uint32_t cnt = (e < experts) ? (csr.offsets[e + 1U] - off) : 0U;
-        const std::uint32_t nt = (cnt + kImmaTileM - 1U) / kImmaTileM;
+        const std::uint32_t nt = (cnt + TileM - 1U) / TileM;
 
         std::uint32_t inc = nt;
 #pragma unroll
@@ -2305,7 +2305,7 @@ __global__ __launch_bounds__(256) void build_imma_tiles64_kernel(PrefillCsrPlan 
             for (std::uint32_t k = 0U; k < nt; ++k) {
                 if (ex_t + k < csr.max_tiles) {
                     csr.tile_experts[ex_t + k] = e;
-                    csr.tile_begins[ex_t + k] = off + k * kImmaTileM;
+                    csr.tile_begins[ex_t + k] = off + k * TileM;
                 }
             }
         }
@@ -2783,11 +2783,29 @@ __global__ __launch_bounds__(256) void a8_int4_g128_imma_down_kernel(
     }
 }
 
+// Four warps per 32 rows preserve the per-thread accumulator footprint.
+// Double-buffered A + delta/sum cost 320 B/row, weights cost 20 KiB.
+// At 128 rows request 60 KiB dynamically, plus <= 1 KiB static row metadata.
+constexpr int kImmaWideBytes = 128 * 320 + 20 * 1024;
+
+template <unsigned TileM, class Storage>
+__device__ __forceinline__ Storage& imma_storage() {
+    static_assert(TileM == 64 || TileM == 128);
+    static_assert(sizeof(Storage) == TileM * 320 + 20 * 1024);
+    if constexpr (TileM == 128) {
+        extern __shared__ __align__(16) unsigned char imma_bytes[];
+        return *reinterpret_cast<Storage*>(imma_bytes);
+    } else {
+        __shared__ Storage data;
+        return data;
+    }
+}
+
 // C2 v2: 5x16B cp.async.cg.L2::128B (no L2::evict_first) + hoisted row pointers + XOR-swizzled ldmatrix.x4
 // + pipelined mma_s8 gate/up + SwiGLU + A8 quant.
 // Requires 16B-aligned gate/up/x_codes and hidden % 512 == 0 (row_stride % 16 == 0 => 0 OOB bytes on 5x16B = 80B loads).
-// Static SMEM = 40.5 KiB (< 48 KiB -> 2 CTAs/SM), 0-ULP bit-exact vs v1!
-__global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant_v2_kernel(
+template <unsigned TileM>
+__global__ __launch_bounds__(TileM * 4, 128 / TileM) void a8_int4_g128_imma_gate_up_swiglu_quant_v2_kernel(
     const std::int8_t* __restrict__ x_codes, const float* __restrict__ x_deltas,
     const std::int32_t* __restrict__ x_sums, const std::uint8_t* __restrict__ gate,
     const std::uint8_t* __restrict__ up, PrefillCsrPlan csr, std::uint32_t hidden,
@@ -2799,7 +2817,7 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant
     const std::uint32_t begin = csr.tile_begins[tid];
     const std::uint32_t end = csr.tile_begins[tid + 1U];
     const std::uint32_t count = end - begin;
-    if (count == 0U) return;
+    if (count == 0U || count > TileM) return;
 
     const std::uint32_t expert = csr.tile_experts[tid];
     const std::uint32_t out0 = blockIdx.x * 64U;
@@ -2810,22 +2828,22 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant
 
     union Smem {
         struct {
-            __align__(16) uint4 a[2][kImmaTileM][8];          // 16,384 B (XOR-swizzled: w4 ^ (r & 7))
-            __align__(16) std::uint32_t w[2][2][64][20];      // 20,480 B (5x16B cp.async.cg, scales inline!)
-            __align__(16) float delta[2][kImmaTileM][4];      //  2,048 B
-            __align__(16) std::int32_t sum[2][kImmaTileM][4]; //  2,048 B
+            __align__(16) uint4 a[2][TileM][8];
+            __align__(16) std::uint32_t w[2][2][64][20];
+            __align__(16) float delta[2][TileM][4];
+            __align__(16) std::int32_t sum[2][TileM][4];
         } main;
-        float act[kImmaTileM][65];                            // 16,640 B
+        float act[TileM][65];
     };
-    __shared__ Smem sm;
-    __shared__ std::uint32_t s_rows[kImmaTileM];
-    __shared__ std::uint32_t s_slots[kImmaTileM];
+    auto& sm = imma_storage<TileM, Smem>();
+    __shared__ std::uint32_t s_rows[TileM];
+    __shared__ std::uint32_t s_slots[TileM];
 
     const unsigned t = threadIdx.x;
     if (t < count) {
         s_rows[t] = csr.sorted_rows[begin + t];
         s_slots[t] = csr.sorted_slots[begin + t];
-    } else if (t < kImmaTileM) {
+    } else if (t < TileM) {
         s_rows[t] = csr.sorted_rows[begin];
         s_slots[t] = csr.sorted_slots[begin];
     }
@@ -2846,7 +2864,7 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant
     std::uint32_t a_dst0[2];
 #pragma unroll
     for (unsigned k = 0U; k < 2U; ++k) {
-        const unsigned idx = t + k * 256U;
+        const unsigned idx = t + k * (TileM * 4U);
         const unsigned r = idx >> 3U;
         const unsigned w4 = idx & 7U;
         a_base[k] = x_codes + static_cast<std::size_t>(s_rows[r]) * hidden + w4 * 16U;
@@ -2854,7 +2872,7 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant
     }
     const float4* delta_base = nullptr;
     const int4* sum_base = nullptr;
-    if (t < kImmaTileM) {
+    if (t < TileM) {
         const std::size_t row_g4 = static_cast<std::size_t>(s_rows[t]) * (groups32 >> 2U);
         delta_base = reinterpret_cast<const float4*>(x_deltas) + row_g4;
         sum_base = reinterpret_cast<const int4*>(x_sums) + row_g4;
@@ -2863,7 +2881,7 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant
     std::uint32_t w_dst0[3] = {0U, 0U, 0U};
 #pragma unroll
     for (unsigned p = 0U; p < 3U; ++p) {
-        const unsigned i = t + p * 256U;
+        const unsigned i = t + p * (TileM * 4U);
         if (i < 640U) {
             const unsigned row_id = i / 5U;
             const unsigned c5 = i - row_id * 5U;
@@ -2889,7 +2907,7 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant
         for (unsigned k = 0U; k < 2U; ++k) {
             cp_async16_addr(a_dst0[k] + a_buf_off, a_base[k] + a_off);
         }
-        if (t < kImmaTileM) {
+        if (t < TileM) {
             ptx::cp_async16(sm.main.delta[buf][t], delta_base + grp);
             ptx::cp_async16(sm.main.sum[buf][t], sum_base + grp);
         }
@@ -2898,7 +2916,7 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant
         const std::uint32_t w_buf_off = buf ? kWStrideBytes : 0U;
 #pragma unroll
         for (unsigned p = 0U; p < 3U; ++p) {
-            const unsigned i = t + p * 256U;
+            const unsigned i = t + p * (TileM * 4U);
             if (i < 640U) {
                 const std::uint32_t dst = w_dst0[p] + w_buf_off;
                 if (w_base[p] != nullptr) {
@@ -3035,7 +3053,7 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant
 
     const unsigned n_out_groups = (out0 + 32U < intermediate) ? 2U : 1U;
     const unsigned total_work = count * n_out_groups;
-    for (unsigned idx = warp; idx < total_work; idx += 8U) {
+    for (unsigned idx = warp; idx < total_work; idx += TileM / 8U) {
         const unsigned a = (n_out_groups == 2U) ? (idx >> 1U) : idx;
         const unsigned og = (n_out_groups == 2U) ? (idx & 1U) : 0U;
         const float v = sm.act[a][og * 32U + lane];
@@ -3071,12 +3089,11 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant
     }
 }
 
-// C2 v2: BM=64 x BN=128 A8 g32 IMMA down projection (2x fewer CTAs & 2x fewer act_codes reloads vs BN=64!),
+// C2 v2: BM=64/128 x BN=128 A8 g32 IMMA down projection (2x fewer CTAs & 2x fewer act_codes reloads vs BN=64!),
 // 5x16B cp.async.cg.L2::128B (no L2::evict_first), hoisted row pointers, XOR-swizzled ldmatrix.x4, pipelined mma_s8,
 // and optional BF16 rawdots (STRIX_CUDA_INT4_RAW_BF16=1).
-// Static SMEM = 40.25 KiB (< 48 KiB -> 2 CTAs/SM), 0-ULP bit-exact vs v1 (RawBf16=false)!
-template <bool RawBf16>
-__global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
+template <unsigned TileM, bool RawBf16>
+__global__ __launch_bounds__(TileM * 4, 128 / TileM) void a8_int4_g128_imma_down_bn128_kernel(
     const std::int8_t* __restrict__ act_codes, const float* __restrict__ act_deltas,
     const std::int32_t* __restrict__ act_sums, const std::uint8_t* __restrict__ down,
     PrefillCsrPlan csr, std::uint32_t hidden, std::uint32_t intermediate, std::uint32_t top_k,
@@ -3086,7 +3103,7 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
     const std::uint32_t begin = csr.tile_begins[tid];
     const std::uint32_t end = csr.tile_begins[tid + 1U];
     const std::uint32_t count = end - begin;
-    if (count == 0U) return;
+    if (count == 0U || count > TileM) return;
 
     const std::uint32_t expert = csr.tile_experts[tid];
     const std::uint32_t out0 = blockIdx.x * 128U;
@@ -3094,23 +3111,26 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
     const unsigned groups32 = intermediate >> 5U;
     const std::size_t row_stride = static_cast<std::size_t>(groups128) * kBlockBytes;
 
-    __shared__ __align__(16) uint4 smem_a[2][kImmaTileM][8];        // 16,384 B (XOR-swizzled: w4 ^ (r & 7))
-    __shared__ __align__(16) std::uint32_t smem_w[2][128][20];      // 20,480 B (5x16B cp.async.cg, scales inline!)
-    __shared__ __align__(16) float smem_delta[2][kImmaTileM][4];    //  2,048 B
-    __shared__ __align__(16) std::int32_t smem_sum[2][kImmaTileM][4]; // 2,048 B
-    __shared__ std::uint32_t s_assign[kImmaTileM];
+    struct Smem {
+        __align__(16) uint4 a[2][TileM][8];
+        __align__(16) std::uint32_t w[2][128][20];
+        __align__(16) float delta[2][TileM][4];
+        __align__(16) std::int32_t sum[2][TileM][4];
+    };
+    auto& sm = imma_storage<TileM, Smem>();
+    __shared__ std::uint32_t s_assign[TileM];
 
     const unsigned t = threadIdx.x;
     if (t < count) {
         s_assign[t] = csr.sorted_rows[begin + t] * top_k + csr.sorted_slots[begin + t];
-    } else if (t < kImmaTileM) {
+    } else if (t < TileM) {
         s_assign[t] = csr.sorted_rows[begin] * top_k + csr.sorted_slots[begin];
     }
     __syncthreads();
 
     const unsigned warp = t >> 5U;
     const unsigned lane = t & 31U;
-    const unsigned wm = warp >> 2U;      // 0: rows 0..31, 1: rows 32..63
+    const unsigned wm = warp >> 2U;      // Each group of four warps owns 32 rows.
     const unsigned wn = warp & 3U;       // 0..3: cols 0..31, 32..63, 64..95, 96..127 (4 N-tiles/warp!)
     const unsigned g_lane = lane >> 2U;
     const unsigned q_lane = lane & 3U;
@@ -3123,15 +3143,15 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
     std::uint32_t a_dst0[2];
 #pragma unroll
     for (unsigned k = 0U; k < 2U; ++k) {
-        const unsigned idx = t + k * 256U;
+        const unsigned idx = t + k * (TileM * 4U);
         const unsigned r = idx >> 3U;
         const unsigned w4 = idx & 7U;
         a_base[k] = act_codes + static_cast<std::size_t>(s_assign[r]) * intermediate + w4 * 16U;
-        a_dst0[k] = ptx::smem_addr(&smem_a[0][r][w4 ^ (r & 7U)]);
+        a_dst0[k] = ptx::smem_addr(&sm.a[0][r][w4 ^ (r & 7U)]);
     }
     const float4* delta_base = nullptr;
     const int4* sum_base = nullptr;
-    if (t < kImmaTileM) {
+    if (t < TileM) {
         const std::size_t row_g4 = static_cast<std::size_t>(s_assign[t]) * (groups32 >> 2U);
         delta_base = reinterpret_cast<const float4*>(act_deltas) + row_g4;
         sum_base = reinterpret_cast<const int4*>(act_sums) + row_g4;
@@ -3140,20 +3160,20 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
     std::uint32_t w_dst0[3] = {0U, 0U, 0U};
 #pragma unroll
     for (unsigned p = 0U; p < 3U; ++p) {
-        const unsigned i = t + p * 256U;
+        const unsigned i = t + p * (TileM * 4U);
         if (i < 640U) {
             const unsigned oi = i / 5U;
             const unsigned c5 = i - oi * 5U;
             const std::uint32_t o = out0 + oi;
-            w_dst0[p] = ptx::smem_addr(&smem_w[0][oi][c5 * 4U]);
+            w_dst0[p] = ptx::smem_addr(&sm.w[0][oi][c5 * 4U]);
             if (o < hidden) {
                 w_base[p] = down + (static_cast<std::size_t>(expert) * hidden + o) * row_stride +
                             static_cast<std::size_t>(c5) * 16ULL;
             }
         }
     }
-    constexpr std::uint32_t kAStrideBytes = static_cast<std::uint32_t>(sizeof(smem_a[0]));
-    constexpr std::uint32_t kWStrideBytes = static_cast<std::uint32_t>(sizeof(smem_w[0]));
+    constexpr std::uint32_t kAStrideBytes = static_cast<std::uint32_t>(sizeof(sm.a[0]));
+    constexpr std::uint32_t kWStrideBytes = static_cast<std::uint32_t>(sizeof(sm.w[0]));
 
     auto issue_stage = [&](unsigned grp, unsigned buf) {
         const std::size_t a_off = static_cast<std::size_t>(grp) * kGroupSize;
@@ -3162,16 +3182,16 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
         for (unsigned k = 0U; k < 2U; ++k) {
             cp_async16_addr(a_dst0[k] + a_buf_off, a_base[k] + a_off);
         }
-        if (t < kImmaTileM) {
-            ptx::cp_async16(smem_delta[buf][t], delta_base + grp);
-            ptx::cp_async16(smem_sum[buf][t], sum_base + grp);
+        if (t < TileM) {
+            ptx::cp_async16(sm.delta[buf][t], delta_base + grp);
+            ptx::cp_async16(sm.sum[buf][t], sum_base + grp);
         }
         const std::size_t aligned_g_off =
             static_cast<std::size_t>(grp) * kBlockBytes - static_cast<std::size_t>(grp & 3U) * 4ULL;
         const std::uint32_t w_buf_off = buf ? kWStrideBytes : 0U;
 #pragma unroll
         for (unsigned p = 0U; p < 3U; ++p) {
-            const unsigned i = t + p * 256U;
+            const unsigned i = t + p * (TileM * 4U);
             if (i < 640U) {
                 const std::uint32_t dst = w_dst0[p] + w_buf_off;
                 if (w_base[p] != nullptr) {
@@ -3211,8 +3231,8 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
 #pragma unroll
             for (unsigned nt = 0U; nt < 4U; ++nt) {
                 const unsigned c = n_base + nt * 8U + 2U * q_lane;
-                sc0[nt] = __uint_as_float(smem_w[cur][c][w_shift]);
-                sc1[nt] = __uint_as_float(smem_w[cur][c + 1U][w_shift]);
+                sc0[nt] = __uint_as_float(sm.w[cur][c][w_shift]);
+                sc1[nt] = __uint_as_float(sm.w[cur][c + 1U][w_shift]);
             }
             const unsigned r0 = wm * 32U + g_lane;
             const unsigned r1 = r0 + 16U;
@@ -3222,21 +3242,21 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
             for (unsigned sub = 0U; sub < 4U; ++sub) {
                 const unsigned c16 = sub * 2U + a_lane_c16;
                 unsigned af0[4];
-                ptx::ldsm_x4(af0, &smem_a[cur][r_ld0][c16 ^ (r_ld0 & 7U)]);
+                ptx::ldsm_x4(af0, &sm.a[cur][r_ld0][c16 ^ (r_ld0 & 7U)]);
                 const uint4 a0 = make_uint4(af0[0], af0[1], af0[2], af0[3]);
-                const float d0_0 = smem_delta[cur][r0][sub], d0_1 = smem_delta[cur][r0 + 8U][sub];
-                const int sum0_0 = 8 * smem_sum[cur][r0][sub], sum0_1 = 8 * smem_sum[cur][r0 + 8U][sub];
+                const float d0_0 = sm.delta[cur][r0][sub], d0_1 = sm.delta[cur][r0 + 8U][sub];
+                const int sum0_0 = 8 * sm.sum[cur][r0][sub], sum0_1 = 8 * sm.sum[cur][r0 + 8U][sub];
                 uint4 a1{};
                 float d1_0 = 0.0F, d1_1 = 0.0F;
                 int sum1_0 = 0, sum1_1 = 0;
                 if (active_m1) {
                     unsigned af1[4];
-                    ptx::ldsm_x4(af1, &smem_a[cur][r_ld1][c16 ^ (r_ld1 & 7U)]);
+                    ptx::ldsm_x4(af1, &sm.a[cur][r_ld1][c16 ^ (r_ld1 & 7U)]);
                     a1 = make_uint4(af1[0], af1[1], af1[2], af1[3]);
-                    d1_0 = smem_delta[cur][r1][sub];
-                    d1_1 = smem_delta[cur][r1 + 8U][sub];
-                    sum1_0 = 8 * smem_sum[cur][r1][sub];
-                    sum1_1 = 8 * smem_sum[cur][r1 + 8U][sub];
+                    d1_0 = sm.delta[cur][r1][sub];
+                    d1_1 = sm.delta[cur][r1 + 8U][sub];
+                    sum1_0 = 8 * sm.sum[cur][r1][sub];
+                    sum1_1 = 8 * sm.sum[cur][r1 + 8U][sub];
                 }
                 const unsigned w_lo_idx = w_shift + 1U + sub * 4U + (q_lane >> 1U);
                 const unsigned w_hi_idx = w_lo_idx + 2U;
@@ -3244,8 +3264,8 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
 #pragma unroll
                 for (unsigned nt = 0U; nt < 4U; ++nt) {
                     const unsigned wrow = n_base + nt * 8U + g_lane;
-                    const std::uint32_t b0 = unpack4_nibbles_u8x4(smem_w[cur][wrow][w_lo_idx], ql1);
-                    const std::uint32_t b1 = unpack4_nibbles_u8x4(smem_w[cur][wrow][w_hi_idx], ql1);
+                    const std::uint32_t b0 = unpack4_nibbles_u8x4(sm.w[cur][wrow][w_lo_idx], ql1);
+                    const std::uint32_t b1 = unpack4_nibbles_u8x4(sm.w[cur][wrow][w_hi_idx], ql1);
                     int raw0[4], raw1[4];
                     ptx::mma_s8(a0, static_cast<int>(b0), static_cast<int>(b1), raw0);
                     if (active_m1) {
@@ -3733,36 +3753,11 @@ cudaError_t enqueue_moe_prefill_a8_imma(const MoeShape& s, const MoeBindings& b,
         e != cudaSuccess) {
         return e;
     }
-    build_imma_tiles64_kernel<<<1, 256, 0, stream>>>(csr, s.experts);
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
-    if (const cudaError_t e = enqueue_quantize_a8_g32_f32(b.input, s.rows, s.hidden, a8.x_codes, a8.x_deltas,
-                                                          a8.x_sums, b.status, stream);
-        e != cudaSuccess) {
-        return e;
-    }
-
-    const std::uint64_t assign = static_cast<std::uint64_t>(s.rows) * s.top_k;
-    const std::uint64_t tight64 = static_cast<std::uint64_t>(s.experts) + assign / kImmaTileM;
-    const auto bound64 = static_cast<std::uint32_t>(assign < tight64 ? assign : tight64);
-    const std::uint32_t launch_tiles64 = (bound64 < csr.max_tiles) ? bound64 : csr.max_tiles;
-
     const bool v2_on = int4_moe_prefill_v2_enabled();
     const bool gu_v2_ok = v2_on && ((s.hidden % 512U) == 0U) &&
                           ((reinterpret_cast<std::uintptr_t>(b.gate) & 15U) == 0U) &&
                           (b.fused_gate_up || ((reinterpret_cast<std::uintptr_t>(b.up) & 15U) == 0U)) &&
                           ((reinterpret_cast<std::uintptr_t>(a8.x_codes) & 15U) == 0U);
-    const dim3 gu_grid((s.intermediate + 63U) / 64U, launch_tiles64);
-    if (gu_v2_ok) {
-        a8_int4_g128_imma_gate_up_swiglu_quant_v2_kernel<<<gu_grid, 256, 0, stream>>>(
-            a8.x_codes, a8.x_deltas, a8.x_sums, b.gate, b.up, csr, s.hidden, s.intermediate, s.top_k,
-            b.fused_gate_up, b.swiglu_limit, a8.act_codes, a8.act_deltas, a8.act_sums, b.status);
-    } else {
-        a8_int4_g128_imma_gate_up_swiglu_quant_kernel<<<gu_grid, 256, 0, stream>>>(
-            a8.x_codes, a8.x_deltas, a8.x_sums, b.gate, b.up, csr, s.hidden, s.intermediate, s.top_k,
-            b.fused_gate_up, b.swiglu_limit, a8.act_codes, a8.act_deltas, a8.act_sums, b.status);
-    }
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
-
     const bool dn_v2_ok = v2_on && (s.hidden >= 128U) && ((s.intermediate % 512U) == 0U) &&
                           ((reinterpret_cast<std::uintptr_t>(b.down) & 15U) == 0U) &&
                           ((reinterpret_cast<std::uintptr_t>(a8.act_codes) & 15U) == 0U);
@@ -3771,21 +3766,75 @@ cudaError_t enqueue_moe_prefill_a8_imma(const MoeShape& s, const MoeBindings& b,
                              ((reinterpret_cast<std::uintptr_t>(b.rawdots) & 15U) == 0U) &&
                              ((reinterpret_cast<std::uintptr_t>(b.combined) & 15U) == 0U) &&
                              (b.base == nullptr || ((reinterpret_cast<std::uintptr_t>(b.base) & 15U) == 0U));
-    if (dn_v2_ok) {
-        const dim3 dn_grid128((s.hidden + 127U) / 128U, launch_tiles64);
-        if (raw_bf16_ok) {
-            a8_int4_g128_imma_down_bn128_kernel<true><<<dn_grid128, 256, 0, stream>>>(
-                a8.act_codes, a8.act_deltas, a8.act_sums, b.down, csr, s.hidden, s.intermediate, s.top_k, b.rawdots);
+    static const bool tile128 = ::strix::envcfg::strict_flag("STRIX_INT4_G128_TILE128", false);
+    const auto project = [&](auto tile) -> cudaError_t {
+        constexpr unsigned TileM = decltype(tile)::value;
+        constexpr unsigned threads = TileM * 4U;
+        constexpr int bytes = TileM == 128 ? kImmaWideBytes : 0;
+        build_imma_tiles_kernel<TileM><<<1, 256, 0, stream>>>(csr, s.experts);
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
+        if (const cudaError_t e = enqueue_quantize_a8_g32_f32(b.input, s.rows, s.hidden, a8.x_codes, a8.x_deltas,
+                                                              a8.x_sums, b.status, stream);
+            e != cudaSuccess) {
+            return e;
+        }
+
+        const std::uint64_t assign = static_cast<std::uint64_t>(s.rows) * s.top_k;
+        const std::uint64_t tight = static_cast<std::uint64_t>(s.experts) + assign / TileM;
+        const auto bound = static_cast<std::uint32_t>(assign < tight ? assign : tight);
+        const std::uint32_t tile_bound = (bound < csr.max_tiles) ? bound : csr.max_tiles;
+
+        const dim3 gu_grid((s.intermediate + 63U) / 64U, tile_bound);
+        if (gu_v2_ok) {
+            a8_int4_g128_imma_gate_up_swiglu_quant_v2_kernel<TileM><<<gu_grid, threads, bytes, stream>>>(
+                a8.x_codes, a8.x_deltas, a8.x_sums, b.gate, b.up, csr, s.hidden, s.intermediate, s.top_k,
+                b.fused_gate_up, b.swiglu_limit, a8.act_codes, a8.act_deltas, a8.act_sums, b.status);
         } else {
-            a8_int4_g128_imma_down_bn128_kernel<false><<<dn_grid128, 256, 0, stream>>>(
+            a8_int4_g128_imma_gate_up_swiglu_quant_kernel<<<gu_grid, 256, 0, stream>>>(
+                a8.x_codes, a8.x_deltas, a8.x_sums, b.gate, b.up, csr, s.hidden, s.intermediate, s.top_k,
+                b.fused_gate_up, b.swiglu_limit, a8.act_codes, a8.act_deltas, a8.act_sums, b.status);
+        }
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
+
+        if (dn_v2_ok) {
+            const dim3 dn_grid128((s.hidden + 127U) / 128U, tile_bound);
+            if (raw_bf16_ok) {
+                a8_int4_g128_imma_down_bn128_kernel<TileM, true><<<dn_grid128, threads, bytes, stream>>>(
+                    a8.act_codes, a8.act_deltas, a8.act_sums, b.down, csr, s.hidden, s.intermediate, s.top_k, b.rawdots);
+            } else {
+                a8_int4_g128_imma_down_bn128_kernel<TileM, false><<<dn_grid128, threads, bytes, stream>>>(
+                    a8.act_codes, a8.act_deltas, a8.act_sums, b.down, csr, s.hidden, s.intermediate, s.top_k, b.rawdots);
+            }
+        } else {
+            const dim3 dn_grid((s.hidden + 63U) / 64U, tile_bound);
+            a8_int4_g128_imma_down_kernel<<<dn_grid, 256, 0, stream>>>(
                 a8.act_codes, a8.act_deltas, a8.act_sums, b.down, csr, s.hidden, s.intermediate, s.top_k, b.rawdots);
         }
-    } else {
-        const dim3 dn_grid((s.hidden + 63U) / 64U, launch_tiles64);
-        a8_int4_g128_imma_down_kernel<<<dn_grid, 256, 0, stream>>>(
-            a8.act_codes, a8.act_deltas, a8.act_sums, b.down, csr, s.hidden, s.intermediate, s.top_k, b.rawdots);
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
+        return cudaSuccess;
+    };
+
+    // Configure both consumers before retiling. Mixed v1/v2 stays on 64.
+    bool wide = tile128 && s.rows > kImmaTileM && gu_v2_ok && dn_v2_ok;
+    if (wide) {
+        const auto configure = [](auto kernel) {
+            return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kImmaWideBytes);
+        };
+        auto err = configure(a8_int4_g128_imma_gate_up_swiglu_quant_v2_kernel<128>);
+        if (err == cudaSuccess) {
+            err = raw_bf16_ok ? configure(a8_int4_g128_imma_down_bn128_kernel<128, true>)
+                              : configure(a8_int4_g128_imma_down_bn128_kernel<128, false>);
+        }
+        if (err == cudaErrorInvalidValue || err == cudaErrorNotSupported) {
+            (void)cudaGetLastError();
+            wide = false;
+        } else if (err != cudaSuccess) {
+            return err;
+        }
     }
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
+    const auto result = wide ? project(std::integral_constant<unsigned, 128>{})
+                             : project(std::integral_constant<unsigned, kImmaTileM>{});
+    if (result != cudaSuccess) return result;
 
     if (b.combined != nullptr) {
         if (raw_bf16_ok) {
