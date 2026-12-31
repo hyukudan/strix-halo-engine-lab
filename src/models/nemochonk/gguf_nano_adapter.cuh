@@ -3290,10 +3290,12 @@ struct CublasCtx {
     // gfx1151 WMMA fast path: hipblasGemmEx(BF16, BF16 -> BF16, COMPUTE_32F) is ~10x faster than BF16 -> F32!
     mutable std::uint16_t *c_bf16 = nullptr;
     mutable size_t c_bf16_cap = 0;
+    std::function<void()> invalidate_copy15;
     mutable std::uint16_t *moe_c_bf16[kMoeStreams]{};
     mutable size_t moe_c_bf16_cap[kMoeStreams]{};
     void ensure_c_buf(std::uint16_t *&buf, size_t &cap, size_t need) const {
         if (cap >= need) return;
+        if (buf && invalidate_copy15) invalidate_copy15();
         if (buf) (void)hipFree(buf);
         const size_t alloc_n = std::max(need, size_t(1ULL << 20));
         gpu::check(hipMalloc(reinterpret_cast<void **>(&buf), alloc_n * sizeof(std::uint16_t)));
@@ -11914,6 +11916,7 @@ struct NanoRunner {
     CublasCtx cublas;
     DecodeGraph decode_graph;
     DecodeGraph mtp_ar_graph;
+    DecodeGraph copy15_graphs[nano_copy_verify_rows + 1]; // indexed by target rows
     // [neural depth][copied prefix], with row zero reserved for verify-only copies.
     DecodeGraph mtp_copy_graphs[6][strix::lookup::max_draft + 1];
     DecodeGraph mtp_graphs[6]; // 1..5: learned draft depth
@@ -12720,6 +12723,7 @@ struct NanoRunner {
 #endif
         for (auto &g : snap_graphs) g.reset();
         for (auto &g : mtp_graphs) g.reset();
+        reset_copy15_graphs();
         for (auto &row : mtp_copy_graphs)
             for (auto &g : row)
                 g.reset();
@@ -12893,6 +12897,49 @@ struct NanoRunner {
     }
 #endif
 
+    void reset_copy15_graphs() {
+        for (auto &g : copy15_graphs) g.reset();
+    }
+
+    template <class T>
+    void ensure_copy15_buffer(std::unique_ptr<gpu::Buffer<T>> &buf, size_t need) {
+        if (!need || (buf && buf->n >= need)) return;
+        if (buf) reset_copy15_graphs();
+        buf = std::make_unique<gpu::Buffer<T>>(need);
+    }
+
+#ifdef STRIX_NANO_HAS_BLAS
+    void reserve_copy15_dense() {
+        // Only dense projections use the staging buffer. Embeddings, heads and
+        // expert banks have their own kernels and can dwarf the largest GEMM.
+        size_t weights = 0, max_rows = 0;
+        const auto inspect = [&](const ResidentStore &st) {
+            for (const auto &[name, rt] : st.map) {
+                if (!rt.info || rt.info->dims.size() != 2U ||
+                    name == "output.weight" || name == "token_embd.weight") continue;
+                const size_t rows = size_t(rt.info->dims[1]);
+                max_rows = std::max(max_rows, rows);
+                if (rt.dtype == GgmlType::IU4_G64_SOA || rt.dtype == GgmlType::Q8_0_SOA)
+                    weights = std::max(weights, rows * size_t(rt.info->dims[0]));
+            }
+        };
+        inspect(store);
+        if (mtp_drafter) inspect(mtp_drafter->store);
+#ifdef __HIPCC__
+        cublas.invalidate_copy15 = [this] { reset_copy15_graphs(); };
+        cublas.ensure_c_buf(cublas.c_bf16, cublas.c_bf16_cap, nano_copy_verify_rows * max_rows);
+#else
+        const size_t pair_rows = size_t(cfg.experts) + cfg.latent;
+        weights = std::max(weights, pair_rows * cfg.hidden);
+        ensure_copy15_buffer(pf_y_cat, nano_copy_verify_rows * pair_rows);
+        // Widths 9..15 share the 16-row plan but also need padded X and Y.
+        warmup_fp8_dense(nano_copy_verify_rows, nullptr, true);
+        if (mtp_drafter) warmup_fp8_dense(nano_copy_verify_rows, &mtp_drafter->store, true);
+#endif
+        ensure_copy15_buffer(pf.w_bf16_tmp, weights);
+    }
+#endif
+
     void ensure_prefill_scratch(unsigned max_t) {
         if (pf.cap >= max_t) return;
 #ifdef __HIPCC__
@@ -12900,6 +12947,7 @@ struct NanoRunner {
         if (dsa_topk && !score_count)
             throw std::invalid_argument("Nano DSA requires a nonempty score row within 256 MiB");
 #endif
+        reset_copy15_graphs();
         shortcut_runner.reset();
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         ++ep_buffer_epoch;
@@ -13130,6 +13178,7 @@ struct NanoRunner {
 
     void ensure_gdp_snaps(unsigned max_snaps) {
         if (!gdp_snaps.empty() && gdp_snaps.begin()->second.cap >= max_snaps) return;
+        reset_copy15_graphs();
         gdp_snaps.clear();
         for (const auto &[l, st] : gdp_state) {
             GdpSnap sn;
@@ -13221,47 +13270,50 @@ struct NanoRunner {
         }
         ensure_prefill_scratch(std::max(prefill_chunk, max_m));
 #ifdef __HIPCC__
-        // Pre-allocate hip_x16_tmp / hip_x16_act for multislot batch width max_m so
-        // multislot_decode_graph capture (including C=8 verify2) cannot trigger lazy allocations.
-        {
-            const size_t max_k = std::max<size_t>({
-                size_t(cfg.hidden),
-                size_t(local_dinter),
-                size_t(local_shexp_inter),
-                size_t(cfg.latent),
-                size_t(local_gdp_heads) * 64U,
-                size_t(local_attn_heads) * cfg.head_dim,
-            });
-            const size_t q8_t16_bytes =
-                size_t(16U) * max_k + size_t(16U) * ((max_k + 63U) >> 6) * sizeof(float);
-            // Separate from x16 casts, routed packs and the asynchronous shared FFN.
-            if (enable_dense_t16_q8 && C >= strix::nemochonk::nano_launch::t16_verify_slots &&
-                (!dense_t16_q8 || dense_t16_q8->n < q8_t16_bytes))
-                dense_t16_q8 = std::make_unique<gpu::Buffer<std::int8_t>>(q8_t16_bytes);
-            const unsigned moe_tc = std::min(max_m, 64U);
-            const size_t moe_slots = size_t(moe_tc) * std::max<unsigned>(cfg.top_k, 1U);
-            const size_t max_moe_inter = std::max<size_t>(local_moe_inter, 4096U);
-            const size_t moe_q8_bytes = std::max(
-                size_t(moe_tc) * cfg.latent + size_t(moe_tc) * ((cfg.latent + 63U) >> 6) * sizeof(float),
-                moe_slots * max_moe_inter + moe_slots * ((max_moe_inter + 63U) >> 6) * sizeof(float));
-            const size_t mtp_moe_q8_bytes =
-                (with_mtp && mtp_drafter)
-                    ? std::max(size_t(C) * cfg.latent + size_t(C) * ((cfg.latent + 63U) >> 6) * sizeof(float),
-                               size_t(C) * std::max<unsigned>(cfg.top_k, 1U) * 4096U +
-                                   size_t(C) * std::max<unsigned>(cfg.top_k, 1U) * (4096U >> 6) * sizeof(float))
-                    : 0ULL;
-            const size_t q8_need_elems =
-                (std::max({q8_t16_bytes, moe_q8_bytes, mtp_moe_q8_bytes}) + sizeof(_Float16) - 1U) /
-                sizeof(_Float16);
-            const size_t x16_need = std::max(size_t(max_m) * max_k, q8_need_elems);
-            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need)
-                pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
-            const size_t x16_act_need = size_t(max_m) * std::max<size_t>(local_dinter, local_shexp_inter);
-            if (x16_act_need > 0U && (!pf.hip_x16_act || pf.hip_x16_act->n < x16_act_need))
-                pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(x16_act_need);
-        }
+        reserve_graph_scratch(max_m, C, with_mtp);
 #endif
     }
+
+#ifdef __HIPCC__
+    // Reserve casts and packs for the widest replay before any narrower capture.
+    void reserve_graph_scratch(unsigned max_m, unsigned C, bool with_mtp) {
+        const size_t max_k = std::max<size_t>({
+            size_t(cfg.hidden),
+            size_t(local_dinter),
+            size_t(local_shexp_inter),
+            size_t(cfg.latent),
+            size_t(local_gdp_heads) * 64U,
+            size_t(local_attn_heads) * cfg.head_dim,
+        });
+        const size_t q8_t16_bytes =
+            size_t(16U) * max_k + size_t(16U) * ((max_k + 63U) >> 6) * sizeof(float);
+        // Separate from x16 casts, routed packs and the asynchronous shared FFN.
+        if (enable_dense_t16_q8 && C >= strix::nemochonk::nano_launch::t16_verify_slots &&
+            (!dense_t16_q8 || dense_t16_q8->n < q8_t16_bytes))
+            dense_t16_q8 = std::make_unique<gpu::Buffer<std::int8_t>>(q8_t16_bytes);
+        const unsigned moe_tc = std::min(max_m, 64U);
+        const size_t moe_slots = size_t(moe_tc) * std::max<unsigned>(cfg.top_k, 1U);
+        const size_t max_moe_inter = std::max<size_t>(local_moe_inter, 4096U);
+        const size_t moe_q8_bytes = std::max(
+            size_t(moe_tc) * cfg.latent + size_t(moe_tc) * ((cfg.latent + 63U) >> 6) * sizeof(float),
+            moe_slots * max_moe_inter + moe_slots * ((max_moe_inter + 63U) >> 6) * sizeof(float));
+        const size_t mtp_moe_q8_bytes =
+            (with_mtp && mtp_drafter)
+                ? std::max(size_t(C) * cfg.latent + size_t(C) * ((cfg.latent + 63U) >> 6) * sizeof(float),
+                           size_t(C) * std::max<unsigned>(cfg.top_k, 1U) * 4096U +
+                               size_t(C) * std::max<unsigned>(cfg.top_k, 1U) * (4096U >> 6) * sizeof(float))
+                : 0ULL;
+        const size_t q8_need_elems =
+            (std::max({q8_t16_bytes, moe_q8_bytes, mtp_moe_q8_bytes}) + sizeof(_Float16) - 1U) /
+            sizeof(_Float16);
+        const size_t x16_need = std::max(size_t(max_m) * max_k, q8_need_elems);
+        if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need)
+            pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
+        const size_t x16_act_need = size_t(max_m) * std::max<size_t>(local_dinter, local_shexp_inter);
+        if (x16_act_need > 0U && (!pf.hip_x16_act || pf.hip_x16_act->n < x16_act_need))
+            pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(x16_act_need);
+    }
+#endif
 
     void copy_single_state_to_slot(unsigned slot) {
         for (const auto &[l, st] : gdp_state) {
@@ -13517,17 +13569,16 @@ struct NanoRunner {
         size_t capacity = 0;
         unsigned live = 0, stride = 0;
 
-        void reserve(unsigned width, unsigned k, unsigned rows, cudaStream_t stream) {
+        void reserve(NanoRunner &owner, unsigned width, unsigned k, unsigned rows, cudaStream_t stream) {
             if (capacity < size_t(width) * k) {
                 // End every live input at the same boundary. Its zero tail is never overwritten.
                 capacity = size_t(width) * k;
                 const size_t tail = size_t(15) * k;
-                x = std::make_unique<gpu::Buffer<float>>(capacity + tail);
+                owner.ensure_copy15_buffer(x, capacity + tail);
                 gpu::check(cudaMemsetAsync(x->p + capacity, 0, tail * sizeof(float), stream));
                 source = nullptr;
             }
-            if (!y || y->n < size_t(width) * rows)
-                y = std::make_unique<gpu::Buffer<float>>(size_t(width) * rows);
+            owner.ensure_copy15_buffer(y, size_t(width) * rows);
         }
     };
     // Keep captured addresses stable across different graph widths.
@@ -13544,13 +13595,14 @@ struct NanoRunner {
         static const bool fp8_fa = strix::envcfg::strict_flag("STRIX_NANO_FP8_FAST_ACCUM", false);
         auto &slot = fp8_soa_cache[T];
         if (!slot || slot->max_k_dim() < max_k) {
+            if (slot) reset_copy15_graphs();
             // Timing-based Lt selection can change FP8 accumulation order between loads.
             slot = std::make_unique<strix::cuda::core::nvfp4::sm120::FourLtFp8Soa>(
                 T, max_k, 48ULL << 20, /*fast_accum=*/fp8_fa, /*autotune=*/false);
         }
         return slot.get();
     }
-    void warmup_fp8_dense(unsigned T, const ResidentStore *target = nullptr) {
+    void warmup_fp8_dense(unsigned T, const ResidentStore *target = nullptr, bool padded = false) {
         if (!use_fp8_dense() || T <= 8U) return;
         auto *fp8 = get_fp8_soa(fp8_width(T));
         if (!fp8) return;
@@ -13574,8 +13626,8 @@ struct NanoRunner {
                 fp8->warmup_q8(bytes, reinterpret_cast<const __half *>(bytes + need), n, k, stream);
             }
         }
-        if (max_rows && T != fp8_width(T))
-            fp8_padding[fp8_width(T)].reserve(fp8_width(T), fp8->max_k_dim(), max_rows, stream);
+        if (max_rows && (padded || T != fp8_width(T)))
+            fp8_padding[fp8_width(T)].reserve(*this, fp8_width(T), fp8->max_k_dim(), max_rows, stream);
     }
     void stage_weight_bf16_cuda(const ResidentTensor &rt, unsigned rows, unsigned k, std::uint16_t *dst) const {
         const size_t need = size_t(rows) * k;
@@ -13776,7 +13828,7 @@ struct NanoRunner {
                         bool reuse = reuse_x_bf16;
                         if (width != T) {
                             auto &pad = fp8_padding[width];
-                            pad.reserve(width, k, rows, stream);
+                            pad.reserve(*this, width, k, rows, stream);
                             const size_t live = size_t(T) * k;
                             float *staged = pad.x->p + (pad.capacity - live);
                             reuse = reuse && pad.source == X && pad.live == T && pad.stride == k;
@@ -13815,8 +13867,7 @@ struct NanoRunner {
                 }
 #endif
                 const size_t need = size_t(rows) * k;
-                if (!pf.w_bf16_tmp || pf.w_bf16_tmp->n < need)
-                    pf.w_bf16_tmp = std::make_unique<gpu::Buffer<std::uint16_t>>(need);
+                ensure_copy15_buffer(pf.w_bf16_tmp, need);
                 if (type == GgmlType::Q8_0_SOA) {
                     const size_t n_blocks = need / 32U;
                     const auto *bytes = static_cast<const std::uint8_t *>(w);
@@ -16208,10 +16259,8 @@ struct NanoRunner {
                 const unsigned r0 = cfg.experts, r1 = cfg.latent, tot_r = r0 + r1;
                 const size_t w_need = size_t(tot_r) * cfg.hidden;
                 const size_t y_need = size_t(T) * tot_r;
-                if (!pf.w_bf16_tmp || pf.w_bf16_tmp->n < w_need)
-                    pf.w_bf16_tmp = std::make_unique<gpu::Buffer<std::uint16_t>>(w_need);
-                if (!pf_y_cat || pf_y_cat->n < y_need)
-                    pf_y_cat = std::make_unique<gpu::Buffer<float>>(y_need);
+                ensure_copy15_buffer(pf.w_bf16_tmp, w_need);
+                ensure_copy15_buffer(pf_y_cat, y_need);
                 stage_weight_bf16_cuda(store.req(p + "ffn_gate_inp.weight"), r0, cfg.hidden, pf.w_bf16_tmp->p);
                 stage_weight_bf16_cuda(store.req(p + "ffn_latent_down.weight"), r1, cfg.hidden, pf.w_bf16_tmp->p + size_t(r0) * cfg.hidden);
                 cublas.gemm_bf16_f32(pf.w_bf16_tmp->p, pf.x_bf16->p, pf_y_cat->p, T, cfg.hidden, tot_r, stream);
@@ -20915,6 +20964,9 @@ inline int run_main(int argc, char **argv) {
     }
     const bool copy15 = concurrency == 1U && runner.ep_world == 1U && mtp_draft && runner.mtp_drafter &&
                         !use_external && !spec_timing && !profile_decode && strix::envcfg::nano_copy15();
+    const bool copy15_graph = copy15 && use_graph && strix::envcfg::nano_copy15_graph();
+    const bool copy15_pool = copy15 && strix::envcfg::nano_copy15_pool();
+    if (copy15) std::cerr << "COPY15 graph=" << copy15_graph << " pool=" << copy15_pool << '\n';
 #ifdef __HIPCC__
     const bool moe_soa = strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA") != nullptr;
     const bool wide_pair = nano_w2_pair_sparse::wide_requested();
@@ -21206,8 +21258,7 @@ inline int run_main(int argc, char **argv) {
         runner.warmup_fp8_dense(warm_t);
     }
     if (concurrency >= 16U || (concurrency > 1U && use_mtp && (concurrency * 2U) >= 16U)) {
-        if (!runner.pf.w_bf16_tmp || runner.pf.w_bf16_tmp->n < 12288ULL * 4096ULL)
-            runner.pf.w_bf16_tmp = std::make_unique<gpu::Buffer<std::uint16_t>>(12288ULL * 4096ULL);
+        runner.ensure_copy15_buffer(runner.pf.w_bf16_tmp, 12288ULL * 4096ULL);
         if (dense_fmt != DenseFmt::BF16) {
             if (concurrency >= 16U) runner.warmup_fp8_dense(concurrency);
             if (use_mtp && (concurrency * 2U) >= 16U) runner.warmup_fp8_dense(concurrency * 2U);
@@ -21221,6 +21272,12 @@ inline int run_main(int argc, char **argv) {
     if (use_mtp) {
         runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, max_verify_rows));
         runner.ensure_gdp_snaps(snapshot_rows);
+#ifdef __HIPCC__
+        if (copy15_graph) runner.reserve_graph_scratch(snapshot_rows, concurrency, true);
+#endif
+#ifdef STRIX_NANO_HAS_BLAS
+        if (copy15_graph) runner.reserve_copy15_dense();
+#endif
     }
 
     // Keep committed inputs for deferred MTP KV repair. Consecutive hits
@@ -21233,6 +21290,7 @@ inline int run_main(int argc, char **argv) {
             std::unique_ptr<gpu::Buffer<float>> hidden;
         };
         std::vector<Gap> gaps;
+        size_t active = 0; // Unrepaired prefix. Retain the remaining slots until sequence teardown.
     };
     auto try_copy15 = [&](CopySequence &seq, unsigned &pending, unsigned &position, unsigned left,
                           std::vector<unsigned> &ids, auto &emit, size_t &rounds, size_t &drafted, size_t &accepted) {
@@ -21248,8 +21306,13 @@ inline int run_main(int argc, char **argv) {
             transfer(runner.pf.d_tok_ids->p, rows.data(), rows.size_bytes(), STRIX_GN_API(MemcpyHostToDevice));
             transfer(runner.d_pos.p, &start, sizeof(start), STRIX_GN_API(MemcpyHostToDevice));
             const unsigned n = unsigned(rows.size());
-            runner.forward_batch_device(n, runner.d_pos.p, true); // saves every non-final GDP row
-            runner.argmax_batch_device(runner.pf.h_all->p, n);
+            // Only stable runner allocations enter capture. IDs and position change each round.
+            auto body = [&] {
+                runner.forward_batch_device(n, runner.d_pos.p, true); // saves every non-final GDP row
+                runner.argmax_batch_device(runner.pf.h_all->p, n);
+            };
+            if (copy15_graph) runner.copy15_graphs[n].launch(runner.stream, body);
+            else body();
             unsigned invalid = 0;
             transfer(target.data(), runner.d_batch_best_id.p, target.size_bytes(), STRIX_GN_API(MemcpyDeviceToHost));
             transfer(&invalid, runner.bad_flag.p, sizeof(invalid), STRIX_GN_API(MemcpyDeviceToHost));
@@ -21257,13 +21320,17 @@ inline int run_main(int argc, char **argv) {
             if (invalid) throw std::runtime_error("non-finite logits during copy verification");
         };
         auto miss = [&](unsigned) {
-            for (const auto &gap : seq.gaps) {
+            for (size_t i = 0; i < seq.active; ++i) {
+                const auto &gap = seq.gaps[i];
                 transfer(runner.pf.d_tok_ids->p, ids.data() + gap.offset, gap.count * sizeof(unsigned),
                          STRIX_GN_API(MemcpyHostToDevice));
                 transfer(runner.d_pos.p, &gap.start, sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice));
                 runner.warm_mtp_kv_batch(gap.count, runner.pf.d_tok_ids->p, gap.hidden->p, runner.d_pos.p, mtp_h_first);
             }
-            seq.gaps.clear();
+            // Repair is queued on runner.stream. No slot is touched again until
+            // verify synchronizes that stream on the next hit, even across repeated misses.
+            seq.active = 0;
+            if (!copy15_pool) seq.gaps.clear();
             seq.loop->append(std::span(&pending, 1));
         };
         const auto result = seq.loop->try_copy(pending, position, ctx, left, std::array{set.cfg.eos_id},
@@ -21285,12 +21352,19 @@ inline int run_main(int argc, char **argv) {
         if (pending != set.cfg.eos_id && left > result.accepted + 1U) {
             const unsigned count = position - start;
             const float *h = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
-            auto saved = std::make_unique<gpu::Buffer<float>>(count * width);
+            if (seq.active == seq.gaps.size()) seq.gaps.emplace_back();
+            auto &gap = seq.gaps[seq.active];
+            auto &saved = gap.hidden;
+            if (!saved || saved->n < count * width)
+                saved = std::make_unique<gpu::Buffer<float>>(count * width);
             const size_t bytes = width * sizeof(float);
             transfer(saved->p, runner.mtp_prev_h.p, bytes, STRIX_GN_API(MemcpyDeviceToDevice));
             if (count > 1) transfer(saved->p + width, h, (count - 1) * bytes, STRIX_GN_API(MemcpyDeviceToDevice));
             transfer(runner.mtp_prev_h.p, h + (count - 1) * width, bytes, STRIX_GN_API(MemcpyDeviceToDevice));
-            seq.gaps.push_back({start - 1U, count, offset, std::move(saved)});
+            gap.start = start - 1U;
+            gap.count = count;
+            gap.offset = offset;
+            ++seq.active;
         }
         return true;
     };

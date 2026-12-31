@@ -352,7 +352,7 @@ Set to `0` and restart to restore the incumbent.
 
 `STRIX_MOE_B17_UP_READAHEAD=1` lets the shared B17 Q8_1 dedup128 W1 kernel
 load the next expert's block before the current FP32 reduction and store.
-Applies to rows of at most 32 blocks. An eligible W1 transpose takes precedence.
+Applies to rows of at most 32 blocks. Combines with eligible W1 transpose.
 The reduction order is unchanged. Default off pending device identity and timing
 checks. Set to `0` and restart to restore the incumbent schedule.
 
@@ -451,6 +451,11 @@ into a separate policy (default off). It supersedes the n-gram and adaptive
 depth settings outside profiling and speculative timing. Matches of 16 tokens
 allow up to 15 candidates, matches of 3–15 allow up to three. Hits run target
 verification only. The next miss repairs skipped drafter KV and drafts one token.
+Within COPY15, `STRIX_NANO_COPY15_GRAPH=1` captures target verification and
+argmax per row count unless `--no-graph` is set. `STRIX_NANO_COPY15_POOL=1`
+retains hidden buffers per sequence up to the peak number of outstanding gaps.
+Each slot grows to its largest committed width and is reused only after repair
+and the next verification fence. Both default off. Set either to `0` to disable it.
 Decode graphs default on (`--no-graph`), including eligible EP2 batches through
 eight rows (`STRIX_NANO_EP2_GRAPH_T8=0` restores the four-row limit).
 Nano single-sequence verification can prioritize split KV for 9–16 rows with

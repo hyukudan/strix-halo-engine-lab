@@ -582,23 +582,21 @@ inline void launch_moe_b17_up_dedup128_q8_1(
     unsigned dedup_grid_y,
     stream_t stream,
     unsigned experts = 0U) {
-    if constexpr (RPB == 16 && MAX_T <= 8) {
-        if (inter % RPB == 0U && strix::envcfg::moe_b17_w1_transpose()) {
-            moe_b17_up_dedup128_q8_1_kernel<RPB, MAX_T, true><<<dim3((inter + RPB - 1U) / RPB, dedup_grid_y), RPB * 32U, 0, stream>>>(
-                up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
-                latent, inter, top_k, clamp, experts);
-            return;
-        }
-    }
-    if (latent <= 32U * 32U && strix::envcfg::moe_b17_up_readahead()) {
-        moe_b17_up_dedup128_q8_1_kernel<RPB, MAX_T, false, true><<<dim3((inter + RPB - 1U) / RPB, dedup_grid_y), RPB * 32U, 0, stream>>>(
+    const bool ahead = latent <= 32U * 32U && strix::envcfg::moe_b17_up_readahead();
+    const dim3 grid((inter + RPB - 1U) / RPB, dedup_grid_y);
+    auto launch = [&]<bool Transpose, bool ReadAhead>() {
+        moe_b17_up_dedup128_q8_1_kernel<RPB, MAX_T, Transpose, ReadAhead><<<grid, RPB * 32U, 0, stream>>>(
             up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
             latent, inter, top_k, clamp, experts);
-        return;
+    };
+    if constexpr (RPB == 16 && MAX_T <= 8) {
+        if (inter % RPB == 0U && strix::envcfg::moe_b17_w1_transpose()) {
+            if (ahead) return launch.template operator()<true, true>();
+            return launch.template operator()<true, false>();
+        }
     }
-    moe_b17_up_dedup128_q8_1_kernel<RPB, MAX_T><<<dim3((inter + RPB - 1U) / RPB, dedup_grid_y), RPB * 32U, 0, stream>>>(
-        up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
-        latent, inter, top_k, clamp, experts);
+    if (ahead) return launch.template operator()<false, true>();
+    launch.template operator()<false, false>();
 }
 
 template <int RPB = 16, int MAX_T = 8, bool PairPlanes = false>
