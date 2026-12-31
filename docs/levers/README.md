@@ -2070,6 +2070,8 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_BF16_BAND128` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_COHORT_TIMING` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_NANO_COPY15` | flag | off | unclassified | `docs/toggles.md` |
+| `STRIX_NANO_COPY15_GRAPH` | flag | off | unclassified | `docs/toggles.md` |
+| `STRIX_NANO_COPY15_POOL` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_COPY_MAX` | number | site | unclassified | `docs/toggles.md` |
 | `STRIX_NANO_DECODE_TP2` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_DENSE_BF16` | text | site | unclassified | **UNDOCUMENTED** |

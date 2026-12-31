@@ -70,11 +70,15 @@ void trace(bool code, Id prompt, Id acceptance) {
 
 int main() {
     for (const char* value : {"", "0", "1"}) {
+        for (const char* name : {"STRIX_NANO_COPY15", "STRIX_NANO_COPY15_GRAPH", "STRIX_NANO_COPY15_POOL"}) {
 #ifdef _WIN32
-        check(_putenv_s("STRIX_NANO_COPY15", value) == 0);
+            check(_putenv_s(name, value) == 0);
 #else
-        check((*value ? setenv("STRIX_NANO_COPY15", value, 1) : unsetenv("STRIX_NANO_COPY15")) == 0);
+            check((*value ? setenv(name, value, 1) : unsetenv(name)) == 0);
 #endif
+        }
+        check(strix::envcfg::nano_copy15_graph() == (*value == '1'));
+        check(strix::envcfg::nano_copy15_pool() == (*value == '1'));
         check(strix::envcfg::nano_copy15() == (*value == '1'));
         if (!strix::envcfg::nano_copy15()) continue;
         std::vector<Id> seed(31);
