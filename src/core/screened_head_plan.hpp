@@ -9,6 +9,7 @@
 #include "core/screened_head.hpp"
 #include "core/screened_head_candidates.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/token_sampling.hpp"
 
 #include <algorithm>
 #include <array>
@@ -562,6 +563,53 @@ constexpr RescoreLayout rescore_layout(unsigned rows, unsigned capacity, unsigne
             static_cast<std::size_t>(ids_bytes / 4U), static_cast<std::size_t>(y_bytes / 4U),
             static_cast<std::size_t>(done)};
 }
+
+// Sampling is a separate launch contract. Greedy scratch and graph geometry stay unchanged.
+enum class Mode { Argmax, TopK, TopP };
+inline Mode mode(const TokenSamplingPolicy& policy) noexcept {
+    if (policy.temperature == 0.0F) return Mode::Argmax;
+    return policy.top_p < 1.0F ? Mode::TopP : Mode::TopK;
+}
+
+inline bool sampled_enabled() {
+    return envcfg::flag("STRIX_HEAD_SCREENED_SAMPLED", false, EnvFlagMatch::exact);
+}
+
+// A BF16-rounded endpoint has sixteen trailing zero bits. The two radix digits
+// retain every significant bit, including for negative keys (complemented).
+STRIX_SHP_HD constexpr unsigned sampled_lower_bits(unsigned prefix) noexcept {
+    return (prefix & 0x80000000U ? prefix ^ 0x80000000U : ~prefix) & 0xffff0000U;
+}
+
+// Same opposite-endpoint normalization as sampled_candidates. Top-p after
+// top-k needs the whole eligible top-k support, regardless of p.
+struct SampleFloor {
+    float max_lower;
+    double temperature, floor;
+    STRIX_SHP_HD bool keeps(float upper) const noexcept {
+        return upper >= max_lower || (static_cast<double>(upper) - max_lower) / temperature >= floor;
+    }
+};
+STRIX_SHP_HD inline SampleFloor sample_floor(float max_lower, float max_upper, float kth_lower,
+                                            double temperature, double cutoff, bool ranked) noexcept {
+    const double rank = (static_cast<double>(kth_lower) - max_upper) / temperature;
+    return {max_lower, temperature, ranked && rank > cutoff ? rank : cutoff};
+}
+
+struct SampleLayout {
+    RescoreLayout radix;
+    std::size_t state, upper, bytes;
+};
+// ids and y must also hold the full fallback. y doubles as lower until pass 2.
+constexpr SampleLayout sample_layout(unsigned rows) noexcept {
+    const auto r = rescore_layout(rows, rows, 1U);
+    return {r, r.bytes, r.bytes + 256U, r.bytes + 256U + r.y_stride * sizeof(float)};
+}
+struct SampleCandidates {
+    const std::uint32_t* ids;
+    const float* logits;
+    const unsigned* count;
+};
 
 // Blocks per lane of the histogram and compaction passes (each thread visits 8 rows of a 256-thread block).
 constexpr unsigned rescore_blocks(unsigned rows) noexcept {

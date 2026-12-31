@@ -1134,6 +1134,7 @@
 {"STRIX_HEAD_RESCORE", "flag", "on", "unclassified", "docs/band-edges.json"},
 {"STRIX_HEAD_RESCORE_SCATTER_FOLD", "flag", "on", "unclassified", "docs/optimizations.json"},
 {"STRIX_HEAD_RESCORE_SELECT_FOLD", "flag", "on", "unclassified", "docs/optimizations.md"},
+{"STRIX_HEAD_SCREENED_SAMPLED", "flag", "off", "unclassified", "docs/engine/screened-sampling.md"},
 {"STRIX_HIP_BF16_FEW_ROWS", "flag", "on", "unclassified", ""},
 {"STRIX_HIP_BF16_FIXED_M32", "flag", "off", "unclassified", ""},
 {"STRIX_HIP_BF16_FIXED_REGISTER", "flag", "off", "unclassified", ""},
