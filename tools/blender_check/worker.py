@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Warm JSON-lines Blender subprocess worker and parent supervisor.
 
-Implements the protocol from the Opus blender_check review (Section 1.3):
+Protocol:
   - Request:  {"id": ..., "op": ..., "args": {...}, "expect_state": ...}
   - Reply:    {"id": ..., "ok": bool, "state": ..., "ms": float, "result"|"error": ...}
   - fd 1 duplication + redirect to stderr before any Blender/glTF import so
@@ -10,7 +10,7 @@ Implements the protocol from the Opus blender_check review (Section 1.3):
   - Rejects stale ``expect_state`` requests.
   - Recycle policy (``max_loads=200``, memory cap, or explicit digest mismatch).
   - Parent-owned request timeout + Windows-safe process tree kill (Job Object
-    with KILL_ON_JOB_CLOSE and optional memory limit, with taskkill fallback)
+    with KILL_ON_JOB_CLOSE and optional memory limit)
     and automatic restart/reload of the best state.
 
 Can be imported in plain Python with no ``bpy`` or GPU dependencies.
@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import copy
+import math
 import hashlib
 import json
 import os
@@ -44,6 +46,15 @@ BLENDER_LAUNCH_FLAGS: Tuple[str, ...] = (
 DEFAULT_MAX_LOADS = 200
 DEFAULT_MAX_MEMORY_MB = 2048
 DEFAULT_TIMEOUT_S = 30.0
+EVAL_AVAILABLE = False  # No native import/eval/export handler is bundled.
+
+
+def child_env(source=None):
+    source = os.environ if source is None else source
+    keys = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
+    env = {key: source[key] for key in keys if key in source}
+    env.update(CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1", PYTHONUTF8="1")
+    return env
 
 
 class WorkerError(RuntimeError):
@@ -94,14 +105,15 @@ def _states_match(current: Dict[str, Any], expected: Any) -> bool:
     if isinstance(expected, str):
         return expected == current.get("digest") or expected == current.get("asset_sha256")
     if isinstance(expected, dict):
-        if "digest" in expected:
-            return expected["digest"] == current.get("digest")
+        if not expected or set(expected) - {"digest", "asset_sha256", "controls"}:
+            return False
+        if "digest" in expected and expected["digest"] != current.get("digest"):
+            return False
         if "asset_sha256" in expected and expected["asset_sha256"] != current.get("asset_sha256"):
             return False
         if "controls" in expected:
             cur_c = current.get("controls", {})
-            exp_c = {k: float(v) for k, v in expected["controls"].items()}
-            if cur_c != exp_c:
+            if cur_c != expected["controls"]:
                 return False
         return True
     return False
@@ -148,6 +160,7 @@ def _get_rss_mb(pid: int) -> Optional[float]:
 
             k32 = ctypes.windll.kernel32
             psapi = ctypes.windll.psapi
+            k32.OpenProcess.restype = ctypes.c_void_p
             handle = k32.OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, int(pid)
             )
@@ -156,10 +169,10 @@ def _get_rss_mb(pid: int) -> Optional[float]:
             try:
                 counters = PROCESS_MEMORY_COUNTERS()
                 counters.cb = ctypes.sizeof(counters)
-                if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                if psapi.GetProcessMemoryInfo(ctypes.c_void_p(handle), ctypes.byref(counters), counters.cb):
                     return float(counters.WorkingSetSize) / (1024.0 * 1024.0)
             finally:
-                k32.CloseHandle(handle)
+                k32.CloseHandle(ctypes.c_void_p(handle))
         except Exception:
             return None
         return None
@@ -216,11 +229,13 @@ class WorkerServer:
         *,
         max_loads: int = DEFAULT_MAX_LOADS,
         max_memory_mb: float = DEFAULT_MAX_MEMORY_MB,
+        test_stub: bool = False,
         handler: Optional[Callable[[str, Dict[str, Any], "WorkerServer"], Any]] = None,
     ) -> None:
         self.max_loads = int(max_loads)
         self.max_memory_mb = float(max_memory_mb)
         self.handler = handler
+        self.test_stub = test_stub
         self.asset_sha256: Optional[str] = None
         self.asset_path: Optional[str] = None
         self.controls: Dict[str, float] = {}
@@ -272,10 +287,19 @@ class WorkerServer:
                 "expect_state",
             )
 
+        if self._should_exit:
+            return _error_reply(req_id, cur_state, 0.0, "worker_closed", "Worker discarded", "")
+        saved = self.asset_path, self.asset_sha256, dict(self.controls), self.load_count
+        invoked = False
         try:
+            if self.handler is None and (op in ("eval", "export_glb") or (
+                not self.test_stub and op in ("load", "reset", "set_controls")
+            )):
+                raise WorkerError("worker_eval_unavailable", "No evaluation handler installed")
             if op == "ping":
                 result: Any = {
                     "pong": True,
+                    "eval_available": self.handler is not None,
                     "pid": os.getpid(),
                     "load_count": self.load_count,
                     "request_count": self.request_count,
@@ -288,78 +312,59 @@ class WorkerServer:
                     "load_count": self.load_count,
                     "state": self.state,
                 }
-            elif op == "load":
-                path = args.get("path")
-                sha = args.get("asset_sha256")
-                if not sha and isinstance(path, str) and os.path.isfile(path):
-                    h = hashlib.sha256()
-                    with open(path, "rb") as fh:
-                        for chunk in iter(lambda: fh.read(65536), b""):
-                            h.update(chunk)
-                    sha = h.hexdigest()
-                self.asset_path = path
-                self.asset_sha256 = sha or hashlib.sha256(str(path).encode("utf-8")).hexdigest()
-                init_controls = args.get("controls")
-                self.controls = (
-                    {k: float(v) for k, v in init_controls.items()}
-                    if isinstance(init_controls, dict)
-                    else {}
-                )
-                self.load_count += 1
+            elif op in ("load", "set_controls", "reset"):
+                updates = {} if op == "reset" else args.get("controls", {} if op == "load" else None)
+                if not isinstance(updates, dict):
+                    raise WorkerError("invalid_args", "Expected controls object", "args.controls")
+                staged = dict(self.controls) if op == "set_controls" else {}
+                for key, value in updates.items():
+                    if not isinstance(key, str) or type(value) not in (int, float):
+                        raise WorkerError("invalid_args", "Expected numeric controls", "args.controls")
+                    if not math.isfinite(value):
+                        raise WorkerError("non_finite", "Expected finite control", f"args.controls.{key}")
+                    staged[key] = float(value)
+                if op == "load":
+                    path = args.get("path")
+                    if not isinstance(path, str) or not path:
+                        raise WorkerError("invalid_args", "Missing asset path", "args.path")
+                    sha = args.get("asset_sha256")
+                    if not self.test_stub and os.path.isfile(path):
+                        digest = hashlib.sha256()
+                        with open(path, "rb") as stream:
+                            for chunk in iter(lambda: stream.read(65536), b""):
+                                digest.update(chunk)
+                        if sha is not None and sha != digest.hexdigest():
+                            raise WorkerError("asset_mismatch", "Asset digest mismatch")
+                        sha = digest.hexdigest()
+                    self.asset_path, self.asset_sha256 = path, sha
+                    self.load_count += 1
+                self.controls = staged
                 if self.handler is not None:
+                    invoked = True
                     result = self.handler(op, args, self)
                 else:
-                    result = {
-                        "loaded": True,
-                        "asset_path": self.asset_path,
-                        "asset_sha256": self.asset_sha256,
-                        "load_count": self.load_count,
-                        "recycle_reason": self.recycle_reason(),
-                    }
-            elif op == "set_controls":
-                ctrl = args.get("controls")
-                if not isinstance(ctrl, dict):
-                    return _error_reply(
-                        req_id, self.state, (time.perf_counter() - t0) * 1000.0,
-                        "invalid_args", "'controls' must be an object", "args.controls",
-                    )
-                for k, v in ctrl.items():
-                    fv = float(v)
-                    if fv != fv or fv in (float("inf"), float("-inf")):
-                        return _error_reply(
-                            req_id, self.state, (time.perf_counter() - t0) * 1000.0,
-                            "non_finite", f"Control '{k}' is not finite", f"args.controls.{k}",
-                        )
-                    self.controls[str(k)] = fv
-                if self.handler is not None:
-                    result = self.handler(op, args, self)
-                else:
-                    result = {"controls": dict(self.controls)}
-            elif op == "reset":
-                self.controls = {}
-                if self.handler is not None:
-                    result = self.handler(op, args, self)
-                else:
-                    result = {"reset": True}
+                    result = {"loaded": op == "load", "reset": op == "reset", "controls": dict(staged)}
             elif op == "shutdown":
                 self._should_exit = True
                 result = {"bye": True}
             elif self.handler is not None:
+                invoked = True
                 result = self.handler(op, args, self)
             else:
                 return _error_reply(
                     req_id, self.state, (time.perf_counter() - t0) * 1000.0,
                     "unknown_op", f"Unsupported op: {op}", "op",
                 )
-        except WorkerError as exc:
+            if invoked and isinstance(result, dict) and result.get("ok") is False:
+                raise WorkerError("handler_failed", "Handler rejected operation")
+        except Exception as exc:
+            self.asset_path, self.asset_sha256, self.controls, self.load_count = saved
+            if invoked:
+                self._should_exit = True  # Native mutations cannot be undone by restoring metadata.
+            err = exc if isinstance(exc, WorkerError) else WorkerError("internal_error", str(exc))
             return _error_reply(
                 req_id, self.state, (time.perf_counter() - t0) * 1000.0,
-                exc.code, exc.msg, exc.path,
-            )
-        except Exception as exc:  # pragma: no cover - defensive boundary
-            return _error_reply(
-                req_id, self.state, (time.perf_counter() - t0) * 1000.0,
-                "internal_error", f"{type(exc).__name__}: {exc}", "",
+                err.code, err.msg, err.path,
             )
 
         return _ok_reply(req_id, self.state, (time.perf_counter() - t0) * 1000.0, result)
@@ -398,6 +403,7 @@ def run_worker_server(
     max_loads: int = DEFAULT_MAX_LOADS,
     max_memory_mb: float = DEFAULT_MAX_MEMORY_MB,
     handler: Optional[Callable[[str, Dict[str, Any], WorkerServer], Any]] = None,
+    test_stub: bool = False,
     protect_fd1: bool = True,
 ) -> int:
     """Entry point for the warm worker process."""
@@ -406,6 +412,7 @@ def run_worker_server(
         max_loads=max_loads,
         max_memory_mb=max_memory_mb,
         handler=handler,
+        test_stub=test_stub,
     )
     try:
         return server.serve_streams(sys.stdin, out_stream)
@@ -439,6 +446,7 @@ class _WindowsJobObject:
             return
         try:
             k32 = ctypes.windll.kernel32
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
             handle = k32.CreateJobObjectW(None, None)
             if not handle:
                 return
@@ -483,7 +491,7 @@ class _WindowsJobObject:
                 info.JobMemoryLimit = int(max_memory_mb * 1024 * 1024)
             info.BasicLimitInformation.LimitFlags = flags
             ok = k32.SetInformationJobObject(
-                handle,
+                ctypes.c_void_p(handle),
                 self._JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
                 ctypes.byref(info),
                 ctypes.sizeof(info),
@@ -491,7 +499,7 @@ class _WindowsJobObject:
             if ok:
                 self._handle = int(handle)
             else:
-                k32.CloseHandle(handle)
+                k32.CloseHandle(ctypes.c_void_p(handle))
         except Exception:
             self._handle = None
 
@@ -500,7 +508,9 @@ class _WindowsJobObject:
             return False
         try:
             proc_handle = int(proc._handle)  # type: ignore[attr-defined]
-            return bool(ctypes.windll.kernel32.AssignProcessToJobObject(self._handle, proc_handle))
+            return bool(ctypes.windll.kernel32.AssignProcessToJobObject(
+                ctypes.c_void_p(self._handle), ctypes.c_void_p(proc_handle)
+            ))
         except Exception:
             return False
 
@@ -508,7 +518,7 @@ class _WindowsJobObject:
         if os.name != "nt" or self._handle is None:
             return
         try:
-            ctypes.windll.kernel32.TerminateJobObject(self._handle, exit_code)
+            ctypes.windll.kernel32.TerminateJobObject(ctypes.c_void_p(self._handle), exit_code)
         except Exception:
             pass
 
@@ -516,7 +526,7 @@ class _WindowsJobObject:
         if os.name != "nt" or self._handle is None:
             return
         try:
-            ctypes.windll.kernel32.CloseHandle(self._handle)
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._handle))
         except Exception:
             pass
         self._handle = None
@@ -530,30 +540,17 @@ def kill_process_tree(
     if job is not None:
         job.terminate(1)
         job.close()
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
+    if os.name != "nt":
+        # All owned children start a new session. The leader may already be gone.
         try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
-        except Exception:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-    else:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -565,6 +562,30 @@ def kill_process_tree(
 
 
 # ---------------------------------------------------------------------------
+def spawn_owned(cmd, job, env=None, **kwargs):
+    """Start an owned session, assigning Windows children before first execution."""
+    if os.name != "nt":
+        return subprocess.Popen(cmd, start_new_session=True, env=child_env(env), **kwargs)
+    try:
+        proc = subprocess.Popen(cmd, creationflags=0x00000004,  # CREATE_SUSPENDED
+                                env=child_env(env), **kwargs)
+    except BaseException:
+        job.close()
+        raise
+    try:
+        if not job.assign(proc):
+            raise WorkerError("containment_failed", "Windows job assignment failed")
+        if ctypes.windll.ntdll.NtResumeProcess(ctypes.c_void_p(int(proc._handle))) != 0:
+            raise WorkerError("containment_failed", "Could not resume worker")
+        return proc
+    except BaseException:
+        kill_process_tree(proc, job)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream:
+                stream.close()
+        raise
+
+
 # Parent-side client supervisor
 # ---------------------------------------------------------------------------
 
@@ -577,6 +598,7 @@ class WorkerClient:
     after ``max_loads``, memory threshold, or explicit digest mismatch.
     """
 
+    # Explicit trusted harness command only. Never sourced from CLI or job data.
     cmd: Optional[List[str]] = None
     blender_exe: str = "blender"
     max_loads: int = DEFAULT_MAX_LOADS
@@ -587,10 +609,10 @@ class WorkerClient:
 
     _proc: Optional[subprocess.Popen[str]] = field(default=None, init=False, repr=False)
     _job: Optional[_WindowsJobObject] = field(default=None, init=False, repr=False)
-    _reader_thread: Optional[threading.Thread] = field(default=None, init=False, repr=False)
-    _reply_queue: "queue.Queue[Optional[str]]" = field(
-        default_factory=queue.Queue, init=False, repr=False
-    )
+    recovery_timeout_s: float = 5.0
+    recovery_error: Optional[str] = field(default=None, init=False)
+    _stderr_thread: Optional[threading.Thread] = field(default=None, init=False, repr=False)
+    _stderr_tail: bytearray = field(default_factory=bytearray, init=False, repr=False)
     _req_seq: int = field(default=0, init=False, repr=False)
     _load_count: int = field(default=0, init=False, repr=False)
     _restart_count: int = field(default=0, init=False, repr=False)
@@ -598,22 +620,16 @@ class WorkerClient:
     _last_controls: Optional[Dict[str, float]] = field(default=None, init=False, repr=False)
     _last_state: Optional[Dict[str, Any]] = field(default=None, init=False, repr=False)
 
+    def __post_init__(self):
+        if any(not math.isfinite(v) or v <= 0 for v in (
+            self.max_memory_mb, self.timeout_s, self.recovery_timeout_s, self.max_loads
+        )):
+            raise ValueError("Worker limits must be positive and finite")
+
     def _build_cmd(self) -> List[str]:
         if self.cmd is not None:
             return list(self.cmd)
-        script_path = os.path.abspath(__file__)
-        return [
-            self.blender_exe,
-            *BLENDER_LAUNCH_FLAGS,
-            "--python",
-            script_path,
-            "--",
-            "--serve",
-            "--max-loads",
-            str(self.max_loads),
-            "--max-memory-mb",
-            str(int(self.max_memory_mb)),
-        ]
+        raise WorkerError("worker_eval_unavailable", "No native worker handler installed")
 
     @property
     def is_alive(self) -> bool:
@@ -629,124 +645,109 @@ class WorkerClient:
 
     @property
     def last_state(self) -> Optional[Dict[str, Any]]:
-        return self._last_state
+        return copy.deepcopy(self._last_state)
 
-    def start(self) -> None:
-        """Spawn the worker subprocess if not already running."""
+    def start(self, deadline: Optional[float] = None) -> None:
         if self.is_alive:
             return
-        cmd = self._build_cmd()
-        self._reply_queue = queue.Queue()
-        self._job = _WindowsJobObject(max_memory_mb=self.max_memory_mb)
-        kwargs: Dict[str, Any] = {
-            "stdin": subprocess.PIPE,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "text": True,
-            "encoding": "utf-8",
-            "bufsize": 1,
-            "env": self.env,
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        else:
-            kwargs["start_new_session"] = True
-        self._proc = subprocess.Popen(cmd, **kwargs)
-        self._job.assign(self._proc)
-
-        proc = self._proc
-        q = self._reply_queue
-
-        def _reader() -> None:
-            assert proc.stdout is not None
-            try:
-                for line in proc.stdout:
-                    q.put(line)
-            finally:
-                q.put(None)  # EOF sentinel
-
-        self._reader_thread = threading.Thread(target=_reader, daemon=True)
-        self._reader_thread.start()
-        self._load_count = 0
-
-    def _close_pipes(self) -> None:
-        if self._proc is None:
+        if deadline is None and self._last_load_args is not None:
+            self.restart()
             return
-        for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+        self.kill()
+        cmd = self._build_cmd()
+        self._job = _WindowsJobObject(max_memory_mb=self.max_memory_mb)
+        proc = self._proc = spawn_owned(
+            cmd, self._job, self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        )
+        self._load_count = 0
+        tail = self._stderr_tail = bytearray()
+
+        def drain() -> None:
+            assert proc.stderr is not None
+            try:
+                while chunk := proc.stderr.buffer.read1(8192):
+                    tail.extend(chunk)
+                    del tail[:-8192]
+            except (OSError, ValueError):
+                pass  # Pipe closed during teardown.
+
+        self._stderr_thread = threading.Thread(target=drain, daemon=True)
+        self._stderr_thread.start()
+        try:
+            timeout = self.timeout_s if deadline is None else max(0, deadline - time.monotonic())
+            ready = self._send_raw("ping", {}, None, timeout)
+            if (not ready["ok"] or not isinstance(ready.get("result"), dict)
+                    or ready["result"].get("pong") is not True or ready["state"] != make_state(None)):
+                raise WorkerCrashedError("Worker readiness check failed")
+        except BaseException:
+            self.kill()
+            raise
 
     def close(self) -> None:
-        """Gracefully close stdin (EOF triggers clean exit), falling back to tree kill."""
         proc = self._proc
-        job = self._job
-        self._proc = None
-        self._job = None
-        if proc is None:
-            return
-        if proc.stdin is not None:
+        if proc and proc.stdin:
             try:
                 proc.stdin.close()
-            except OSError:
+                proc.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
                 pass
-        try:
-            proc.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            kill_process_tree(proc, job)
-        else:
-            if job is not None:
-                job.close()
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+        self.kill()
 
     def kill(self) -> None:
-        """Forcefully kill the worker process tree."""
-        proc = self._proc
-        job = self._job
-        self._proc = None
-        self._job = None
+        proc, job = self._proc, self._job
+        self._proc = self._job = None
         if proc is not None:
             kill_process_tree(proc, job)
+            if self._stderr_thread:
+                self._stderr_thread.join(timeout=1)
             for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
+                if stream:
                     try:
                         stream.close()
                     except OSError:
                         pass
 
     def restart(self, *, restore_state: bool = True) -> None:
-        """Kill/restart the worker and optionally reload the last known good state."""
-        saved_load = dict(self._last_load_args) if self._last_load_args else None
-        saved_controls = dict(self._last_controls) if self._last_controls is not None else None
         self.kill()
         self._restart_count += 1
-        self.start()
-        if restore_state and saved_load is not None:
-            self._send_raw("load", saved_load, expect_state=None, timeout_s=self.timeout_s)
-            self._load_count = 1
-            if saved_controls:
-                self._send_raw(
-                    "set_controls",
-                    {"controls": saved_controls},
-                    expect_state=None,
-                    timeout_s=self.timeout_s,
-                )
+        deadline = time.monotonic() + self.recovery_timeout_s
+        if not restore_state:
+            self._last_load_args = self._last_state = self._last_controls = None
+        self.start(deadline)
+        if self._last_load_args is None:
+            return
+        try:
+            def replay(op, args):
+                reply = self._send_raw(op, args, None, max(0, deadline - time.monotonic()))
+                if not reply["ok"]:
+                    raise WorkerCrashedError(f"Recovery rejected {op}")
+                return reply["state"]
 
-    def _should_recycle(self) -> Optional[str]:
-        if self._load_count >= self.max_loads:
-            return f"max_loads ({self._load_count} >= {self.max_loads})"
-        if self._proc is not None and self._proc.poll() is None:
+            state = replay("load", self._last_load_args)
+            self._load_count = 1
+            asset = self._last_state["asset_sha256"]
+            if state != make_state(asset, self._last_load_args.get("controls")):
+                raise WorkerCrashedError("Recovered load mismatch")
+            if state != self._last_state:
+                state = replay("reset", {})
+                if state != make_state(asset):
+                    raise WorkerCrashedError("Recovered reset mismatch")
+                if self._last_controls:
+                    state = replay("set_controls", {"controls": self._last_controls})
+            if state != self._last_state:
+                raise WorkerCrashedError("Recovery state mismatch")
+        except BaseException:
+            self.kill()
+            raise
+
+    def _should_recycle(self, *, loading=True) -> bool:
+        if loading and self._load_count >= self.max_loads:
+            return True
+        if self._proc is not None:
             rss = _get_rss_mb(self._proc.pid)
-            if rss is not None and rss >= self.max_memory_mb:
-                return f"memory cap ({rss:.1f} MB >= {self.max_memory_mb:.1f} MB)"
-        return None
+            return rss is not None and rss >= 0.9 * self.max_memory_mb
+        return False
 
     def _send_raw(
         self,
@@ -756,7 +757,7 @@ class WorkerClient:
         timeout_s: float,
     ) -> Dict[str, Any]:
         if not self.is_alive:
-            self.start()
+            raise WorkerCrashedError("Worker exited before request")
         assert self._proc is not None and self._proc.stdin is not None
         self._req_seq += 1
         req_id = self._req_seq
@@ -766,39 +767,56 @@ class WorkerClient:
             "args": args,
             "expect_state": expect_state,
         }
-        line = json.dumps(payload, separators=(",", ":")) + "\n"
-        try:
-            self._proc.stdin.write(line)
-            self._proc.stdin.flush()
-        except OSError as exc:
-            raise WorkerCrashedError(f"Failed writing to worker stdin: {exc}") from exc
+        line = json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n"
+        proc = self._proc
+        replies = queue.Queue(maxsize=1)
 
+        def exchange():
+            try:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+                replies.put(proc.stdout.readline(8 * 1024 * 1024))
+            except (OSError, ValueError):
+                replies.put(None)
+
+        threading.Thread(target=exchange, daemon=True).start()
         try:
-            raw_reply = self._reply_queue.get(timeout=timeout_s)
+            raw_reply = replies.get(timeout=timeout_s)
         except queue.Empty as exc:
             raise WorkerTimeoutError(
                 f"Worker did not reply to '{op}' within {timeout_s:.2f}s",
                 timeout_s=timeout_s,
             ) from exc
 
-        if raw_reply is None:
+        if not raw_reply or not raw_reply.endswith("\n"):
             raise WorkerCrashedError(f"Worker closed stdout while handling '{op}'")
 
         try:
             reply = json.loads(raw_reply)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise WorkerCrashedError(
-                f"Worker emitted non-JSON line: {raw_reply!r} ({exc})"
+                f"Worker emitted non-JSON line: {raw_reply[:256]!r} ({exc})"
             ) from exc
 
         if not isinstance(reply, dict):
             raise WorkerCrashedError(f"Worker reply is not a JSON object: {reply!r}")
-        if reply.get("id") != req_id:
+        if type(reply.get("id")) is not int or reply.get("id") != req_id:
             raise WorkerCrashedError(
                 f"Worker reply id mismatch: expected {req_id}, got {reply.get('id')!r}"
             )
-        if isinstance(reply.get("state"), dict):
-            self._last_state = reply["state"]
+        state = reply.get("state")
+        if (type(reply.get("ok")) is not bool or not isinstance(state, dict)
+                or (reply["ok"] and "result" not in reply)
+                or (not reply["ok"] and not isinstance(reply.get("error"), dict))):
+            raise WorkerCrashedError("Invalid reply envelope")
+        try:
+            controls = state["controls"]
+            if not isinstance(controls, dict) or any(
+                type(v) not in (int, float) or not math.isfinite(v) for v in controls.values()
+            ) or state != make_state(state["asset_sha256"], controls):
+                raise ValueError
+        except (KeyError, ValueError, OverflowError, TypeError) as exc:
+            raise WorkerCrashedError("Invalid worker state") from exc
         return reply
 
     def call(
@@ -815,33 +833,47 @@ class WorkerClient:
         when ``auto_restart_on_timeout`` is True, then re-raises the error so the
         outer loop can count the turn as failed.
         """
-        args = dict(args or {})
+        args = copy.deepcopy(args or {})
         eff_timeout = float(self.timeout_s if timeout_s is None else timeout_s)
-
-        if op == "load" and self.is_alive and self._should_recycle() is not None:
-            self.restart(restore_state=False)
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0:
+            raise ValueError("Invalid request timeout")
+        if not self.is_alive:
+            self.start()
+        elif op in ("load", "eval") and self._should_recycle(loading=op == "load"):
+            self.restart(restore_state=op != "load" or expect_state is not None)
 
         try:
-            reply = self._send_raw(op, args, expect_state=expect_state, timeout_s=eff_timeout)
-        except (WorkerTimeoutError, WorkerCrashedError):
-            if self.auto_restart_on_timeout:
-                self.restart(restore_state=True)
-            else:
-                self.kill()
-            raise
-
-        if reply.get("ok"):
+            reply = self._send_raw(op, args, expect_state, eff_timeout)
+            state = reply["state"]
+            if not reply["ok"]:
+                if state != (self._last_state or make_state(None)):
+                    raise WorkerCrashedError("Rejected request changed state")
+                if (reply.get("error") or {}).get("code") != "stale_state":
+                    self.kill()
+                return reply
+            expected = self._last_state or make_state(None)
+            if op == "load":
+                expected = make_state(args.get("asset_sha256", state["asset_sha256"]), args.get("controls"))
+            elif op in ("set_controls", "reset"):
+                merged = {**expected["controls"], **args["controls"]} if op == "set_controls" else {}
+                expected = make_state(expected["asset_sha256"], merged)
+            if state != expected:
+                raise WorkerCrashedError("Acknowledged state does not match request")
             if op == "load":
                 self._load_count += 1
-                self._last_load_args = dict(args)
-                self._last_controls = dict(args.get("controls", {}))
-            elif op == "set_controls" and isinstance(args.get("controls"), dict):
-                merged = dict(self._last_controls or {})
-                merged.update({k: float(v) for k, v in args["controls"].items()})
-                self._last_controls = merged
-            elif op == "reset":
-                self._last_controls = {}
-        return reply
+                self._last_load_args = args
+            self._last_state = copy.deepcopy(state)
+            self._last_controls = dict(state["controls"])
+            return reply
+        except (WorkerTimeoutError, WorkerCrashedError):
+            self.recovery_error = None
+            self.kill()
+            if self.auto_restart_on_timeout:
+                try:
+                    self.restart()
+                except Exception as exc:
+                    self.recovery_error = str(exc)
+            raise
 
     def __enter__(self) -> "WorkerClient":
         self.start()
@@ -863,9 +895,11 @@ def _main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--max-loads", type=int, default=DEFAULT_MAX_LOADS)
     parser.add_argument("--max-memory-mb", type=float, default=DEFAULT_MAX_MEMORY_MB)
     parser.add_argument("--no-protect-fd1", action="store_true")
+    parser.add_argument("--test-stub", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.serve:
         return run_worker_server(
+            test_stub=args.test_stub,
             max_loads=args.max_loads,
             max_memory_mb=args.max_memory_mb,
             protect_fd1=not args.no_protect_fd1,
