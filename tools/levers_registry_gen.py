@@ -283,6 +283,8 @@ SITE_TIERS = {
     # Single-ioctl SGU_IOC_STEP batching and 1D ring collective routing: bit-exact transport scheduling.
     "STRIX_DIST_GPU_BATCH_STEP": "exact",
     "STRIX_DIST_COLLECTIVE_TOPOLOGY": "exact",
+    "STRIX_NANO_GDP_QK_GATES": "exact",
+    "STRIX_NANO_ROUTE_DEDUP128": "exact",
     "STRIX_NANO_B17_FULLHIT16": "exact",
     "STRIX_MOE_B17_UP_READAHEAD": "exact",
     "STRIX_MOE_B17_W1_TRANSPOSE": "exact",
