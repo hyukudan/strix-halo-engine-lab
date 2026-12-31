@@ -666,6 +666,46 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     }
 }
 
+// Same 256-leaf dot as the ordered down path. Only the independent slot dots run concurrently.
+template <WeightKind Kind, WaveLeaf Leaf, bool Scatter>
+__global__ __launch_bounds__(256) void wave_rows_grouped_k_down_kernel(
+    const float* slots, const std::uint32_t* routes, const float* route_weights, std::uint32_t top_k,
+    const void* weights, std::uint32_t width, std::uint32_t hidden_size, std::uint32_t experts,
+    float* output, const std::uint32_t* status) {
+    static_assert((Kind == WeightKind::q5_k || Kind == WeightKind::q6_k) && Leaf.ahead > 0U);
+    __shared__ float dots[kThreads / 32U];
+    const unsigned slot = threadIdx.x / 32U, lane = threadIdx.x % 32U, out = blockIdx.x;
+    const auto expert = routes[slot];
+    // No wave may exit before the barrier. The writer rejects invalid routes before reading their dots.
+    if (*status == 0U && expert < experts) {
+        const auto row = static_cast<std::uint64_t>(expert) * hidden_size + out;
+        const auto* input = slots + 2ULL * slot * width;
+        const auto chunks = width / 256U;
+        float partial[8] = {};
+        for (unsigned base = 0; base < chunks; base += Leaf.ahead) {
+            WaveRawChunk<Kind, float> raw[Leaf.ahead];
+#pragma unroll
+            for (unsigned i = 0; i < Leaf.ahead; ++i)
+                wave_raw_load<Kind>(input, weights, width, row, 256U * min(base + i, chunks - 1U), lane, raw[i]);
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (unsigned i = 0; i < Leaf.ahead; ++i)
+                if (base + i < chunks) wave_raw_apply<Kind>(raw[i], lane, partial);
+        }
+        wave_reduce_expert<Kind, Scatter>(partial, lane);
+        if (lane == 0U) dots[slot] = partial[0];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0U && *status == 0U) {
+        float current = 0.0F;
+        for (unsigned s = 0; s < top_k; ++s) {
+            if (routes[s] >= experts) return;
+            current = current + dots[s] * route_weights[s];
+        }
+        output[out] = current;
+    }
+}
+
 // moe-wave-rows: the top_k selected_down_accumulate_kernel launches as one wave per output row looping the slots in
 // launch order. The incumbent chain o = o + dot_s * w_s from the cleared (+0) FP32 accumulation is kept in a register
 // (current starts at +0.0F) with the same leaves, tree and epilogue expression; one store at the end.

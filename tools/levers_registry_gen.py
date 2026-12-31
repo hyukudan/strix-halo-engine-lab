@@ -276,6 +276,7 @@ SITE_TIERS = {
     "STRIX_HC_LOADS_AHEAD": "exact",
     "STRIX_HC_C1_INJECT_NORM": "exact",
     "STRIX_MOE_WAVE_AHEAD": "exact",
+    "STRIX_MOE_GROUPED_K_DOWN": "exact",
     "STRIX_MOE_WAVE_KQUANT_AHEAD": "exact",
     "STRIX_MOE_WAVE_LAUNCH_FOLD": "exact",
     # docs/engine/transport/communicator.md. Scheduling only. The scatter's

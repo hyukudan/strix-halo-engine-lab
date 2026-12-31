@@ -1958,6 +1958,12 @@ Down writes every valid output from a zero seed. The single validation block ini
 before checking routes, or the launcher reuses validated producer status. Commit and status reporting
 are unchanged. Unset or `0` retains the clear. Device identity and timing are pending.
 
+`STRIX_MOE_GROUPED_K_DOWN=1` selects an experimental HIP Q5_K or Q6_K down schedule for FP32 wave rows
+and the exact down fallback of an already admitted A8 gate/up launch. With 2–8 slots, whole 256-feature
+chunks and no Dot2 or H32 staging, one block computes one output with one wave per slot. Each wave reads
+two chunks ahead in a group. The block combines FP32 dots in ascending slot order. Unset or `0` keeps
+the incumbent schedule. Pack admission is unchanged. Device bit identity and speed remain unverified.
+
 The exact grouped routed experts (the full-T EXACT prompt step and the serial-chain window rows) run the tile trait
 of the grouped projection by default (`STRIX_MOE_EXACT_TILE`, `=0` restores the wave form). The exact dot keeps its
 256 leaves and fixed tree; the tree's depth-first leaf order is bitrev8 of the leaf index, so one thread walks a

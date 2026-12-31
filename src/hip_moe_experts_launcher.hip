@@ -1201,6 +1201,14 @@ bool wave_rows_fused_activation(WeightKind gate_kind, std::uint32_t input_width,
     return gate_kind == WeightKind::q4_k && input_width % 256U == 0U && !pair && !dot2 && !wave_rows_ahead_enabled();
 }
 
+// One wave per selected slot, one block per output. Only whole K blocks use the raw decoder.
+inline bool grouped_k_down(WeightKind kind, unsigned width, unsigned top_k) {
+    if ((kind != WeightKind::q5_k && kind != WeightKind::q6_k) || width == 0U || width % 256U != 0U ||
+        top_k < 2U || top_k > kThreads / 32U) return false;
+    static const bool enabled = envcfg::flag("STRIX_MOE_GROUPED_K_DOWN", false, EnvFlagMatch::exact);
+    return enabled && !qpf2k::baseline;
+}
+
 #if STRIX_MOE_EXPERTS_OUT(1)
 template <bool StageH32 = false, typename Input>
 void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
@@ -1327,6 +1335,17 @@ void launch_wave_rows_down_impl(WeightKind kind, const float* slots, const std::
     const std::uint32_t* status, bool pair, bool dot2, bool stage_h32) {
     const std::uint32_t rows_per_block = pair && !dot2 ? 16U : 8U;
     const dim3 grid((hidden_size + rows_per_block - 1U) / rows_per_block);
+    if (!stage_h32 && !dot2 && grouped_k_down(kind, intermediate_size, top_k)) {
+        const auto launch = [&]<WeightKind Kind>() {
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_grouped_k_down_kernel<Kind, kWaveKquantAhead, Scatter>),
+                dim3(hidden_size), dim3(32U * top_k), 0, hip_execution_stream(), slots, routes, route_weights, top_k,
+                reinterpret_cast<const void*>(weights.address), intermediate_size, hidden_size, experts, output, status);
+        };
+        if (kind == WeightKind::q5_k) launch.template operator()<WeightKind::q5_k>();
+        else launch.template operator()<WeightKind::q6_k>();
+        check_hip(hipGetLastError(), "HIP grouped K down");
+        return;
+    }
     // Loads-ahead trait (hip_moe_wave_rows.inc, same bits): one-row Q5_1 / Q4_K rows of whole 256-feature chunks.
     if (!stage_h32 && wave_rows_ahead_enabled() && !pair && !dot2 && intermediate_size % 256U == 0U &&
         (kind == WeightKind::q5_1 || kind == WeightKind::q4_k)) {
@@ -2617,6 +2636,9 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
             workspace,routes,weights,reinterpret_cast<const void*>(tensors.down.runtime->address),
             config.intermediate_size,config.hidden_size,config.expert_count,config.top_k,accumulation,status);
         check_hip(hipGetLastError(),"native grouped exact Q5_1 down");
+    } else if (grouped_k_down(weight_kind(tensors.down.manifest->ggml_type), config.intermediate_size, config.top_k)) {
+        launch_wave_rows_down(weight_kind(tensors.down.manifest->ggml_type), workspace, routes, weights, config.top_k,
+            *tensors.down.runtime, config.intermediate_size, config.hidden_size, config.expert_count, accumulation, status, false);
     } else {
         for (std::uint32_t slot=0;slot<config.top_k;++slot)
             launch_down_by_kind(weight_kind(tensors.down.manifest->ggml_type),

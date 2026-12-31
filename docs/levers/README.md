@@ -1968,6 +1968,7 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_EXPERTS_SP3` | text | site | unclassified | `docs/engine/lowbit-calibration.md` |
 | `STRIX_MOE_EXPERT_GEMM` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_GATEUP_CHUNK` | text | site | unclassified | `docs/decisions/decision-register.md` |
+| `STRIX_MOE_GROUPED_K_DOWN` | flag | off | exact | `docs/optimizations.md` |
 | `STRIX_MOE_GROUPED_WHOLE_EXPERT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_H32_DECODE_STAGE` | flag | on | turbo | `docs/optimizations.md` |
 | `STRIX_MOE_H32_IMAGE` | text | site | unclassified | **UNDOCUMENTED** |
