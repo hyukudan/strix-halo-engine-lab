@@ -2609,7 +2609,7 @@ class FlashFastRunner {
     bool dsa_wmma_en_ = true;
     bool dsa_sel_wmma_en_ = false;
     bool batch_idx_en_ = true;
-    bool q8_head_batch_en_ = strix::envcfg::strict_flag("STRIX_F422_Q8_HEAD_BATCH", false);
+    bool q8_head_batch_en_ = strix::envcfg::strict_flag("STRIX_F422_Q8_HEAD_BATCH", true);
     bool plan_iu4a4_en_ = false;
     bool compact_w4a16_en_ = true;
     bool gpu_grouped_moe_en_ = false;
@@ -3302,7 +3302,7 @@ private:
           replicate_shared_en_(strix::envcfg::flag("STRIX_F422_REPLICATE_SHARED", false, strix::EnvFlagMatch::exact)),
           sh_overlap_en_(strix::envcfg::integer("STRIX_F422_SH_OVERLAP", 0) != 0),
           pf_ar_overlap_en_(strix::envcfg::integer("STRIX_F422_PF_AR_OVERLAP", 1) != 0),
-          decode_ar_overlap_en_(parse_strict_bool_env("STRIX_F422_DECODE_AR_OVERLAP", false)),
+          decode_ar_overlap_en_(parse_strict_bool_env("STRIX_F422_DECODE_AR_OVERLAP", true)),
           pf_2s_ar_en_(strix::envcfg::integer("STRIX_F422_2STREAM_AR", 0) != 0),
           w4a16_waves_([&]() {
               const int v = strix::envcfg::integer("STRIX_F422_W4A16_WAVES", 0);

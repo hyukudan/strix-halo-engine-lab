@@ -1271,7 +1271,7 @@ int main(int argc, char **argv) try {
             }
             if ((my_caps[2] ^ peer_caps[2]) & q8_head_batch_bit) {
                 const std::string msg =
-                    "flash_fast: Q8 head batching mismatch; ensure STRIX_F422_Q8_HEAD_BATCH matches on both ranks";
+                    "flash_fast: Q8 head batching mismatch; check that STRIX_F422_Q8_HEAD_BATCH, --head-fmt and build version match on both ranks";
                 opened.host->abort_pair({rank, pair::FailureReason::protocol}, msg);
                 throw pair::ProtocolError(msg);
             }
