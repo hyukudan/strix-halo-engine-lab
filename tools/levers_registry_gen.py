@@ -117,6 +117,7 @@ SITE_TIERS = {
     # slot-walking attention (attn_core::dense_decode::launch_slots) on Qwen3.8-27B HIP packed cohorts. Same per-row
     # arithmetic and bit-exact token IDs as per-slot launches (0 scratch, 0 spills on gfx1151 ROCm 10.2). Default on;
     # =0 restores per-slot launches.
+    "STRIX_QWEN_GDN_IN_I4": "turbo",
     "STRIX_QWEN_PACKED_GDN_GROUPED": "exact",
     "STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH": "exact",
     # docs/engine/prefill/hc-normalized-recompute.md: the 128-row projection CTA keeps every accumulator's operands and

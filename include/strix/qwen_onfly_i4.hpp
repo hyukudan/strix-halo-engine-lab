@@ -4,6 +4,7 @@
 #include "core/iu4_onfly.hpp"
 #include "core/iu4r.hpp"
 #include "core/iu4_rows_plan.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/hc_split_geometry.hpp"
 #include "strix/mapped_model_file.hpp"
 #include "strix/model_manifest.hpp"
@@ -38,9 +39,14 @@ inline std::optional<q6p::iu4::Layout> qwen_decode_q4_layout(const ManifestTenso
     // HC down: [rank][hidden * streams] of a core HC geometry (its Q4G64 split-K form is a trait of that list).
     if (t.name == "output.weight" || (hc_split::admits_down(k, n) && qwen_decode_q4_hc_down(t.name)))
         return q6p::iu4::Layout::q4_g64;
-    // GDN input and QSA stay on the incumbent GDN overlay or Q6P32.
-    constexpr unsigned dense = onfly_i4::gdn_out | onfly_i4::shared_expert;
-    if (t.name.starts_with("blk.") && onfly_i4::dispatch_width(k) && (onfly_i4::classify(t.name) & dense))
+    if (!t.name.starts_with("blk.") || !onfly_i4::dispatch_width(k)) return std::nullopt;
+    const unsigned group = onfly_i4::classify(t.name);
+    if (group == onfly_i4::gdn_out || group == onfly_i4::shared_expert)
+        return q6p::iu4::Layout::tiled;
+    // Only the calibrated pack and its tap opt in. The loader still rejects overlapping overlays.
+    if (group == onfly_i4::gdn_in && onfly_i4::block_of(t.name) >= 0 &&
+        (t.name.ends_with(".attn_qkv.weight") || t.name.ends_with(".attn_gate.weight")) &&
+        envcfg::flag("STRIX_QWEN_GDN_IN_I4", false, EnvFlagMatch::exact))
         return q6p::iu4::Layout::tiled;
     return std::nullopt;
 }

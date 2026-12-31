@@ -2614,6 +2614,7 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_DECODE_Q6P` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_QWEN_DESCRIBED_MODELS` | text | site | unclassified | `docs/models/qwen4-35b-a3b.md` |
 | `STRIX_QWEN_FLASH_SPEC_OFF` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_QWEN_GDN_IN_I4` | flag | off | turbo | `docs/models/qwen4-35b-a3b.md` |
 | `STRIX_QWEN_HC_Q4_PACK` | text | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_QWEN_HEAD_Q4` | text | site | profile | `docs/engine/serving/serving.md` |
 | `STRIX_QWEN_LANE_SPEC` | flag | off | unclassified | **UNDOCUMENTED** |
