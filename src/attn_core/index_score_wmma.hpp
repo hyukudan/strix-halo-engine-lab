@@ -105,7 +105,12 @@ __device__ __forceinline__ void score_double_buffered_tile(const typename P::Arg
         Acc c[kFrags]{};
         score_fragment(c,
             [&](unsigned f, unsigned step) { return a[f][step]; },
-            [&](unsigned step) { return tile::frag_swz(lds, kf * 16U + lane % 16U, step, kPieces); },
+            [&](unsigned step) {
+                if constexpr (requires { P::kKeyStepsPerBatch; }) {
+                    if (step && step % P::kKeyStepsPerBatch == 0) __builtin_amdgcn_sched_barrier(0);
+                }
+                return tile::frag_swz(lds, kf * 16U + lane % 16U, step, kPieces);
+            },
             [](Frag x, Frag y, Acc z) { return mma<P::kOp>(x, y, z); });
         P::fragment(args, ctx, st, kt, kf, c);
     };

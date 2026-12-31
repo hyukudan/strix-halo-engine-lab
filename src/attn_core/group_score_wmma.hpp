@@ -17,6 +17,8 @@ inline bool wmma_device() {
 // Each of the two wave fragments owns a separate row of 16 heads.
 template<class V> struct GroupWmma {
     static constexpr auto kOp = idx::Operand::bf16;
+    // Leave room for both resident queries and the 16 per-lane weights.
+    static constexpr unsigned kKeyStepsPerBatch = 2;
     static constexpr unsigned kRows = idx::kQueries / 16;
     struct Args {
         typename V::Rows d;

@@ -2108,16 +2108,16 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
         if (thread < Chunk) s.beta[thread] = scalar;
         else if (thread < 2U * Chunk) s.decay[thread - Chunk] = expf(scalar);
     };
-    // Bound the number of outstanding strided narrow loads and conversions.
-    // These compiler fences do not synchronize waves or round the retained state.
-    constexpr bool batch_codec = G == 2U && Chunk == 4U && Storage == GdnRecurrentStorage::key_value &&
-                                 StateType != RecurrentStateType::f32;
+    // Adjacent retained keys are 256 elements apart in this layout. Bound
+    // strided codec traffic and LDS reads while all 64 FP32 values are live.
+    constexpr bool batch = G == 2U && Chunk == 4U && Storage == GdnRecurrentStorage::key_value &&
+                           StateType != RecurrentStateType::f32;
     float retained[K];
 #pragma unroll
     for (unsigned j = 0; j < K; ++j) {
         retained[j] = rstate::Codec<StateType>::load(state[gwin::state_index<Storage>(value_head, sub + j * G, column, 128U)]);
-        if constexpr (batch_codec) {
-            if ((j & 7U) == 7U) asm volatile("" ::: "memory");
+        if constexpr (batch) {
+            if ((j & 3U) == 3U) __builtin_amdgcn_sched_barrier(0);
         }
     }
     fetch(0U);
@@ -2142,6 +2142,9 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
             for (unsigned j = 0; j < K; ++j) {
                 retained[j] = retained[j] * *decay;
                 products[j] = retained[j] * key[j];
+                if constexpr (batch) {
+                    if ((j & 15U) == 15U) __builtin_amdgcn_sched_barrier(0);
+                }
             }
             const float delta = (*value - gdn_lane_group_sum<G>(gdn_lane_tree(products))) * *beta;
             // Reload the 64 keys from immutable LDS after the reduction instead
@@ -2151,6 +2154,9 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
             for (unsigned j = 0; j < K; ++j) {
                 retained[j] = __builtin_fmaf(key[j], delta, retained[j]);
                 products[j] = retained[j] * query[j];
+                if constexpr (batch) {
+                    if ((j & 15U) == 15U) __builtin_amdgcn_sched_barrier(0);
+                }
             }
             const float out = gdn_lane_group_sum<G>(gdn_lane_tree(products));
             if (sub == 0U) *core = out;
@@ -2162,8 +2168,8 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
 #pragma unroll
     for (unsigned j = 0; j < K; ++j) {
         state[gwin::state_index<Storage>(value_head, sub + j * G, column, 128U)] = rstate::Codec<StateType>::store(retained[j]);
-        if constexpr (batch_codec) {
-            if ((j & 7U) == 7U) asm volatile("" ::: "memory");
+        if constexpr (batch) {
+            if ((j & 3U) == 3U) __builtin_amdgcn_sched_barrier(0);
         }
     }
 }
