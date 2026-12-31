@@ -159,6 +159,7 @@ Removal candidates, not proven dead.
 - `STRIX_HY4_PROMPT_KV_WIDE`
 - `STRIX_HY4_Q8_ATTN_GROUP`
 - `STRIX_HY4_VERIFY_COMBINE_FUSE`
+- `STRIX_HY4_W4A8_CHUNK4`
 - `STRIX_INDEX_GROUP_WINDOW`
 - `STRIX_INKLING_COLD_LAYERS`
 - `STRIX_INKLING_HIP_COHORT_KV`
@@ -1617,6 +1618,7 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_VERIFY_COMBINE_FUSE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_VERIFY_Q8_GLU` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_VERIFY_WINDOW` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
+| `STRIX_HY4_W4A8_CHUNK4` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HYBRID_ROT_LUT_CHECKPOINT` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
 | `STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
 | `STRIX_HYBRID_ROT_LUT_PACK` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
