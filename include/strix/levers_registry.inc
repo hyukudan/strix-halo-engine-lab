@@ -1163,6 +1163,7 @@
 {"STRIX_HIP_MOE_BATCH_ROWS", "flag", "off", "unclassified", ""},
 {"STRIX_HIP_MOE_BOUNDED_GRID", "flag", "off", "unclassified", ""},
 {"STRIX_HIP_MOE_FP16", "text", "site", "profile", "docs/optimizations.json"},
+{"STRIX_HIP_MOE_FUSED_NARROW", "flag", "off", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_HIP_MOE_IMAGE_COMBINE", "flag", "on", "unclassified", ""},
 {"STRIX_HIP_MOE_NT", "flag", "off", "unclassified", "docs/models/qwen4-35b-a3b.md"},
 {"STRIX_HIP_MOE_NVFP4_WIDTH_TILE", "flag", "on", "unclassified", ""},
