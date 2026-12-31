@@ -196,7 +196,7 @@ void run(unsigned factor, unsigned capacity, unsigned count, const ModelManifest
         build_serial_execution_tensor_requirements(serial.execution));
     qsa_input_prefetch::validate_tensor_access(qsa_input_prefetch::build_plan(model,manifest),manifest,serial.execution,access);
     shared_expert_prefetch::validate_tensor_access(shared_expert_prefetch::build_plan(model,manifest),manifest,serial.execution,access);
-    validate_prompt_tensor_contract(effective.options,manifest,serial,access);
+    validate_prompt_tensor_contract(effective.options,model,manifest,serial,access);
     descriptors(model,requests.catalog,serial,manifest,access,capacity);
     const auto pair = numerical_profile_pair(effective.options);
     require(pair.split(),"production split prefill lineage");

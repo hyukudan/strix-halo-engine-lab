@@ -12,9 +12,20 @@
 
 namespace strix::decode_cli {
 // Shared CLI/admission tensor checks, before any device allocation.
-inline void validate_prompt_tensor_contract(const Options& options, const ModelManifest& manifest,
+inline void validate_prompt_tensor_contract(const Options& options, const ModelContract& model,
+    const ModelManifest& manifest,
     const CompiledSerialExecution& compiled, const ExecutionTensorAccessPlan& access_plan) {
     if (numerical_profile_hc_splitk(options.numerical_profile)) {
+        const bool q4 = model.name == model_data::qwen4_35b_a3b::name;
+        const auto canonical = q4 ? ModelContract::qwen4_35b_a3b() : ModelContract::qwen38_flash_next();
+        if (model.name != canonical.name || model.hidden_layers != canonical.hidden_layers ||
+            model.hidden_size != canonical.hidden_size || model.hc_count != canonical.hc_count ||
+            model.hc_lowrank != canonical.hc_lowrank)
+            throw std::invalid_argument("HC numerical profile requires canonical model geometry before allocation");
+        const auto width = model.hidden_size * model.hc_count;
+        const auto rank = model.hc_lowrank;
+        const auto projection_bytes = width / 32U * 34U * rank;
+        const auto inject_bytes = (q4 ? width / 32U * 34U : width * 4U) * model.hc_count;
         const auto require_hc_tensor = [&](std::uint32_t step, std::uint32_t slot,
             std::uint32_t type, std::vector<std::uint64_t> dimensions, std::uint64_t bytes) {
             const auto* access = strix::find_execution_tensor_access(access_plan, step, slot);
@@ -27,11 +38,11 @@ inline void validate_prompt_tensor_contract(const Options& options, const ModelM
         for (const auto& step : compiled.execution.steps) {
             if (step.op != strix::SerialOp::attn_hyper_mix && step.op != strix::SerialOp::mlp_hyper_mix &&
                 step.op != strix::SerialOp::final_hyper_mix) continue;
-            require_hc_tensor(step.id, 0U, 0U, {10240U}, 40960U);
-            require_hc_tensor(step.id, 1U, 8U, {10240U,320U}, 3481600U);
-            require_hc_tensor(step.id, 2U, 8U, {320U,10240U}, 3481600U);
+            require_hc_tensor(step.id, 0U, 0U, {width}, width * 4U);
+            require_hc_tensor(step.id, 1U, 8U, {width, rank}, projection_bytes);
+            require_hc_tensor(step.id, 2U, 8U, {rank, width}, projection_bytes);
             if (step.op != strix::SerialOp::final_hyper_mix)
-                require_hc_tensor(step.id, 3U, 0U, {10240U,4U}, 163840U);
+                require_hc_tensor(step.id, 3U, q4 ? 8U : 0U, {width, model.hc_count}, inject_bytes);
         }
     }
 }
