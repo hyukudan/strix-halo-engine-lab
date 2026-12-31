@@ -13,5 +13,7 @@ namespace strix {
     const ExecutionRuntimeResources& resources,
     std::uint32_t input_token_id,
     EagerExecutionDispatcher& dispatcher,
-    const std::function<void()>& before_commit = {});
+    const std::function<void()>& before_commit = {},
+    // Optional output for callers that drain/poison only after dynamic admission.
+    bool* dynamic_validated = nullptr);
 } // namespace strix

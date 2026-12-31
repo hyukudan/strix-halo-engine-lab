@@ -16,7 +16,9 @@ PreparedEagerExecutionResult execute_prepared_serial_token(
     const ExecutionRuntimeResources& resources,
     std::uint32_t input_token_id,
     EagerExecutionDispatcher& dispatcher,
-    const std::function<void()>& before_commit) {
+    const std::function<void()>& before_commit,
+    bool* dynamic_validated) {
+    if (dynamic_validated) *dynamic_validated = false;
     const auto& compiled = prepared.compiled();
     const EagerExecutionRequest request = [&] {
         EagerExecutionRequest value;
@@ -28,6 +30,7 @@ PreparedEagerExecutionResult execute_prepared_serial_token(
         return value;
     }();
     prepared.validate_dynamic(resources, request);
+    if (dynamic_validated) *dynamic_validated = true;
 
     if (session.runtime_compatibility_identity == 0 ||
         session.runtime_compatibility_identity !=

@@ -416,7 +416,7 @@ struct HipServingGreedyBackend::Impl {
         guard->require_original();
     }
 
-    void validate_scope() const {
+    void validate_scope(bool check_weights = true) const {
         serving_require(scope.stream && scope.stream != hipStreamLegacy && scope.stream != hipStreamPerThread &&
             !scope.graph_capture && scope.arguments == GraphDynamicArguments{} && empty_binding(scope.status) &&
             empty_binding(scope.ngram_input) && empty_binding(scope.ngram_output) && !scope.context_tokens && !scope.vocabulary_size,
@@ -442,15 +442,19 @@ struct HipServingGreedyBackend::Impl {
         disjoint(resources.scratch->arena_base, resources.scratch->arena_bytes);
         disjoint(resources.session_state_memory->device_base, resources.session_state_memory->device_bytes);
         disjoint(resources.session_state_memory->host_base, resources.session_state_memory->host_bytes);
+        // Binding proves disjointness against the const status record. Token
+        // admission compares every address, extent and storage kind against
+        // that same prepared snapshot. Standalone scope checks still scan.
+        if (!check_weights) return;
         for (const auto& tensor : resources.model_weights->tensors)
             if (tensor.storage != RuntimeTensorStorage::remote) disjoint(tensor.address, tensor.bytes);
     }
 
-    void admit(std::uint32_t token, std::uint64_t position) const {
+    void admit_session(std::uint32_t token, std::uint64_t position) const {
         if (broken) throw std::logic_error("serving backend is permanently failed");
         serving_require(!cohort_pending,"serving backend already has a cohort target in flight");
         enter_worker();
-        validate_scope();
+        validate_scope(false);
         serving_require(position == session.next_position && session.health == SerialSessionHealth::ready &&
             !session.arithmetic_lineage.tainted && session.execution_identity == serial.execution_identity &&
             session.runtime_compatibility_identity == identities.compatibility_identity &&
@@ -463,6 +467,10 @@ struct HipServingGreedyBackend::Impl {
         if(prefix_started && position<request_prefix.size())
             serving_require(request_prefix[static_cast<std::size_t>(position)]==token,
                 "serving prefix input differs from the immutable cache request witness");
+    }
+
+    void admit(std::uint32_t token, std::uint64_t position) const {
+        admit_session(token, position);
         EagerExecutionRequest request;
         request.input_token_id = token;
         request.position = position;
@@ -485,8 +493,11 @@ struct HipServingGreedyBackend::Impl {
 
     template<class Delivery>
     void run(std::uint32_t token, std::uint64_t position, bool state_only, Delivery&& delivery) {
-        admit(token, position); // Pure rejection leaves the session untouched.
+        // Prepared submission performs dynamic admission before PLE or dispatch.
+        if (use_prepared) admit_session(token, position);
+        else admit(token, position);
         bool attempted = false;
+        const bool previous_selection = selected_valid;
         selected_valid=false;
         try {
             serving_check(hipPeekAtLastError(), "serving preexisting HIP error");
@@ -496,19 +507,21 @@ struct HipServingGreedyBackend::Impl {
                 delivery();
             };
             const auto dispatch = [&] {
-                attempted = true;
-                if (use_prepared)
+                if (use_prepared) {
                     (void)execute_prepared_serial_token(*prepared, session, resources, token,
-                        *output_dispatcher, before_commit);
-                else
+                        *output_dispatcher, before_commit, &attempted);
+                } else {
+                    attempted = true;
                     (void)execute_serial_token(serial, session, resources, token, *output_dispatcher, before_commit);
+                }
             };
             if (state_only) {
                 const GenerationOutputDispatcher::StateOnlyScope omit(*output_dispatcher);
                 dispatch();
             } else dispatch();
         } catch (...) {
-            if (attempted) {
+            if (!attempted) selected_valid = previous_selection;
+            else {
                 broken = true;
                 guard->recover_or_fail_stop();
                 session.health = SerialSessionHealth::poisoned;
