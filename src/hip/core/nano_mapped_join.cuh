@@ -8,6 +8,7 @@
 #include "strix/dist/deadline.hpp"
 #include "strix/dist/int8_g256_wire_hip.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/pair/argmax_status.hpp"
 #include "strix/pair/int8_g256_wire.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
@@ -575,6 +576,43 @@ static inline void launch_sum_int8_g256_pair(hipStream_t stream,
             reinterpret_cast<const float*>(remote_wire),
             dst1, groups1, dst2, total_groups);
     }
+}
+
+// Exact split-vocab winner wire. The local error is common to the batch.
+// A single work item merges the small frame so the sticky flag has one writer.
+using Winner = std::uint64_t;
+
+static __global__ void pack_winners(const float* scores, const unsigned* ids, const unsigned* error,
+                                    Winner* tx, unsigned rows) {
+    for (unsigned i = threadIdx.x; i < rows; i += blockDim.x)
+        tx[i] = strix::pair::argmax_pack(__builtin_bit_cast(unsigned, scores[i]), ids[i], *error != 0U);
+}
+
+static __global__ void merge_winners(const Winner* rx, float* scores, unsigned* ids,
+                                     unsigned* error, unsigned rows) {
+    unsigned bad = *error;
+    for (unsigned i = 0; i < rows; ++i) {
+        const auto word = rx[i];
+        const auto id = static_cast<unsigned>(word >> 32U);
+        const float score = __builtin_bit_cast(float, static_cast<unsigned>(word));
+        if (id == strix::pair::kNonFiniteId || ids[i] == strix::pair::kNonFiniteId) {
+            bad = 1U;
+        } else if (strix::pair::argmax_take_peer(scores[i], ids[i], score, id)) {
+            scores[i] = score;
+            ids[i] = id;
+        }
+    }
+    *error = bad;
+}
+
+// Same serialized bytes and FNV-1a as dist::frame_checksum. One thread
+// publishes the tag into coherent staging before the TX-ready signal.
+static __global__ void route_checksum_kernel(const unsigned* ids, std::size_t count, unsigned* tag) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(ids);
+    unsigned hash = 2166136261U;
+    for (std::size_t i = 0; i < count * sizeof(unsigned); ++i)
+        hash = (hash ^ bytes[i]) * 16777619U;
+    *tag = hash;
 }
 
 }  // namespace strix::hip::core::nano_mapped_join

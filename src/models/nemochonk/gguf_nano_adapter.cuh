@@ -11648,6 +11648,7 @@ struct NanoRunner {
     strix::hip::core::nano_mapped_join::PinnedHostBuffer<float> ep_h_mixed;
     strix::hip::core::nano_mapped_join::PinnedHostBuffer<std::uint16_t> ep_h_tx_u16, ep_h_rx_u16;
     join::StreamJoin ep_mapped_join;
+    bool ep_device_winners = false;
     wire::WireFormat decode_wire = wire::WireFormat::fp32;
 
     bool negotiate_ep_chunk() const {
@@ -11692,7 +11693,10 @@ struct NanoRunner {
         // Slot 13: bit 0 = shared_view (hybrid ring->TP2), bit 1 = drafter_ring (PR-4),
         // bit 2 = decode_skip_indexer, bits 3..4 = iu4a4_group_mode (0=32, 1=64, 2=s1).
         const bool drafter_ring = hybrid_ring_tp2() && (mtp_drafter != nullptr);
+        ep_device_winners = strix::envcfg::strict_flag("STRIX_NANO_DEVICE_WINNERS", false) &&
+                            decode_wire != wire::WireFormat::fp32;
         const unsigned hybrid_flags = unsigned(hybrid_ring_tp2()) |
+                                      (unsigned(ep_device_winners) << 9U) |
                                       (unsigned(drafter_ring) << 1U) |
                                       (unsigned(decode_skip_indexer) << 2U) |
                                       ((unsigned(iu4a4_group_mode()) & 3U) << 3U) |
@@ -18706,7 +18710,7 @@ struct NanoRunner {
     }
 #endif
 
-    void argmax_batch_device(const float *h_batch, unsigned M) {
+    void argmax_batch_device(const float *h_batch, unsigned M, [[maybe_unused]] bool retire_at_step = false) {
         if (M == 0U || M > argmax_batch_cap) {
             throw std::invalid_argument("argmax_batch_device: unsupported batch width M=" + std::to_string(M) +
                                         " (expected 1.." + std::to_string(argmax_batch_cap) + ")");
@@ -18773,6 +18777,32 @@ struct NanoRunner {
             }
             if (ep_vocab_start > 0U)
                 ep_add_offset_kernel<<<(M + 31U) / 32U, 32, 0, stream>>>(d_batch_best_id.p, M, ep_vocab_start);
+            // Only the multislot caller retires both the transport and sticky
+            // error at the step boundary. Other callers keep the host exchange.
+            if (retire_at_step && ep_device_winners) {
+                constexpr unsigned tag = 0x57494E52U;
+                const size_t bytes = M * sizeof(join::Winner);
+                const bool direct = direct_decode();
+                auto* tx = direct ? reinterpret_cast<join::Winner*>(pf.ep_tx_i8->p)
+                                  : reinterpret_cast<join::Winner*>(ep_mapped_join.tx_gpu());
+                auto* rx = direct ? reinterpret_cast<join::Winner*>(pf.ep_rx_i8->p)
+                                  : reinterpret_cast<join::Winner*>(ep_mapped_join.rx_gpu());
+                const size_t capacity = direct ? ep_h_tx_u16.size() : ep_mapped_join.capacity();
+                if (bytes / sizeof(std::uint16_t) > capacity)
+                    throw std::length_error("EP2 winner frame exceeds decode scratch");
+                join::pack_winners<<<1, 64, 0, stream>>>(d_batch_best_val.p, d_batch_best_id.p, bad_flag.p, tx, M);
+                gpu::check(hipGetLastError());
+                if (direct) {
+                    if (!ep_hooks.direct_exchange(stream, reinterpret_cast<const std::byte*>(tx),
+                                                  reinterpret_cast<std::byte*>(rx), bytes, tag, 0U, true))
+                        throw std::runtime_error("negotiated EP2 winner exchange unavailable");
+                } else {
+                    gpu::check(ep_mapped_join.submit(stream, tag, nullptr, 0U, bytes / sizeof(std::uint16_t)));
+                }
+                join::merge_winners<<<1, 1, 0, stream>>>(rx, d_batch_best_val.p, d_batch_best_id.p, bad_flag.p, M);
+                gpu::check(hipGetLastError());
+                return;
+            }
             gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_ids.data(), d_batch_best_id.p, M * sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_vals.data(), d_batch_best_val.p, M * sizeof(float),
@@ -22132,11 +22162,11 @@ inline int run_main(int argc, char **argv) {
                 runner.capture_expert_stats = true;
                 runner.reset_expert_stats();
                 runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
-                runner.argmax_batch_device(runner.pf.h_all->p, active_c);
+                runner.argmax_batch_device(runner.pf.h_all->p, active_c, true);
             } else if (profile_decode && step >= 3 && step < 19) {
                 runner.prof_begin_decode_step();
                 runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
-                runner.argmax_batch_device(runner.pf.h_all->p, active_c);
+                runner.argmax_batch_device(runner.pf.h_all->p, active_c, true);
                 runner.prof_end_decode_step();
             } else if (use_graph && multislot_graph_ok) {
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
@@ -22159,13 +22189,21 @@ inline int run_main(int argc, char **argv) {
                 });
             } else {
                 runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
-                runner.argmax_batch_device(runner.pf.h_all->p, active_c);
+                runner.argmax_batch_device(runner.pf.h_all->p, active_c, true);
             }
             gpu::check(STRIX_GN_API(MemcpyAsync)(slot_tok.data(), runner.d_batch_best_id.p,
                                                  active_c * sizeof(unsigned), STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+            if (runner.ep_device_winners) {
+                if (runner.ep_hooks.has_direct && runner.ep_hooks.direct_quiesce)
+                    runner.ep_hooks.direct_quiesce(runner.stream);
+                else
+                    runner.ep_mapped_join.check();
+            }
+#endif
             if (do_stats_step) {
                 expert_stats_summary = runner.summarize_expert_stats();
                 expert_stats_step = step;

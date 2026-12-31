@@ -219,7 +219,10 @@ bool Engine::Impl::layers_forward(std::span<const Row> rows, unsigned n_layers, 
                 break;
             }
     }
-    hip_ok(hipMemcpyAsync(tok_d, tk, R * 4, hipMemcpyHostToDevice, stream), "tokens");
+    const bool reuse = chained_buffer == tok_d && kind == ForwardKind::Plain && !grouped && R == 1U &&
+                       tk[0] == chained_token && sl[0] == chained_slot && ps[0] == chained_pos;
+    chained_buffer = nullptr;
+    if (!reuse) hip_ok(hipMemcpyAsync(tok_d, tk, R * 4, hipMemcpyHostToDevice, stream), "tokens");
     hip_ok(hipMemcpyAsync(slot_d, sl, R * 4, hipMemcpyHostToDevice, stream), "slots");
     hip_ok(hipMemcpyAsync(pos_d, ps, R * 8, hipMemcpyHostToDevice, stream), "pos");
     const bool pair_candidate = pair_head && l0 == 0 && l1 == n_layers && n_layers == kLayers &&
@@ -616,6 +619,12 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
             xch->argmax(amv, ami, flag, R, stream);  // the sticky flag travels with the head exchange
         }
     }
+    // Only fully retired single-row greedy rounds may seed the next
+    // embedding. Never bypass host verification, a late CRC or a grouped seam.
+    const bool seed = chain_winner && opt.world == 2 && (ahead_xch || paired_graph) && !ahead_round &&
+                      !stage && !opt.spec && !kv_shard &&
+                      !profiling && !layer_dump && null_layer < 0 && R == 1U && opt.layers == kLayers;
+    if (seed) hip_ok(hipMemcpyAsync(tok_d, ami, sizeof(*ami), hipMemcpyDeviceToDevice, stream), "chain winner");
     std::vector<std::uint32_t> out(R);
     const char* where = defer_layer_flag ? "layers / head" : "head";
     if (decode_overlap && !profiling && R <= decode_rows) {
@@ -638,6 +647,12 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
     if (ahead_round) ahead_round->check_forward();
     check_peer_finite(out, "head");
     collect();
+    if (seed) {
+        chained_token = out.front();
+        chained_slot = rows.front().slot;
+        chained_pos = rows.front().pos + 1U;
+        chained_buffer = tok_d;
+    }
     ++prof.calls;
     return out;
 }

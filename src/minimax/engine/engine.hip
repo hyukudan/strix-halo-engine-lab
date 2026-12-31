@@ -768,6 +768,7 @@ void Engine::Impl::alloc() {
     }
     hip_ok(hipEventCreateWithFlags(&routes_ready, hipEventDisableTiming), "route event");
     hip_ok(hipEventCreateWithFlags(&tab_free, hipEventDisableTiming), "cache table event");
+    if (step_event) hip_ok(hipEventCreateWithFlags(&warm_done, hipEventDisableTiming), "warm completion");
     hip_ok(hipEventCreateWithFlags(&tok_free, hipEventDisableTiming), "token staging event");
     if (fp32_prefill) {  // FP32 identity workspaces: expert pairs (T x 4 rows) at the widest site
         const std::size_t pairs = T * kTopE;
