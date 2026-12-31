@@ -36,18 +36,26 @@ __global__ void w2_pair_sparse_kernel(const std::uint8_t* codes, const std::uint
     for (unsigned m = 0; m < M; ++m) y[m*width+r] = sum[m];
 }
 
+// Compact ranks vary by producer. Expand once per launch, independent of rank order.
+static __global__ void w2_pair_mates_kernel(W2PairMasks route, unsigned slots) {
+    const unsigned u = threadIdx.x;
+    if (u < *route.count)
+        w2_pair_detail::emit_pair_mates(route.masks + u * route.words, route.words, slots, route.mates);
+}
+
 // Keep the capture-stable slot grid. Only leaders perform weight reads,
 // with no host count download, extra allocation or cross-CTA communication.
 static __global__ void w2_pair_grouped_kernel(const std::uint8_t* codes, const std::uint8_t* exps,
                                               const float* x, float* y, unsigned mid, unsigned width,
-                                              const unsigned* ids, unsigned slots, unsigned experts) {
+                                              const unsigned* ids, unsigned slots, unsigned experts,
+                                              const unsigned* mates) {
     const unsigned slot = blockIdx.y;
     if (ids[slot] >= experts) {
         if (threadIdx.x < w2_pair_detail::tile_rows)
             y[std::size_t(slot)*width + blockIdx.x*w2_pair_detail::tile_rows + threadIdx.x] = 0.f;
         return;
     }
-    const unsigned mate = w2_pair_detail::pair_mate(ids, slots, slot);
+    const unsigned mate = mates ? mates[slot] : w2_pair_detail::pair_mate(ids, slots, slot);
     if (mate == slot) return;
     if (mate == slots)
         packed_down(codes, exps, x, y, mid, width, ids);
@@ -60,12 +68,18 @@ inline bool try_launch_w2_pair_grouped(W2PairPolicy policy, const std::uint8_t* 
                                        const std::uint8_t* exps, const float* x, float* y,
                                        unsigned mid, unsigned width, const unsigned* ids,
                                        unsigned slots, unsigned experts, hipStream_t stream,
-                                       hipError_t& status) {
+                                       hipError_t& status, W2PairMasks route = {}) {
     if (!policy.enabled || !experts || !x || !y || !w2_pair_detail::admits_pairs(slots) ||
         !w2_pair_detail::admit_routed(codes, exps, mid, width, ids, slots)) return false;
+    const bool masked = route.masks && route.count && route.mates && route.words * 64U >= slots;
+    if (masked) {
+        w2_pair_mates_kernel<<<1, 160, 0, stream>>>(route, slots);
+        status = hipGetLastError();
+        if (status != hipSuccess) return true;
+    }
     const dim3 grid(width / w2_pair_detail::tile_rows, slots);
     w2_pair_grouped_kernel<<<grid, 32 * w2_pair_detail::waves, 0, stream>>>(
-        codes, exps, x, y, mid, width, ids, slots, experts);
+        codes, exps, x, y, mid, width, ids, slots, experts, masked ? route.mates : nullptr);
     status = hipGetLastError();
     return true;
 }
