@@ -1237,6 +1237,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_BUF_ZERO` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_CHAIN_WINNER` | text | off | unclassified | `docs/toggles.md` |
 | `STRIX_GLM_COHORT_LOOKUP` | text | site | unclassified | `docs/models/glm-5.3/README.es.md` |
+| `STRIX_GLM_CUDA_DECODE_GRAPH_STATS` | flag | off | operational | **UNDOCUMENTED** |
 | `STRIX_GLM_CUDA_DSA_RESIDENT` | flag | off | exact | **UNDOCUMENTED** |
 | `STRIX_GLM_CUDA_FAST_HEAD` | flag | off | exact | **UNDOCUMENTED** |
 | `STRIX_GLM_CUDA_KDA_INCREMENTAL` | flag | off | fast | `docs/models/glm/rtx-prefill-native.md` |

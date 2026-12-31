@@ -918,6 +918,61 @@ struct Runtime::Impl {
     // the whole speculative session on checkpoint replay, including plain steps.
     const bool incremental_requested=strix::envcfg::flag("STRIX_GLM_CUDA_KDA_INCREMENTAL",false,strix::EnvFlagMatch::exact);
     bool incremental_kda() const {return incremental_requested&&!dopt.mtp_spec;}
+    // Opt-in single-token decode graph capture readiness & launch-boundary diagnostics
+    // (STRIX_GLM_CUDA_DECODE_GRAPH_STATS=1, default off). Pure host-side counters: no
+    // kernels, streams, copies, events, or synchronization are added or altered.
+    const bool decode_graph_stats_on=strix::envcfg::flag("STRIX_GLM_CUDA_DECODE_GRAPH_STATS",false,strix::EnvFlagMatch::exact);
+    bool decode_graph_stats_logged=false;
+    struct DecodeGraphStats {
+        bool active=false;
+        std::string backend;
+        unsigned position=0,rows=0,kda_open_rows=0;
+        bool kda_promotes=false,kda_incremental=false,predict_enabled=false;
+        unsigned kda_layers=0,dsa_layers=0,dense_ffn_layers=0,routed_moe_layers=0;
+        unsigned tier_acquire_calls=0,tier_release_calls=0,tier_predict_calls=0;
+        unsigned host_sync_points=0,h2d_d2h_copies=0,d2d_copies=0;
+        unsigned enqueue_boundaries=0;
+        void reset(const std::string& b,unsigned P,unsigned R,unsigned open,bool prom,bool inc,bool pred){
+            *this={};active=true;backend=b;position=P;rows=R;
+            kda_open_rows=open;kda_promotes=prom;kda_incremental=inc;predict_enabled=pred;
+        }
+        Json to_json() const {
+            auto blockers=Json::array();
+            if(backend=="reference")blockers.push("reference_tier_host_sync_per_layer");
+            else blockers.push("tierstream_opaque_dg_enqueue_in_trunk");
+            if(predict_enabled)blockers.push("tierstream_predict_cross_stream_join");
+            blockers.push("tier_lifecycle_host_calls");
+            if(!kda_incremental)blockers.push("position_dependent_kda_open_rows");
+            if(kda_promotes)blockers.push("kda_checkpoint_promote_at_block_boundary");
+            blockers.push("position_dependent_dsa_first_row");
+            blockers.push("host_sync_trunk_end_argmax_flag");
+            blockers.push("host_sync_mtp_end_flag");
+            const unsigned capture_safe_subsegments=(routed_moe_layers?routed_moe_layers+1u:1u)+1u;
+            auto j=Json::object();
+            j.set("whole_step_capture_safe",false);
+            j.set("backend",backend);
+            j.set("position",int(position));
+            j.set("rows",int(rows));
+            j.set("kda_open_rows",int(kda_open_rows));
+            j.set("kda_promotes",kda_promotes);
+            j.set("kda_incremental",kda_incremental);
+            j.set("predict_enabled",predict_enabled);
+            j.set("kda_layers",int(kda_layers));
+            j.set("dsa_layers",int(dsa_layers));
+            j.set("dense_ffn_layers",int(dense_ffn_layers));
+            j.set("routed_moe_layers",int(routed_moe_layers));
+            j.set("tier_acquire_calls",int(tier_acquire_calls));
+            j.set("tier_release_calls",int(tier_release_calls));
+            j.set("tier_predict_calls",int(tier_predict_calls));
+            j.set("host_sync_points",int(host_sync_points));
+            j.set("h2d_d2h_copies",int(h2d_d2h_copies));
+            j.set("d2d_copies",int(d2d_copies));
+            j.set("enqueue_boundaries",int(enqueue_boundaries));
+            j.set("capture_safe_subsegments",int(capture_safe_subsegments));
+            j.set("capture_blockers",blockers);
+            return j;
+        }
+    } dg_stats;
     // Admit the entire cache once, before open_tier_cache, so automatic arena
     // sizing leaves room for it. Never evict an expert or spend the reserve.
     // All users run on compute.s.
@@ -1370,11 +1425,14 @@ struct Runtime::Impl {
         ck(route_rows(x,w.router,w.bias,route_sg.as<float>(),route_keys.as<U32>(),ids.as<U32>(),rates.as<float>(),flag.as<unsigned>(),rows,compute.s));
         timeline.mark(int(l),DecodePhase::router,compute.s);
         tier->acquire(l,ids.as<U32>(),8*rows,compute.s);timeline.mark(int(l),DecodePhase::export_wait,compute.s);
-        if(ts_tier&&tier.get()==ts_tier&&ts_tier->predict){ts_tier->predict_next(l,x,compute.s,rows);timeline.mark(int(l),DecodePhase::predict,compute.s);}
+        if(dg_stats.active){++dg_stats.tier_acquire_calls;if(dg_stats.backend=="reference")++dg_stats.host_sync_points;if(ts_tier&&tier.get()==ts_tier&&ts_tier->route_log.p)++dg_stats.d2d_copies;}
+        if(ts_tier&&tier.get()==ts_tier&&ts_tier->predict){ts_tier->predict_next(l,x,compute.s,rows);timeline.mark(int(l),DecodePhase::predict,compute.s);
+            if(dg_stats.active&&ts_tier->promised_live&&l+1<routed_last_layer&&ts_tier->api->step_exports(gated_ordinal(l+1))){++dg_stats.tier_predict_calls;++dg_stats.d2d_copies;}}
         auto* d=static_cast<const Expert*>(tier->bind_selected_descriptors(l,compute.s));
         Call v{rows,288,4096,2048,moe_top_k,x,ids.as<U32>(),rates.as<float>(),d,routed.as<float>()};v.compact_groups=dopt.skip_empty_expert_groups;v.row_gemv=dopt.row_moe;v.row_r2=dopt.row_r2;ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec));timeline.mark(int(l),DecodePhase::routed_moe,compute.s);
         Call sh{rows,1,4096,2048,1,x,nullptr,nullptr,w.shared_descriptor.as<Expert>(),shared.as<float>()};predecoded(sh,w);sh.row_gemv=dopt.row_moe;sh.row_r2=dopt.row_r2;ck(enqueue_cutlass(sh,workspace.p,ws_bytes,compute.s,exec));timeline.mark(int(l),DecodePhase::shared_expert,compute.s);
         add<<<16*rows,256,0,compute.s>>>(routed.as<float>(),shared.as<float>(),y,std::size_t(4096)*rows,flag.as<unsigned>());tier->release(l,compute.s);timeline.mark(int(l),DecodePhase::combine,compute.s);
+        if(dg_stats.active){++dg_stats.routed_moe_layers;++dg_stats.tier_release_calls;dg_stats.enqueue_boundaries+=4;}
     }
     // Session working KDA state (export/replay target); the prefill writes it through kst/kcv.
     float* kst2(unsigned l){return kda_s.as<float>()+std::size_t(kda_slot(l))*(kda_state_bytes/4);}
@@ -1386,6 +1444,7 @@ struct Runtime::Impl {
     void trunk(unsigned P,unsigned rows){
         if(!dsa_resident_checked)try_dsa_resident();
         embed<<<64*rows,256,0,compute.s>>>(u16("model.language_model.embed_tokens.weight"),tokens.as<U32>()+P,rx.as<float>(),rows,4);timeline.mark(-1,DecodePhase::embed,compute.s);
+        if(dg_stats.active)++dg_stats.enqueue_boundaries;
         if(ts_tier&&tier.get()==ts_tier){ts_tier->census_begin(compute.s);ts_tier->predict_rows(rows);}
         tier->begin_token(P);
         const bool incremental=rows==1&&incremental_kda();
@@ -1393,32 +1452,39 @@ struct Runtime::Impl {
         const unsigned n=incremental?1:open+rows;
         for(unsigned l=0;l<45;++l){auto& w=*layers[l];const float* yrow=part.as<float>();
             pre(w.attn,w.input,rx.as<float>(),normalized.as<float>(),rows);timeline.mark(int(l),DecodePhase::hc_pre_attn,compute.s);
+            if(dg_stats.active)++dg_stats.enqueue_boundaries;
             if(is_kda_layer(l)){
                 // Keep the checkpoint digest's normalized tail in block order.
                 auto* next=tl(l)+std::size_t(open)*4096;
                 ck(cudaMemcpyAsync(next,normalized.p,rows*kda_row_bytes,cudaMemcpyDeviceToDevice,compute.s));
+                if(dg_stats.active)++dg_stats.d2d_copies;
                 // Prefill and each committed plain step leave state and convolution
                 // at P. Sequential FP32 differs from B32's rounded block products.
                 if(!incremental){
                     ck(cudaMemcpyAsync(kst2(l),cks(l),kda_state_bytes,cudaMemcpyDeviceToDevice,compute.s));
                     ck(cudaMemcpyAsync(kcv2(l),ckc(l),kda_conv_bytes,cudaMemcpyDeviceToDevice,compute.s));
+                    if(dg_stats.active)dg_stats.d2d_copies+=2;
                 }
                 KdaCall v{n,w.k,incremental?next:tl(l),part.as<float>(),kst2(l),kcv2(l)};
                 v.row_kernels=dopt.row_kda;v.row_r2=dopt.row_r2;v.sequential_recurrence=incremental;
                 ck(enqueue_kda(v,workspace.p,ws_bytes,compute.s));
                 yrow=part.as<float>()+std::size_t(n-rows)*4096;
-                if(rows==1&&kda_promotes(P))promote_kda(l);
+                if(rows==1&&kda_promotes(P)){promote_kda(l);if(dg_stats.active)dg_stats.d2d_copies+=2;}
+                if(dg_stats.active){++dg_stats.kda_layers;++dg_stats.enqueue_boundaries;}
                 timeline.mark(int(l),DecodePhase::kda,compute.s);
-            }else{DsaCall v{};v.rows=rows;v.first=P;v.w=w.d;v.state=sdstate(l);v.x=normalized.as<float>();v.y=part.as<float>();v.nonfinite=flag.as<unsigned>();v.index=DsaIndex::fp32;v.row_kernels=dopt.row_dsa;v.row_r2=dopt.row_r2;v.short_skip=dopt.dsa_short_skip;v.resident=resident_for(l);if(timeline.on)v.index_query_profile=index_query_pool.next(false,dsa_short_skip_eligible(v.short_skip,v.rows,v.first));ck(enqueue_dsa(v,workspace.p,ws_bytes,compute.s));timeline.mark(int(l),DecodePhase::dsa,compute.s);}
+            }else{DsaCall v{};v.rows=rows;v.first=P;v.w=w.d;v.state=sdstate(l);v.x=normalized.as<float>();v.y=part.as<float>();v.nonfinite=flag.as<unsigned>();v.index=DsaIndex::fp32;v.row_kernels=dopt.row_dsa;v.row_r2=dopt.row_r2;v.short_skip=dopt.dsa_short_skip;v.resident=resident_for(l);if(timeline.on)v.index_query_profile=index_query_pool.next(false,dsa_short_skip_eligible(v.short_skip,v.rows,v.first));ck(enqueue_dsa(v,workspace.p,ws_bytes,compute.s));if(dg_stats.active){++dg_stats.dsa_layers;++dg_stats.enqueue_boundaries;}timeline.mark(int(l),DecodePhase::dsa,compute.s);}
             post(rx.as<float>(),yrow,rx2.as<float>(),rows);timeline.mark(int(l),DecodePhase::hc_post_attn,compute.s);
             pre(w.ffn,w.post,rx2.as<float>(),normalized.as<float>(),rows);timeline.mark(int(l),DecodePhase::hc_pre_ffn,compute.s);
-            if(l<3){Call v{rows,1,4096,12288,1,normalized.as<float>(),nullptr,nullptr,w.shared_descriptor.as<Expert>(),part.as<float>()};predecoded(v,w);v.row_gemv=dopt.row_moe;v.row_r2=dopt.row_r2;ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec));timeline.mark(int(l),DecodePhase::dense_ffn,compute.s);}
+            if(dg_stats.active)dg_stats.enqueue_boundaries+=2;
+            if(l<3){Call v{rows,1,4096,12288,1,normalized.as<float>(),nullptr,nullptr,w.shared_descriptor.as<Expert>(),part.as<float>()};predecoded(v,w);v.row_gemv=dopt.row_moe;v.row_r2=dopt.row_r2;ck(enqueue_cutlass(v,workspace.p,ws_bytes,compute.s,exec));if(dg_stats.active){++dg_stats.dense_ffn_layers;++dg_stats.enqueue_boundaries;}timeline.mark(int(l),DecodePhase::dense_ffn,compute.s);}
             else moe(l,w,normalized.as<float>(),part.as<float>(),rows);
             post(rx2.as<float>(),part.as<float>(),rx.as<float>(),rows);timeline.mark(int(l),DecodePhase::hc_post_ffn,compute.s);
+            if(dg_stats.active)++dg_stats.enqueue_boundaries;
         }
         hc_final_kernel<HcPlan><<<dim3(16,rows),256,0,compute.s>>>(rx.as<float>(),part.as<float>());::strix::cuda::core::mla_ops::launch_rms_bf16_gain_4096(part.as<float>(),u16("model.language_model.norm.weight"),hrow.as<float>(),rows,1.e-5F,compute.s);
         ck(enqueue_head(head_shape,head(),hrow.as<float>(),logits.as<float>(),rows,head_ws.p,head_ws.bytes,compute.s));
         ck(enqueue_argmax(logits.as<float>(),vocab_size,rows,argres.as<U32>(),argres.as<U32>()+64,compute.s));
+        if(dg_stats.active)dg_stats.enqueue_boundaries+=4;
     }
     void promote_kda(unsigned l){ck(cudaMemcpyAsync(cks(l),kst2(l),kda_state_bytes,cudaMemcpyDeviceToDevice,compute.s));ck(cudaMemcpyAsync(ckc(l),kcv2(l),kda_conv_bytes,cudaMemcpyDeviceToDevice,compute.s));}
     // One generation step. Same layer helpers, kernels and order as prefill:
@@ -1431,10 +1497,13 @@ struct Runtime::Impl {
     Json decode_step(bool qualification,bool draft){
         need(decode_mode,"decode not enabled");const unsigned P=sess.position();const U32 pending=sess.pending();
         try{
+            if(decode_graph_stats_on)dg_stats.reset(tier->backend(),P,1u,kda_open_rows(P),kda_promotes(P),incremental_kda(),ts_tier&&tier.get()==ts_tier&&ts_tier->predict);
+            else dg_stats.active=false;
             auto begin=std::chrono::steady_clock::now();index_query_pool.reset();timeline.start(compute.s);ck(cudaMemsetAsync(flag.p,0,4,compute.s));
             auto* hs=host_small.as<U32>();hs[0]=pending;ck(cudaMemcpyAsync(tokens.as<U32>()+P,hs,4,cudaMemcpyHostToDevice,compute.s));
             trunk(P,1);
             ck(cudaMemcpyAsync(hs,argres.p,12,cudaMemcpyDeviceToHost,compute.s));ck(cudaMemcpyAsync(hs+4,flag.p,4,cudaMemcpyDeviceToHost,compute.s));timeline.mark(-1,DecodePhase::head,compute.s);ck(cudaStreamSynchronize(compute.s));
+            if(dg_stats.active){dg_stats.h2d_d2h_copies+=3;++dg_stats.host_sync_points;}
             HeadChoice choice{hs[0],hs[1],0};std::memcpy(&choice.logit,hs+2,4);need(!hs[4],"nonfinite trunk activation; session invalidated");const U32 y=accept_choice(choice);
             auto record=Json::object();
             double digest_ms=0;
@@ -1451,16 +1520,18 @@ struct Runtime::Impl {
             MtpCall m1{1,P,w.m,sdstate(45),emb.as<float>(),hrow.as<float>(),mtp_out.as<float>(),flag.as<unsigned>(),DsaIndex::fp32};m1.phase=1;m1.route_ids=route.as<U32>();m1.row_proj=dopt.row_dsa;m1.row_moe=dopt.row_moe;m1.row_r2=dopt.row_r2;m1.dsa_short_skip=dopt.dsa_short_skip;m1.resident=resident_for(mtp_layer);if(timeline.on)m1.index_query_profile=index_query_pool.next(true,dsa_short_skip_eligible(m1.dsa_short_skip,m1.rows,m1.first));ck(enqueue_mtp(m1,workspace.p,ws_bytes,compute.s,exec));
             tier->acquire(45,route.as<U32>(),8,compute.s);auto m2=m1;m2.phase=2;m2.route_ids=nullptr;m2.w.experts=static_cast<const Expert*>(tier->bind_selected_descriptors(45,compute.s));ck(enqueue_mtp(m2,workspace.p,ws_bytes,compute.s,exec));
             tier->release(45,compute.s);if(draft)enqueue_draft(0,hs+12);ck(cudaMemcpyAsync(hs+4,flag.p,4,cudaMemcpyDeviceToHost,compute.s));timeline.mark(-1,DecodePhase::mtp,compute.s);ck(cudaStreamSynchronize(compute.s));ck(cudaGetLastError());need(!hs[4],"nonfinite MTP activation; session invalidated");
+            if(dg_stats.active){++dg_stats.tier_acquire_calls;++dg_stats.tier_release_calls;if(dg_stats.backend=="reference")++dg_stats.host_sync_points;dg_stats.h2d_d2h_copies+=draft?3u:2u;++dg_stats.host_sync_points;dg_stats.enqueue_boundaries+=draft?5u:3u;}
             if(draft)take_draft(hs+12,0);else{have_draft=false;mtp_seed_row=0;}
             tier->end_token();sess.commit(y);
             std::string routes;
             if(ts_tier&&tier.get()==ts_tier&&ts_tier->route_log.p){std::vector<U32> h(std::size_t(routed_gated)*routed_topk);ck(cudaMemcpy(h.data(),ts_tier->route_log.p,h.size()*4,cudaMemcpyDeviceToHost));routes=routes_line(h.data());
                 if(routes_file.is_open()){routes_file<<routes<<'\n';routes_file.flush();}}
             record.set("dsa_short_skip",dopt.dsa_short_skip?1:0);record.set("position",int(P));record.set("token",std::uint64_t(y));record.set("trunk_ms",trunk_ms);record.set("step_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());record.set("experts",tier->collect_stats());if(!routes.empty())record.set("routes",routes);
+            if(dg_stats.active){auto dgs=dg_stats.to_json();record.set("decode_graph_stats",dgs);if(!decode_graph_stats_logged){std::cerr<<"INFO decode_graph_stats: "<<dgs.dump()<<"\n";decode_graph_stats_logged=true;}dg_stats.active=false;}
             if(timeline.on){auto t=timeline.collect();t.set("subcounters",index_query_pool.collect());record.set("timeline",t);if(ts_tier&&tier.get()==ts_tier)record.set("slot_census",ts_tier->census(compute.s));}
             return record;
-        }catch(const std::exception& e){tier->fail_token(e.what());session_failed();if(timeline.on)failed_timeline=timeline.collect_failed();failed_census();throw;}
-        catch(...){tier->fail_token("non-standard exception");session_failed();if(timeline.on)failed_timeline=timeline.collect_failed();failed_census();throw;}
+        }catch(const std::exception& e){dg_stats.active=false;tier->fail_token(e.what());session_failed();if(timeline.on)failed_timeline=timeline.collect_failed();failed_census();throw;}
+        catch(...){dg_stats.active=false;tier->fail_token("non-standard exception");session_failed();if(timeline.on)failed_timeline=timeline.collect_failed();failed_census();throw;}
     }
     // MTP self-speculation (mtp_self_spec, K = 1..3). The first draft for the next position is the shared head's argmax
     // over the MTP output of the last committed row (dlogits; the trunk's logits stay the digest source); it
