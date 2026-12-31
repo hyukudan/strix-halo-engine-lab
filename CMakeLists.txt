@@ -1589,6 +1589,10 @@ if(BUILD_TESTING)
     target_include_directories(strix-iu4a4-bf16-tests PRIVATE include src)
     target_compile_features(strix-iu4a4-bf16-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-iu4a4-bf16-tests)
+    # Keep the reference and implementation on the same rounding schedule.
+    if(NOT MSVC)
+        target_compile_options(strix-iu4a4-bf16-tests PRIVATE -ffp-contract=off)
+    endif()
     add_test(NAME strix-iu4a4-bf16-tests COMMAND strix-iu4a4-bf16-tests)
     # Streamed W4A4 step search (grouped_iu4a4_csr stream_steps_kernel's per-candidate sums) == rot::weight_step, bitwise.
     add_executable(strix-iu4a4-rot-step-search-tests tests/iu4a4_rot_step_search_tests.cpp)

@@ -105,7 +105,7 @@ def check(exe, d):
 
     for text, reason in [("# no rows", "empty sensitivity table"), ("[]", "empty sensitivity table"),
                          ("layer.3\tnan", "invalid target_bpw"), ("[{", "invalid sensitivity JSON"),
-                         ("layer.3\t4\t0\t4", "unsupported width")]:
+                         ("layer.3\t4\t0\t4", "unsupported W1 width 4")]:
         (d / "bad").write_text(text, encoding="ascii")
         run("--sensitivity", "bad", refusal=reason)
     run("--layer-bits", "275,", refusal="invalid --layer-bits width")

@@ -1,5 +1,5 @@
 // Backend wiring of the visit cut, host only (nothing runs on a GPU):
-//   switches   STRIX_VISIT_CUT / STRIX_PERSISTENT_VISIT resolve default OFF, only the exact "1" enables; a site needs
+//   switches   STRIX_VISIT_CUT / STRIX_PERSISTENT_VISIT resolve default OFF, accept boolean spellings; a site needs
 //              the switch, decode (not prefill) and bound rows; the persistent visit is chosen only with both costs
 //              measured and a launch dearer than a barrier.
 //   recipe     a CUDA recipe in the launch order of a served decode visit (readout, norm, projections, glue, KV store,
@@ -60,7 +60,11 @@ void switches() {
     check(!cut::kDefault && !cut::resolve(nullptr).on && !cut::resolve("").on, "default is off");
     check(cut::resolve("1").on && cut::resolve("1").from_env, "1 enables");
     check(!cut::resolve("0").on && cut::resolve("0").from_env, "0 is an explicit off");
-    for (const char* other : {"2", "11", "true", "on", " 1"})
+    for (const char* value : {"true", "on", "yes", "ON"})
+        check(cut::resolve(value).on && cut::resolve(value).from_env, "boolean enables explicitly");
+    for (const char* value : {"false", "off", "no", "OFF"})
+        check(!cut::resolve(value).on && cut::resolve(value).from_env, "boolean disables explicitly");
+    for (const char* other : {"2", "11", " 1", "true "})
         check(!cut::resolve(other).on && !cut::resolve(other).from_env, "other values keep the default");
     check(cut::admitted(true, false, true) && !cut::admitted(false, false, true) && !cut::admitted(true, true, true) &&
               !cut::admitted(true, false, false), "site admission: switch, decode, bound rows");
