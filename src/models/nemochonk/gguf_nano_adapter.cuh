@@ -6345,9 +6345,9 @@ inline void prepare_pair_down(ResidentStore& store, unsigned experts, STRIX_GN_A
 
 inline bool launch_pair_down(STRIX_GN_API(Stream_t) stream, const ResidentTensor& down, unsigned rows,
                              unsigned experts, unsigned latent, const unsigned* ids, unsigned slots,
-                             const float* act, float* out) {
+                             const float* act, float* out, bool wide = false) {
     namespace pair = nano_w2_pair_sparse;
-    if (!down.pair_planes || !pair::routed_slots(rows, slots, !down.dev) || latent != pair::D) return false;
+    if (!down.pair_planes || !pair::routed_slots(rows, slots, !down.dev, wide) || latent != pair::D) return false;
     STRIX_GN_API(Error_t) status{};
     if (!pair::try_launch_routed(down.pair_planes->p, experts, ids, slots,
                                  act, out, stream, status)) return false;
@@ -11883,6 +11883,7 @@ struct NanoRunner {
     std::map<unsigned, std::unique_ptr<MultiSlotAttnCache>> attn_cache_slots;
     std::unique_ptr<gpu::Buffer<unsigned>> d_pos_slots;
     DecodeGraph multislot_decode_graph;
+    unsigned pair_target_rows = 0; // Set only after opt-in target rotation.
     std::unique_ptr<gpu::Buffer<unsigned>> d_mtp_pos_slots;
     std::unique_ptr<gpu::Buffer<unsigned>> d_slot_tok_ids;
     std::unique_ptr<gpu::Buffer<unsigned>> d_slot_draft_ids;
@@ -16210,10 +16211,11 @@ struct NanoRunner {
 
         const auto &up_exps = store.req(p + "ffn_up_exps.weight");
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
-        if (!dn_exps.dev && (!dn_exps.pair_planes || multislot || multislot_verify2 ||
+        if (!dn_exps.dev && (!dn_exps.pair_planes ||
+            ((multislot || multislot_verify2) && !pair_target_rows) ||
             !(active_full_width() && has_full_width_weights()) || tp2_moe ||
             up_exps.dtype != GgmlType::MXFP4 ||
-            !nano_w2_pair_sparse::verify_shape(T, cfg.top_k, cfg.experts, cfg.latent, mtp_drafter != nullptr)))
+            !nano_w2_pair_sparse::verify_shape(T, cfg.top_k, cfg.experts, cfg.latent, mtp_drafter != nullptr, pair_target_rows)))
             throw std::logic_error("pair-only W2 outside compact AR decode");
         constexpr unsigned INTER = 4096;
         bool shexp_done_pre_ep = false;
@@ -16277,7 +16279,8 @@ struct NanoRunner {
 #endif
 
 #ifdef __HIPCC__
-        const bool hip_ms_moe_q8_1 = multislot && T > 8U && cfg.top_k <= 16U &&
+        // COPY15 needs the same dedup256 W1 as verify2. Grouped W2 requires B17.
+        const bool hip_ms_moe_q8_1 = (multislot || (!dn_exps.dev && pair_target_rows)) && T > 8U && cfg.top_k <= 16U &&
                                         (cfg.latent & 63U) == 0U && moe_q8_1_enabled();
 #endif
 #ifdef STRIX_NANO_HAS_BLAS
@@ -16781,7 +16784,7 @@ struct NanoRunner {
             const auto pair_down = [&](unsigned first, unsigned count) {
                 const bool ok = launch_pair_down(stream, dn_exps, T, cfg.experts, cfg.latent,
                                         pf.moe_ids->p + first, count, pf.moe_act->p + size_t(first) * INTER,
-                                        pf.moe_slots->p + size_t(first) * cfg.latent);
+                                        pf.moe_slots->p + size_t(first) * cfg.latent, pair_target_rows != 0);
                 if (!ok && !dn_exps.dev) throw std::logic_error("pair-only W2 dispatch rejected");
                 return ok;
             };
@@ -16879,7 +16882,7 @@ struct NanoRunner {
                                 q_buf, sz_buf, act_p, cfg.latent, INTER, cfg.top_k,
                                 cfg.expert_clamp, dedup_grid_y, stream, cfg.experts);
                         }
-                        if (narrow && full_batch && !dn_exps.dev && dn_exps.dtype == GgmlType::MXFP4) {
+                        if ((narrow || pair_target_rows) && full_batch && !dn_exps.dev && dn_exps.dtype == GgmlType::MXFP4) {
                             pair_down(0U, total_slots);
                         } else {
                             q8::launch_quantize_moe_act_q8_1_g64(
@@ -20839,6 +20842,8 @@ inline int run_main(int argc, char **argv) {
         // Batched draft argmax needs a packed head even with a BF16 target.
         if (concurrency > 1U && !draft_head_fmt_set) draft_head_fmt = HeadFmt::IU4;
     }
+    const bool copy15 = concurrency == 1U && runner.ep_world == 1U && mtp_draft && runner.mtp_drafter &&
+                        !use_external && !spec_timing && !profile_decode && strix::envcfg::nano_copy15();
 #ifdef __HIPCC__
     const bool moe_soa = strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA") != nullptr;
     const nano_w2_pair_sparse::ReplacementRoute pair_route{
@@ -20849,17 +20854,33 @@ inline int run_main(int argc, char **argv) {
         runner.tp2_moe || runner.tp2_dense || runner.tp2_attn || runner.tp2_gdp || runner.tp2_shexp,
         use_external || mtp_draft != 0 || !mtp_path.empty() || runner.mtp_drafter != nullptr,
         moe_soa};
-    const bool defer_pair = (pair_route.eligible() || nano_w2_pair_sparse::admit_mtp(
+    const bool wide_pair = nano_w2_pair_sparse::wide_requested();
+    const unsigned pair_rows = wide_pair && runner.ep_world == 1U && runner.q8_fast_capable
+        ? nano_w2_pair_sparse::wide_target_rows(pair_route, profile == "exact", use_external, mtp_draft,
+              runner.mtp_drafter && nano_w2_pair_sparse::draft_ready(*runner.mtp_drafter),
+              copy15, moe_q8_1_enabled())
+        : 0U;
+    const bool defer_pair = (pair_rows || (!wide_pair && pair_route.eligible()) || nano_w2_pair_sparse::admit_mtp(
         runner, pair_route, mtp_draft, use_external, profile == "exact")) &&
         runner.decode_mode == NanoRunner::DecodeMode::solo && nano_w2_pair_sparse::enabled() &&
         nano_w2_pair_sparse::compact_decode(1, set.cfg.top_k, set.cfg.experts, set.cfg.latent) &&
         pair_device_admitted() && pair_down_ready(runner.store, set.cfg.n_layers);
+    if (wide_pair && !defer_pair)
+        std::cerr << "warning: STRIX_NANO_W2_PAIR_SPARSE=1-wide requires eligible non-exact solo "
+                     "C=2..8 or COPY15 (Q8_1 above eight rows); retaining dense W2\n";
 #else
+    const bool wide_pair = nano_w2_pair_sparse::wide_requested();
+    if (wide_pair) std::cerr << "warning: STRIX_NANO_W2_PAIR_SPARSE=1-wide requires HIP; retaining dense W2\n";
     constexpr bool defer_pair = false;
 #endif
-    if (!defer_pair && nano_launch::w2_pair_sparse_eligible(
+    if (!wide_pair && !defer_pair && nano_launch::w2_pair_sparse_eligible(
             runner.decode_mode == NanoRunner::DecodeMode::solo,
             concurrency, full_width_solo_compute, runner.tp2_moe)) {
+#ifdef __HIPCC__
+        if (runner.mtp_drafter && nano_w2_pair_sparse::requested_mode() == "1")
+            std::cerr << "warning: STRIX_NANO_W2_PAIR_SPARSE=1 cannot replace MTP W2 on this route; "
+                         "single-row packing may retain an extra W2 copy (0 disables packing)\n";
+#endif
         prepare_pair_down(runner.store, set.cfg.experts, runner.stream);
         if (runner.mtp_drafter)
             prepare_pair_down(runner.mtp_drafter->store, runner.mtp_drafter->cfg.experts, runner.stream);
@@ -20960,8 +20981,6 @@ inline int run_main(int argc, char **argv) {
     runner.prefill_chunk = nano_launch::prefill_chunk(
         backend, eff_ep_world, ctx, free_bytes, prefill_chunk_set, prefill_chunk, large_chunk_target);
     const bool copy_world_ok = runner.ep_world == 1U || runner.decode_mode == NanoRunner::DecodeMode::tp2;
-    const bool copy15 = concurrency == 1U && runner.ep_world == 1U && mtp_draft && runner.mtp_drafter &&
-                        !use_external && !spec_timing && !profile_decode && strix::envcfg::nano_copy15();
     const unsigned copy_max = !copy15 && concurrency == 1U && copy_world_ok && !use_external &&
                               !spec_timing && !profile_decode &&
                               mtp_draft && runner.mtp_drafter && strix::envcfg::nano_copy_ngram(mtp_draft)
@@ -21766,7 +21785,23 @@ inline int run_main(int argc, char **argv) {
     if (defer_pair && runner.decode_mode == NanoRunner::DecodeMode::solo && max_tokens > 1U && next_id != set.cfg.eos_id) {
         if (runner.decode_graph.captured || !pair_down_ready(runner.store, set.cfg.n_layers))
             throw std::logic_error("unsafe W2 replacement after prefill");
-        nano_w2_pair_sparse::rotate(runner, mtp_draft, copy15, moe_q8_1_enabled());
+        if (pair_rows) {
+            // Multislot draft kernels still read B17. Rotate only the target.
+            if (runner.multislot_decode_graph.captured || runner.multislot_mtp_graph.captured ||
+                !nano_w2_pair_sparse::wide_capacity(runner.pf, pair_rows))
+                throw std::logic_error("unsafe wide W2 replacement after prefill");
+            nano_w2_pair_sparse::check_mtp_graphs(runner);
+            // Reserve the largest Q8_1 pack before capture, including COPY15.
+            if (pair_rows >= 5 && moe_q8_1_enabled()) {
+                const size_t need = size_t(pair_rows) * set.cfg.top_k * nano_w2_pair_sparse::H * 17 / 32;
+                auto& tmp = runner.pf.hip_x16_tmp;
+                if (!tmp || tmp->n < need) tmp = std::make_unique<gpu::Buffer<_Float16>>(need);
+            }
+            prepare_pair_down(runner.store, set.cfg.experts, runner.stream, set.cfg.n_layers);
+            runner.pair_target_rows = pair_rows;
+        } else {
+            nano_w2_pair_sparse::rotate(runner, mtp_draft, copy15, moe_q8_1_enabled());
+        }
     }
 #endif
 
