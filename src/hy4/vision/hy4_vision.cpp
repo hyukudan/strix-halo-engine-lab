@@ -2,6 +2,7 @@
 
 #include "strix/serve/json.hpp"
 #include "strix/vision/host_math.hpp"
+#include "vision/encoder_layout.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -523,37 +524,45 @@ std::vector<float> VisionAdapter::project_f32(const vision::EncoderOutput& hidde
     require(hidden.width == W && hidden.rows == grid.rows && hidden.hidden.size() == std::size_t{grid.rows} * W,
             "hidden state shape disagrees with patch grid");
 
+    // Keep each FP64 reduction on one worker, including when normalizing in place.
+    const auto rms_norm = [&](const float* x, std::size_t rows, std::size_t width, float* y) {
+        vision::layout::parallel_ranges(rows, width * 4U, [&](std::size_t first, std::size_t last) {
+            vision::norm_rows(x + first * width, last - first, width, perceive_norm_f32_.data(), nullptr,
+                              config_.rms_norm_eps, false, y + first * width);
+        });
+    };
+
     const float* src = hidden.hidden.data();
     std::vector<float> normed_patches;
     if (norm_pre_merge_) {
         normed_patches.resize(hidden.hidden.size());
-        vision::norm_rows(src, grid.rows, W, perceive_norm_f32_.data(), nullptr, config_.rms_norm_eps, false,
-                          normed_patches.data());
+        rms_norm(src, grid.rows, W, normed_patches.data());
         src = normed_patches.data();
     }
 
     // Build [mg.tokens][MD] merged cell input in patchify block order (mg.tokens cells, each cell has `cell` consecutive rows).
     std::vector<float> merged(std::size_t{mg.tokens} * MD);
-    for (std::size_t t = 0; t < mg.tokens; ++t) {
-        float* dst = merged.data() + t * MD;
-        for (std::size_t s = 0; s < cell; ++s) {
-            const float* row = src + (t * cell + s) * W;
-            if (recipe_.merge_slot_major) {
-                std::copy_n(row, W, dst + s * W);
-            } else {
-                for (std::size_t c = 0; c < W; ++c) dst[c * cell + s] = row[c];
+    vision::layout::parallel_ranges(mg.tokens, MD, [&](std::size_t first, std::size_t last) {
+        for (std::size_t t = first; t < last; ++t) {
+            float* dst = merged.data() + t * MD;
+            for (std::size_t s = 0; s < cell; ++s) {
+                const float* row = src + (t * cell + s) * W;
+                if (recipe_.merge_slot_major) {
+                    std::copy_n(row, W, dst + s * W);
+                } else {
+                    for (std::size_t c = 0; c < W; ++c) dst[c * cell + s] = row[c];
+                }
             }
         }
-    }
+    });
 
-    if (!norm_pre_merge_) {
-        vision::norm_rows(merged.data(), mg.tokens, MD, perceive_norm_f32_.data(), nullptr, config_.rms_norm_eps, false,
-                          merged.data());
-    }
+    if (!norm_pre_merge_) rms_norm(merged.data(), mg.tokens, MD, merged.data());
 
     std::vector<float> mid(std::size_t{mg.tokens} * proj_hidden_);
     dense.linear(proj0_w_, proj0_b_, merged.data(), mg.tokens, mid.data());
-    for (float& v : mid) v = vision::activate(recipe_.projector_act, v);
+    vision::layout::parallel_ranges(mid.size(), 16U, [&](std::size_t first, std::size_t last) {
+        for (std::size_t i = first; i < last; ++i) mid[i] = vision::activate(recipe_.projector_act, mid[i]);
+    });
 
     std::vector<float> projected(std::size_t{mg.tokens} * O);
     dense.linear(proj2_w_, proj2_b_, mid.data(), mg.tokens, projected.data());
@@ -561,16 +570,14 @@ std::vector<float> VisionAdapter::project_f32(const vision::EncoderOutput& hidde
     if (!recipe_.row_newlines) return projected;
 
     std::vector<float> out(span_row_count(mg) * O);
-    std::size_t out_row = 0;
-    for (unsigned r = 0; r < mg.grid_h; ++r) {
-        for (unsigned c = 0; c < mg.grid_w; ++c) {
-            const std::size_t t = std::size_t{r} * mg.grid_w + c;
-            std::copy_n(projected.data() + t * O, O, out.data() + out_row * O);
-            ++out_row;
+    const std::size_t row_size = std::size_t{mg.grid_w} * O;
+    vision::layout::parallel_ranges(mg.grid_h, row_size + O, [&](std::size_t first, std::size_t last) {
+        for (std::size_t r = first; r < last; ++r) {
+            float* dst = out.data() + r * (row_size + O);
+            std::copy_n(projected.data() + r * row_size, row_size, dst);
+            std::copy_n(image_newline_f32_.data(), O, dst + row_size);
         }
-        std::copy_n(image_newline_f32_.data(), O, out.data() + out_row * O);
-        ++out_row;
-    }
+    });
     return out;
 }
 
@@ -581,7 +588,10 @@ void VisionAdapter::project(vision::EncoderOutput& hidden, const vision::PatchGr
     out = {};
     out.rows = static_cast<unsigned>(span_row_count(mg));
     out.width = config_.out_hidden;
-    out.bf16 = vision::to_bf16_rows(f32.data(), f32.size());
+    out.bf16.resize(f32.size());
+    vision::layout::parallel_ranges(f32.size(), 1U, [&](std::size_t first, std::size_t last) {
+        for (std::size_t i = first; i < last; ++i) out.bf16[i] = vision::to_bf16(f32[i]);
+    });
 }
 
 vision::SpanLayout VisionAdapter::layout(const vision::PatchGrid& grid) const {
