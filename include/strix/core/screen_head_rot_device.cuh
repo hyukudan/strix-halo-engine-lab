@@ -226,8 +226,12 @@ static __global__ void scan(const IndexFor<C> *idx, WorkspaceFor<C> *ws) {
     }
 }
 
-template<class Head, class C>
+template<bool Batched = false, class Head, class C>
 __global__ void threshold(RowState<C> *s, Head head, const float *x, unsigned *bad) {
+    if constexpr (Batched) {
+        s += blockIdx.y;
+        x += blockIdx.y * C::columns;
+    }
     __shared__ Winner buf[tile];
     const unsigned t = threadIdx.x;
     Winner w{-INFINITY, 0};
@@ -284,10 +288,68 @@ static __global__ void refine(const IndexFor<C> *idx, RowState<C> *s, const Quer
     }
 }
 
+// Fuse both cuts and overwrite every bitmap word, including empty words on replay.
+// Reuse the candidate scratch. No additional storage or graph-time allocation.
+template<unsigned Bits, class C>
+static __global__ void filter_ordered(const IndexFor<C> *idx, WorkspaceFor<C> *ws, float margin) {
+    auto &s = ws->state[blockIdx.y];
+    const auto &q = ws->queries[blockIdx.y];
+    const unsigned r = blockIdx.x * tile + threadIdx.x;
+    const float cut = probe_max(&s) + margin;
+    bool keep = false;
+    if (r < C::size && s.upper[r] >= cut) {
+        const float f = idx->scale[0][r];
+        const float prefix = f == 0.f ? 0.f : s.upper[r] / f - q.add[0];
+        const float dot = prefix + tail_sketch<Bits>(idx->signs, &q, r);
+        const float upper = idx->scale[1][r] * (dot + q.add[1]);
+        if (!isfinite(upper)) atomicExch(&s.invalid, 1U);
+        keep = upper >= cut;
+    }
+#ifdef __HIPCC__
+    const unsigned mask = static_cast<unsigned>(__ballot(keep) >> (threadIdx.x % warpSize / 32 * 32));
+#else
+    const unsigned mask = __ballot_sync(0xffffffffU, keep);
+#endif
+    if (r < C::size && r % 32 == 0) s.candidates[r / 32].id = mask;
+}
+
+// One block per slot. Scan range counts, then enumerate set bits low to high.
+// Keep the full count for fallback even when the bounded ID array fills.
+template<class C>
+static __global__ void emit_ordered(WorkspaceFor<C> *ws) {
+    using Layout = OrderedLayout<C>;
+    auto &s = ws->state[blockIdx.x];
+    const unsigned t = threadIdx.x;
+    const unsigned first = Layout::begin(t), end = Layout::begin(t + 1);
+    unsigned count = 0;
+    for (unsigned j = first; j < end; ++j) count += __popc(s.candidates[j].id);
+    __shared__ unsigned sums[tile];
+    unsigned total = count;
+    sums[t] = total;
+    __syncthreads();
+    for (unsigned h = 1; h < tile; h *= 2) {
+        if (t >= h) total += sums[t - h];
+        __syncthreads();
+        sums[t] = total;
+        __syncthreads();
+    }
+    if (t == tile - 1) s.kept = total;
+    if (sums[tile - 1] > limit) return;
+    unsigned pos = total - count;
+    for (unsigned j = first; j < end; ++j)
+        pos = Layout::emit(j, s.candidates[j].id, s.ids, pos);
+}
+
 // Fixed grid for graph replay. Retain probes even if their own bounds undershoot.
-template<class Head, class C>
+template<bool Batched = false, class Head, class C>
 __global__ void rescore(RowState<C> *s, Head head, const float *x, unsigned *bad,
                         float *values, unsigned *ids) {
+    if constexpr (Batched) {
+        s += blockIdx.y;
+        x += blockIdx.y * C::columns;
+        values += blockIdx.y * partials;
+        ids += blockIdx.y * partials;
+    }
     __shared__ Winner buf[waves];
     const unsigned t = threadIdx.x, warp = t / 32;
     const unsigned block = blockIdx.x, i = block * waves + warp;
@@ -343,7 +405,7 @@ Error build(IndexFor<C> *idx, Head head, Stream stream) {
     return launch_status();
 }
 
-template<unsigned Bits, bool ResetBad, unsigned N, class Head, class C>
+template<unsigned Bits, bool ResetBad, unsigned N, bool Ordered, class Head, class C>
 Error launch_split(const IndexFor<C> *idx, WorkspaceFor<C> *ws, Head head, const float *x, unsigned *bad,
                   float *values, unsigned *ids, float sigma, Stream stream) {
     static_assert(std::is_same_v<C, Nano> || Bits == C::prefix);
@@ -351,28 +413,57 @@ Error launch_split(const IndexFor<C> *idx, WorkspaceFor<C> *ws, Head head, const
     constexpr float margin = 0.f; // greedy only
     prepare<Bits, ResetBad><<<N,tile,0,stream>>>(idx,ws,x,bad,sigma);
     scan<Bits,N><<<C::blocks,tile,0,stream>>>(idx,ws);
-    for (unsigned m = 0; m < N; ++m) {
-        const auto row = row_at<C::columns>(m, x, values, ids);
-        auto *s = &ws->state[m];
-        const auto *q = &ws->queries[m];
-        threshold<<<C::probes,tile,0,stream>>>(s,head,row.hidden,bad);
-        compact<<<C::blocks,tile,0,stream>>>(idx,s,q,margin);
-        refine<Bits><<<64,tile,0,stream>>>(idx,s,q,margin);
-        rescore<<<partials,tile,0,stream>>>(s,head,row.hidden,bad,row.values,row.ids);
-        const auto status = launch_status();
-        if (status != success) return status;
+    if constexpr (Ordered) {
+        threshold<true><<<dim3(C::probes, N),tile,0,stream>>>(ws->state,head,x,bad);
+        filter_ordered<Bits><<<dim3(C::blocks, N),tile,0,stream>>>(idx,ws,margin);
+        emit_ordered<<<N,tile,0,stream>>>(ws);
+        rescore<true><<<dim3(partials, N),tile,0,stream>>>(ws->state,head,x,bad,values,ids);
+        return launch_status();
+    } else {
+        for (unsigned m = 0; m < N; ++m) {
+            const auto row = row_at<C::columns>(m, x, values, ids);
+            auto *s = &ws->state[m];
+            const auto *q = &ws->queries[m];
+            threshold<<<C::probes,tile,0,stream>>>(s,head,row.hidden,bad);
+            compact<<<C::blocks,tile,0,stream>>>(idx,s,q,margin);
+            refine<Bits><<<64,tile,0,stream>>>(idx,s,q,margin);
+            rescore<<<partials,tile,0,stream>>>(s,head,row.hidden,bad,row.values,row.ids);
+            const auto status = launch_status();
+            if (status != success) return status;
+        }
+        return success;
     }
-    return success;
 }
 
-template<unsigned N, bool ResetBad = true, class Head, class C>
+template<unsigned N, bool ResetBad = true, class Head, class C, bool Ordered = false>
 Error launch_batch(const IndexFor<C> *idx, WorkspaceFor<C> *s, Head head, const float *x, unsigned *bad,
                   float *values, unsigned *ids, float sigma, Stream stream) {
     if constexpr (std::is_same_v<C, Nano>) {
         if (active_prefix() == 1536)
-            return launch_split<1536, ResetBad, N>(idx,s,head,x,bad,values,ids,sigma,stream);
+            return launch_split<1536, ResetBad, N, Ordered>(idx,s,head,x,bad,values,ids,sigma,stream);
     }
-    return launch_split<C::prefix, ResetBad, N>(idx,s,head,x,bad,values,ids,sigma,stream);
+    return launch_split<C::prefix, ResetBad, N, Ordered>(idx,s,head,x,bad,values,ids,sigma,stream);
+}
+
+// Live-slot dispatch also covers the last remaining row of a draining batch.
+template<bool ResetBad = true, class Head, class C>
+Error launch_ordered(unsigned n, const IndexFor<C> *idx, WorkspaceFor<C> *ws, Head head,
+                     const float *x, unsigned *bad, float *values, unsigned *ids, float sigma, Stream stream) {
+    const auto run = [&]<unsigned N>() {
+        return launch_batch<N, ResetBad, Head, C, true>(idx,ws,head,x,bad,values,ids,sigma,stream);
+    };
+    static_assert(max_batch == 8);
+    switch (n) {
+        case 1: return run.template operator()<1>();
+        case 2: return run.template operator()<2>();
+        case 3: return run.template operator()<3>();
+        case 4: return run.template operator()<4>();
+        case 5: return run.template operator()<5>();
+        case 6: return run.template operator()<6>();
+        case 7: return run.template operator()<7>();
+        case 8: return run.template operator()<8>();
+        default: throw std::invalid_argument("Ordered rotated head expects 1..8 live rows");
+    }
 }
 
 template<bool ResetBad = true, class Head, class C>

@@ -11464,6 +11464,7 @@ struct NanoRunner {
         gpu::Buffer<rot::Index> index{1};
         gpu::Buffer<rot::Workspace> scratch{1};
         NanoRotHead head{};
+        bool ordered_batch = false;
     };
     std::unique_ptr<RotatedHead> rotated;
     using RotHalfCfg = rot::Config<rot::width, rot::rows / 2U, rot::default_prefix>;
@@ -18691,6 +18692,13 @@ struct NanoRunner {
             throw std::invalid_argument("argmax_batch_device: unsupported batch width M=" + std::to_string(M) +
                                         " (expected 1.." + std::to_string(argmax_batch_cap) + ")");
         }
+        if (rotated && rotated->ordered_batch && M <= rot::max_batch) {
+            gpu::check(rot::launch_ordered(M, rotated->index.p, rotated->scratch.p, rotated->head,
+                h_batch, bad_flag.p, d_batch_part_val.p, d_batch_part_id.p, rotated->sigma, stream));
+            argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
+                rot::partials, d_batch_best_id.p, d_batch_best_val.p);
+            return;
+        }
         // Preserve the batch scorer, including TURBO T8 Q8_1 activation rounding.
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (active_vocab_half()) {
@@ -21095,7 +21103,9 @@ inline int run_main(int argc, char **argv) {
             NanoRunner::rot_device_supported(), rot_shape, full_width_solo_compute,
             runner.decode_mode == NanoRunner::DecodeMode::solo,
             profile, concurrency, head_fmt == HeadFmt::IU4,
-            use_external, mtp_draft, rot_max_drafts);
+            use_external, mtp_draft, rot_max_drafts,
+            concurrency > 1U && strix::envcfg::flag("STRIX_NANO_SCREEN_HEAD_ROT_BATCH", false,
+                                                    strix::EnvFlagMatch::exact));
         rotate_head = auto_rot;
         strix::envcfg::record("STRIX_NANO_SCREEN_HEAD_ROT", rot_raw, auto_rot ? "1" : "0");
     }
@@ -21103,6 +21113,7 @@ inline int run_main(int argc, char **argv) {
         if (!full_width_solo_compute)
             throw std::invalid_argument("Rotated head requires full-width weights");
         runner.init_rotated();
+        runner.rotated->ordered_batch = concurrency > 1U;
         gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
     }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
