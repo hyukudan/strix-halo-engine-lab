@@ -448,7 +448,7 @@ class TestBlenderCliOptional(unittest.TestCase):
     def test_blender_cpu_cli_smoke(self) -> None:
         fixtures = make_fixtures.generate_all_fixtures(self.tmp)
         self._check(fixtures["clean"], fixtures["job"], [])
-        self._check(fixtures["defect_hole"], fixtures["job"], ["boundary_edges"])
+        self._check(fixtures["defect_hole"], fixtures["job"], ["boundary_edges", "open_shell"])
 
     def test_blender_exported_cubes(self) -> None:
         for key, asset in make_fixtures.export_cube_fixtures(self.blender, self.tmp).items():
