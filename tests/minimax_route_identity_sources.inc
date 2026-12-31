@@ -598,6 +598,7 @@
 {"src/minimax/serve/minimax_verified_rows.hpp", 0x54a18fd969820302ULL},
 {"src/serve/skeleton_orchestrator.cpp", 0x96ab4200b7b0c2bfULL},
 {"cmake/families/nemotron_cascade3.cmake", 0x27eb40ae4d7823efULL},
+{"cmake/families/tinyasr.cmake", 0x10301eec4c5dec22ULL},
 {"include/strix/serve/cohort_burst_scheduler.hpp", 0x8e77a77b649556c5ULL},
 {"include/strix/session/page_locked_host_pool.hpp", 0x986afe2ed511be56ULL},
 {"src/minimax/serve/minimax_serve_vision.hpp", 0x0d6267210abeb920ULL},
