@@ -56,9 +56,33 @@ struct ExpertRowPack {
 
     // The callback performs the incumbent block update (including FMA)
     // for block b and prior partial acc. Apply the epilogue after reduction.
-    template<class Update>
-    STRIX_ROW_PACK_INLINE float sum(Update update) const {
-        return subtree<1>(0, update);
+    template<class Acc = float, class Update>
+    STRIX_ROW_PACK_INLINE Acc sum(Update update) const {
+        // Bit-reversed leaves make each completed pair a subtree of the
+        // XOR reduction. Carry left + right through masks 16,8,4,2,1.
+        // Empty lanes still contribute positive zero.
+        Acc m16{}, m8{}, m4{}, m2{}, m1{};
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#pragma unroll 1
+#endif
+        for (unsigned i = 0; i < 32; ++i) {
+            const unsigned lane = ((i & 1) << 4) | ((i & 2) << 2) | (i & 4)
+                                | ((i & 8) >> 2) | ((i & 16) >> 4);
+            Acc v{};
+            for (std::size_t b = lane; b < blocks_; b += 32)
+                v = update(b, v);
+            if (!(i & 1)) { m16 = v; continue; }
+            v = m16 + v;
+            if (!(i & 2)) { m8 = v; continue; }
+            v = m8 + v;
+            if (!(i & 4)) { m4 = v; continue; }
+            v = m4 + v;
+            if (!(i & 8)) { m2 = v; continue; }
+            v = m2 + v;
+            if (!(i & 16)) m1 = v;
+            else m1 = m1 + v;
+        }
+        return m1;
     }
 
     // Source and destination must be disjoint, exactly one expert each.
@@ -78,22 +102,6 @@ private:
     explicit ExpertRowPack(const Mxfp4SoaLayout& layout)
         : rows_(layout.rows), blocks_(layout.blocks_per_row),
           codes_bytes_(layout.codes_bytes), size_(layout.b17_bytes) {}
-
-    // Walk lane zero's XOR tree from root to leaves. Returning from
-    // recursion adds in order 16,8,4,2,1. No shuffles or shared state.
-    template<unsigned Mask, class Update>
-    STRIX_ROW_PACK_INLINE float subtree(unsigned lane, Update& update) const {
-        if constexpr (Mask == 32) {
-            float acc = 0.0f;
-            for (std::size_t b = lane; b < blocks_; b += 32)
-                acc = update(b, acc);
-            return acc;
-        } else {
-            const float left = subtree<2 * Mask>(lane, update);
-            const float right = subtree<2 * Mask>(lane + Mask, update);
-            return left + right;
-        }
-    }
 
     template<ExpertRowSource Source, bool Inverse>
     void permute(std::span<const Byte> src, std::span<Byte> dst) const {

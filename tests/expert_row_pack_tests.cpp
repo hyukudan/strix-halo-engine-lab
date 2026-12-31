@@ -105,13 +105,30 @@ static void launcher_parity() {
     layout.pack<ExpertRowSource::b17>(raw, expected);
     check(image == expected);
     std::array<float, 768> z{};
+    for (unsigned c = 0; c < 16; ++c)
+        check(std::bit_cast<unsigned>(expert_row_e2m1(c)) ==
+              std::bit_cast<unsigned>(strix::weight::scalar_float::e2m1(static_cast<std::uint8_t>(c))));
+    std::array<std::array<float, 768>, 8> inputs{};
+    for (auto& x : inputs)
+        for (auto& v : x) v = (static_cast<float>(rng() % 2001) - 1000.f) * 0.00013f;
+    for (unsigned n : {1U, 2U, 5U, 8U}) {
+        for (unsigned r = 0; r < rows; ++r) {
+            ExpertRowDot<true, 8> dot{layout.row(image.data(), r), {}, n};
+            for (unsigned t = 0; t < n; ++t) dot.input[t] = inputs[t].data();
+            const auto sums = layout.sum<ExpertRowSums<8>>(dot);
+            for (unsigned t = 0; t < n; ++t) {
+                const float ref = dedup128(raw.data() + 17 * 24 * r, inputs[t].data(), true);
+                check(std::bit_cast<unsigned>(sums.value[t]) == std::bit_cast<unsigned>(ref));
+            }
+        }
+    }
     for (unsigned t = 0; t < 8; ++t) {
         if (t) for (auto& v : z) v = (static_cast<float>(rng() % 2001) - 1000.f) * 0.00013f;
         for (unsigned r = 0; r < rows; ++r) {
             const auto row = layout.row(image.data(), r);
             for (bool shared : {false, true}) {
-                const float sum = shared ? layout.sum(ExpertRowDot<true>{row, z.data()})
-                                         : layout.sum(ExpertRowDot<false>{row, z.data()});
+                const float sum = shared ? layout.sum(ExpertRowDot<true>{row, {z.data()}})
+                                         : layout.sum(ExpertRowDot<false>{row, {z.data()}});
                 const float ref = dedup128(raw.data() + 17 * 24 * r, z.data(), shared);
                 for (float clamp : {-1.f, 0.f, 16.f}) {
                     float v = ref;
