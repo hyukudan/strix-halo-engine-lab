@@ -7,15 +7,15 @@
   "required": ["schema_version", "asset", "frame", "cameras", "regions", "limits", "budgets"],
   "properties": {
     "schema_version": { "const": "1.0" },
-    "name": { "type": "string" },
+    "name": { "type": "string", "pattern": "\\S" },
     "asset": {
       "type": "object",
       "additionalProperties": false,
       "required": ["path", "format"],
       "properties": {
-        "path": { "type": "string" },
+        "path": { "type": "string", "pattern": "\\S" },
         "format": { "const": "glb" },
-        "sha256": { "type": "string" }
+        "sha256": { "type": "string", "pattern": "^[a-fA-F0-9]{64}$" }
       }
     },
     "frame": {
@@ -28,7 +28,7 @@
         "units": { "const": "m" },
         "expected_height_m": {
           "type": "array",
-          "prefixItems": [{ "type": "number" }, { "type": "number" }],
+          "prefixItems": [{ "type": "number", "minimum": 0 }, { "type": "number", "minimum": 0 }],
           "minItems": 2,
           "maxItems": 2
         },
@@ -36,25 +36,22 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["min", "max"],
-          "properties": {
-            "min": { "$ref": "#/$defs/vec3" },
-            "max": { "$ref": "#/$defs/vec3" }
-          }
+          "properties": { "min": { "$ref": "#/$defs/vec3" }, "max": { "$ref": "#/$defs/vec3" } }
         },
         "up_regions": {
           "type": "array",
-          "prefixItems": [{ "type": "string" }, { "type": "string" }],
+          "prefixItems": [{ "type": "string", "pattern": "\\S" }, { "type": "string", "pattern": "\\S" }],
           "minItems": 2,
           "maxItems": 2
         },
         "front_regions": {
           "type": "array",
-          "prefixItems": [{ "type": "string" }, { "type": "string" }],
+          "prefixItems": [{ "type": "string", "pattern": "\\S" }, { "type": "string", "pattern": "\\S" }],
           "minItems": 2,
           "maxItems": 2
         },
-        "axis_up_dot_min": { "type": "number" },
-        "scale_tol_frac": { "type": "number" }
+        "axis_up_dot_min": { "type": "number", "minimum": -1, "maximum": 1 },
+        "scale_tol_frac": { "type": "number", "minimum": 0 }
       }
     },
     "cameras": {
@@ -65,14 +62,14 @@
         "additionalProperties": false,
         "required": ["id", "position", "target", "up", "width", "height"],
         "properties": {
-          "id": { "type": "string" },
+          "id": { "type": "string", "pattern": "\\S" },
           "position": { "$ref": "#/$defs/vec3" },
           "target": { "$ref": "#/$defs/vec3" },
           "up": { "$ref": "#/$defs/vec3" },
-          "ortho_scale": { "type": "number" },
-          "fov_deg": { "type": "number" },
-          "width": { "type": "integer" },
-          "height": { "type": "integer" },
+          "ortho_scale": { "type": "number", "exclusiveMinimum": 0 },
+          "fov_deg": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 180 },
+          "width": { "type": "integer", "minimum": 1, "maximum": 16384 },
+          "height": { "type": "integer", "minimum": 1, "maximum": 16384 },
           "held_out": { "type": "boolean" }
         }
       }
@@ -84,18 +81,15 @@
         "additionalProperties": false,
         "required": ["id", "camera_id", "basis", "source"],
         "properties": {
-          "id": { "type": "string" },
-          "camera_id": { "type": "string" },
+          "id": { "type": "string", "pattern": "\\S" },
+          "camera_id": { "type": "string", "pattern": "\\S" },
           "basis": { "enum": ["measured", "observed", "estimated"] },
-          "source": { "type": "string" },
-          "uncertainty_px": { "type": "number" },
-          "silhouette_path": { "type": "string" },
+          "source": { "type": "string", "pattern": "\\S" },
+          "uncertainty_px": { "type": "number", "minimum": 0 },
+          "silhouette_path": { "type": "string", "pattern": "\\S" },
           "landmarks": {
             "type": "object",
-            "additionalProperties": {
-              "type": "array",
-              "items": { "$ref": "#/$defs/vec2" }
-            }
+            "additionalProperties": { "type": "array", "items": { "$ref": "#/$defs/vec2" } }
           }
         }
       }
@@ -107,14 +101,16 @@
         "additionalProperties": false,
         "required": ["name", "min", "max", "step"],
         "properties": {
-          "name": { "type": "string" },
+          "name": { "type": "string", "pattern": "\\S" },
           "min": { "type": "number" },
           "max": { "type": "number" },
-          "step": { "type": "number" },
-          "region": { "type": "string" },
-          "morph": { "type": "string" }
+          "step": { "type": "number", "exclusiveMinimum": 0 },
+          "region": { "type": "string", "pattern": "\\S" },
+          "morph": { "type": "string", "pattern": "\\S" },
+          "init": { "type": "number", "default": 0 }
         }
-      }
+      },
+      "maxItems": 8
     },
     "regions": {
       "type": "array",
@@ -124,12 +120,12 @@
         "additionalProperties": false,
         "required": ["name", "object_names"],
         "properties": {
-          "name": { "type": "string" },
-          "object_names": { "type": "array", "items": { "type": "string" } },
+          "name": { "type": "string", "pattern": "\\S" },
+          "object_names": { "type": "array", "items": { "type": "string", "pattern": "\\S" }, "minItems": 1 },
           "closed": { "type": "boolean" },
-          "allowed_open_edges": { "type": "integer" },
-          "allowed_non_manifold_edges": { "type": "integer" },
-          "morph_allowed": { "type": "array", "items": { "type": "string" } }
+          "allowed_open_edges": { "type": "integer", "minimum": 0 },
+          "allowed_non_manifold_edges": { "type": "integer", "minimum": 0 },
+          "morph_allowed": { "type": "array", "items": { "type": "string", "pattern": "\\S" } }
         }
       }
     },
@@ -140,13 +136,18 @@
         "additionalProperties": false,
         "required": ["name", "region_a", "region_b", "depth_limit_mm"],
         "properties": {
-          "name": { "type": "string" },
-          "region_a": { "type": "string" },
-          "region_b": { "type": "string" },
+          "name": { "type": "string", "pattern": "\\S" },
+          "region_a": { "type": "string", "pattern": "\\S" },
+          "region_b": { "type": "string", "pattern": "\\S" },
           "mode": { "enum": ["outside", "inside"] },
-          "depth_limit_mm": { "type": "number" },
-          "morph_name": { "type": "string" },
-          "morph_values": { "type": "array", "items": { "type": "number" } }
+          "depth_limit_mm": { "type": "number", "minimum": 0 },
+          "morph_name": { "type": "string", "pattern": "\\S" },
+          "morph_values": {
+            "type": "array",
+            "items": { "type": "number", "minimum": 0, "maximum": 1 },
+            "minItems": 1,
+            "maxItems": 256
+          }
         }
       }
     },
@@ -154,21 +155,26 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "sample_values": { "type": "array", "items": { "type": "number" } },
+        "sample_values": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 1 },
+          "minItems": 1,
+          "maxItems": 256
+        },
         "key_pairs": {
           "type": "array",
           "items": {
             "type": "array",
-            "prefixItems": [{ "type": "string" }, { "type": "string" }],
+            "prefixItems": [{ "type": "string", "pattern": "\\S" }, { "type": "string", "pattern": "\\S" }],
             "minItems": 2,
             "maxItems": 2
           }
         },
-        "zero_tol_m": { "type": "number" },
-        "region_leak_tol_m": { "type": "number" },
+        "zero_tol_m": { "type": "number", "minimum": 0 },
+        "region_leak_tol_m": { "type": "number", "minimum": 0 },
         "allowed_regions": {
           "type": "object",
-          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+          "additionalProperties": { "type": "array", "items": { "type": "string", "pattern": "\\S" } }
         }
       }
     },
@@ -180,39 +186,36 @@
         "allow_out_of_unit": { "type": "boolean" },
         "allow_overlap": { "type": "boolean" },
         "allow_flipped_islands": { "type": "boolean" },
-        "zero_area_tol": { "type": "number" }
+        "zero_area_tol": { "type": "number", "minimum": 0 }
       }
     },
     "limits": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "max_file_bytes": { "type": "integer" },
-        "max_json_bytes": { "type": "integer" },
-        "max_vertices": { "type": "integer" },
-        "max_triangles": { "type": "integer" },
-        "max_textures": { "type": "integer" },
-        "max_morphs": { "type": "integer" },
-        "weld_tol_m": { "type": "number" },
-        "degen_area_frac": { "type": "number" },
-        "normal_angle_deg": { "type": "number" }
+        "max_file_bytes": { "type": "integer", "minimum": 1, "maximum": 268435456 },
+        "max_json_bytes": { "type": "integer", "minimum": 1, "maximum": 16777216 },
+        "max_vertices": { "type": "integer", "minimum": 1, "maximum": 500000 },
+        "max_triangles": { "type": "integer", "minimum": 1, "maximum": 1000000 },
+        "max_textures": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "max_morphs": { "type": "integer", "minimum": 0, "maximum": 256 },
+        "weld_tol_m": { "type": "number", "exclusiveMinimum": 0 },
+        "degen_area_frac": { "type": "number", "minimum": 0, "maximum": 1 },
+        "normal_angle_deg": { "type": "number", "minimum": 0, "maximum": 180 }
       }
     },
     "budgets": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "max_turns": { "type": "integer" },
-        "max_evals_per_turn": { "type": "integer" },
-        "timeout_s": { "type": "number" },
-        "min_gain": { "type": "number" },
-        "trade_tol": { "type": "number" }
+        "max_turns": { "type": "integer", "minimum": 3, "maximum": 6 },
+        "max_evals_per_turn": { "type": "integer", "minimum": 1 },
+        "timeout_s": { "type": "number", "exclusiveMinimum": 0 },
+        "min_gain": { "type": "number", "minimum": 0 },
+        "trade_tol": { "type": "number", "minimum": 0 }
       }
     },
-    "weights": {
-      "type": "object",
-      "additionalProperties": { "type": "number" }
-    }
+    "weights": { "type": "object", "additionalProperties": { "type": "number", "minimum": 0 } }
   },
   "$defs": {
     "vec2": {
