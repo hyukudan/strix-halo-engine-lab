@@ -51,6 +51,8 @@ struct ReaderStats {
     std::uint64_t snapshot_loaded_entries = 0, snapshot_saved_entries = 0;
     // Adaptive O_DIRECT vs buffered-read policy batch routing telemetry.
     std::uint64_t adaptive_direct_batches = 0, adaptive_buffered_batches = 0;
+    // Opt-in latency breakdown telemetry (STRIX_ENGRAM_STATS=1; 0 when disabled).
+    std::uint64_t lock_wait_ns = 0, io_ns = 0;
     double busy_seconds = 0.0;  // wall time inside read()
     [[nodiscard]] double hit_rate() const noexcept {
         const std::uint64_t unique = payload_hits + payload_misses;
@@ -143,6 +145,9 @@ struct PayloadCacheBudgetPolicy {
 // Shared async Engram lookahead prefetch gate: STRIX_ENGRAM_ASYNC_PREFETCH (default ON; 0 = sync fallback).
 [[nodiscard]] bool async_prefetch_enabled();
 
+// Opt-in RowReader hit/latency summary on destruction: STRIX_ENGRAM_STATS (default OFF).
+[[nodiscard]] bool engram_stats_enabled();
+
 class RowReader {
 public:
     RowReader(const std::filesystem::path& file, std::vector<Table> tables, const ReaderOptions& options);
@@ -234,6 +239,7 @@ private:
     bool direct_ = false;
     AdaptiveDirectPolicy adaptive_direct_{};
     bool cache_i8_bf16_ = false;
+    bool engram_stats_enabled_ = false;
     RowScale disk_row_scale_ = RowScale::none;
     SnapshotOptions snapshot_opts_{};
     unsigned thread_count_ = 0;

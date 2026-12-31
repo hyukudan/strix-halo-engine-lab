@@ -419,6 +419,8 @@ SITE_TIERS = {
     "STRIX_F422_WEIGHTED_HOLD": "exact",
     # NemoChonk Flash next-layer landing prefetch: prioritize non-resident experts from previous chunk (placement only).
     "STRIX_F422_PREFETCH_MISSES": "exact",
+    # Opt-in RowReader hit/latency summary printed in ~RowReader() (operational telemetry, default OFF).
+    "STRIX_ENGRAM_STATS": "operational",
 }
 
 

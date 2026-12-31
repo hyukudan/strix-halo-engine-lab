@@ -626,6 +626,7 @@
 {"STRIX_ENGRAM_SNAPSHOT_MAX_MIB", "number", "site", "unclassified", ""},
 {"STRIX_ENGRAM_SNAPSHOT_SAVE", "text", "site", "unclassified", ""},
 {"STRIX_ENGRAM_STAGGER", "flag", "off", "unclassified", ""},
+{"STRIX_ENGRAM_STATS", "text", "off", "operational", ""},
 {"STRIX_ENGRAM_WINDOW_READ", "flag", "on", "unclassified", ""},
 {"STRIX_ERNIE_DRAFT_DEPTH", "text", "site", "unclassified", ""},
 {"STRIX_ERNIE_DSPARK_HOST_TAPS", "flag", "off", "unclassified", "docs/models/ernie-5.5-flash-preview/device-pair.md"},

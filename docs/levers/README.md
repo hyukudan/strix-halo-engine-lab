@@ -954,6 +954,7 @@ Removal candidates, not proven dead.
 | `STRIX_ENGRAM_SNAPSHOT_MAX_MIB` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_ENGRAM_SNAPSHOT_SAVE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_ENGRAM_STAGGER` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_ENGRAM_STATS` | text | off | operational | **UNDOCUMENTED** |
 | `STRIX_ENGRAM_WINDOW_READ` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_DRAFT_DEPTH` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_DSPARK_HOST_TAPS` | flag | off | unclassified | `docs/models/ernie-5.5-flash-preview/device-pair.md` |

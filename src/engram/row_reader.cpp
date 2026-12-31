@@ -374,6 +374,7 @@ void RowReader::init(const std::filesystem::path* default_file, const ReaderOpti
             "Engram adaptive direct policy configuration");
     adaptive_direct_ = options.adaptive_direct;
     cache_i8_bf16_ = options.cache_i8_bf16;
+    engram_stats_enabled_ = engram_stats_enabled();
     disk_row_scale_ = options.disk_row_scale;
     if (options.snapshot.has_value()) {
         snapshot_opts_ = *options.snapshot;
@@ -592,6 +593,19 @@ RowReader::~RowReader() {
             }
         }
     }
+    if (engram_stats_enabled_) {
+        const auto s = stats();
+        const double lock_wait_ms = static_cast<double>(s.lock_wait_ns) * 1e-6;
+        const double io_ms = static_cast<double>(s.io_ns) * 1e-6;
+        const double hit_pct = s.hit_rate() * 100.0;
+        std::fprintf(stderr,
+                     "engram_stats calls=%llu hits=%llu misses=%llu page_reads=%llu lock_wait_ms=%.3f io_ms=%.3f hit_rate=%.2f%%\n",
+                     static_cast<unsigned long long>(s.batches),
+                     static_cast<unsigned long long>(s.payload_hits),
+                     static_cast<unsigned long long>(s.payload_misses),
+                     static_cast<unsigned long long>(s.page_reads),
+                     lock_wait_ms, io_ms, hit_pct);
+    }
     if (cache_) {
         const auto s = stats();
         std::fprintf(stderr, "engram_payload_cache requests=%llu hits=%llu misses=%llu duplicates=%llu hit_bytes=%llu duplicate_bytes=%llu read_bytes=%llu output_bytes=%llu capacity=%llu entries=%llu storage_bytes=%llu evictions=%llu committed=%llu discarded_spec=%llu snap_loaded=%llu snap_saved=%llu\n",
@@ -751,7 +765,19 @@ void RowReader::read_speculative(std::span<const RowRequest> requests, std::span
 void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::uint8_t> out,
                           bool speculative, std::size_t token_stride, std::uint32_t token_base,
                           std::span<const std::uint32_t> token_indices) {
-    std::lock_guard<std::mutex> caller(read_mutex_);
+    std::uint64_t lock_wait_ns = 0ULL;
+    std::unique_lock<std::mutex> caller(read_mutex_, std::defer_lock);
+    if (engram_stats_enabled_) {
+        if (!caller.try_lock()) {
+            const auto t_lock = std::chrono::steady_clock::now();
+            caller.lock();
+            lock_wait_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t_lock).count());
+        }
+    } else {
+        caller.lock();
+    }
     require(out.size() == requests.size() * output_row_bytes_, "Engram read output size");
     if (speculative && !token_indices.empty()) {
         const std::size_t need_tokens = requests.empty() ? 0U : (((requests.size() - 1U) / token_stride) + 1U);
@@ -788,6 +814,7 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
     bool ring_cache_handled = false;
     bool use_buffered = false;
     bool batch_has_direct = false;
+    std::uint64_t io_ns = 0ULL;
     if (!todo.empty()) {
         bool can_ring = ring_ && ring_->fetcher && ring_->fetcher->usable();
         for (std::size_t i = 0; i < todo.size(); ++i) {
@@ -807,6 +834,8 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
             }
         }
         if (can_ring) {
+            const auto t_io = engram_stats_enabled_ ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
             auto& rows = ring_->rows;
             rows.resize(todo.size());
             for (std::size_t i = 0; i < todo.size(); ++i) {
@@ -931,15 +960,22 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
                                std::memory_order_release);
             page_reads_.fetch_add(fs.reads, std::memory_order_relaxed);
             page_bytes_.fetch_add(fs.read_bytes, std::memory_order_relaxed);
+            if (engram_stats_enabled_) {
+                io_ns += static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t_io).count());
+            }
             fetched = true;
         }
     }
-    {
-        std::unique_lock<std::mutex> lock(mutex_);
-        const auto pending = fetched ? std::span<const RowRequest>() : todo;
-        if (!pending.empty()) {
+    // Skip mutex_ acquisition on 100% cache hits and ring-IO batches (zero worker handoff needed).
+    if (!fetched && !todo.empty()) {
+        const auto t_io = engram_stats_enabled_ ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
             ensure_workers();
-            batch_ = pending;
+            batch_ = todo;
             destinations_ = dest_span;
             out_ = out.data();
             batch_buffered_ = use_buffered;
@@ -956,6 +992,11 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
             out_ = nullptr;
             batch_buffered_ = false;
             if (failed_) throw std::runtime_error("Engram batch read failed: " + error_);
+        }
+        if (engram_stats_enabled_) {
+            io_ns += static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t_io).count());
         }
     }
     std::size_t miss_count = 0U;
@@ -1014,6 +1055,8 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
         }
     }
     stats_.output_bytes += out.size();
+    stats_.lock_wait_ns += lock_wait_ns;
+    stats_.io_ns += io_ns;
     stats_.busy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     publish_stats_locked();
 }
@@ -1374,6 +1417,10 @@ bool cache_i8_bf16_enabled() {
 
 bool async_prefetch_enabled() {
     return ::strix::envcfg::strict_flag("STRIX_ENGRAM_ASYNC_PREFETCH", true);
+}
+
+bool engram_stats_enabled() {
+    return ::strix::envcfg::strict_flag("STRIX_ENGRAM_STATS", false);
 }
 
 bool should_use_buffered_read(const AdaptiveDirectPolicy& policy,
