@@ -37,6 +37,7 @@ model-include src/spec/mtp/assistant/host.cpp 2
 model-include src/spec/mtp/assistant/host_checks.hpp 1
 model-include src/weight/formats/gsq.cpp 1
 model-include src/weight/formats/packed.cpp 1
+model-kernel include/strix/tinyasr/zipformer_device.cuh 8
 model-kernel src/core/lowprec_hip/ds41_trellis.hip 1
 model-kernel src/core/lowprec_hip/ds41_trellis_group.hip 2
 model-kernel src/cuda/models/ds41/ds41_attention.cu 12

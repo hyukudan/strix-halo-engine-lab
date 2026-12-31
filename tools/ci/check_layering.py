@@ -41,6 +41,7 @@ TU_SUFFIXES = {".c", ".cc", ".cpp", ".cu", ".hip"}
 ALIASES = {"ds41": "deepseek41", "deepseek41": "deepseek41", "glm": "glm", "minimax": "minimax", "mmx": "minimax",
            "qwen": "qwen", "qwen27": "qwen", "qwen35": "qwen", "gemma4": "gemma4", "h3": "h3",
            "hy4": "hy4", "inkling2": "inkling2", "ernie": "ernie", "magi2": "magi2",
+    "tinyasr": "tinyasr",
            "nemochonk": "nemochonk", "nemotron_cascade3": "nemotron_cascade3", "muse_glimmer": "muse_glimmer"}
 LEGACY_MODEL_OWNERS = {
     "src/hip_indexed_attention_launcher.hip": "qwen",
