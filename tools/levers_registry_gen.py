@@ -42,6 +42,13 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
 # Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
 SITE_TIERS = {
+    "STRIX_SINGLE_DRAIN_GREEDY": "exact",
+    # Qwen HIP dense16 rescoring changes reduction order. CLI and window gates are pending.
+    "STRIX_QWEN_CLI_SCREENED_LM_HEAD": "fast",
+    "STRIX_QWEN_CLI_SCREENED_Q6K_HEAD": "fast",
+    "STRIX_QWEN_CLI_SCREENED_LM_HEAD_BITS": "diagnostic",
+    "STRIX_QWEN_PREFIX_SCREENED_LM_HEAD": "fast",
+    "STRIX_QWEN_SCREENED_LM_HEAD": "fast",
     # DS41 device-gated FILE placement and scheduling, opt-in at open.
     "STRIX_DS41_COHORT_DYNAMIC_DRAFT_GATE": "exact",
     # DS41 decode wire format (fp32 default exact; bf16 = FAST/TURBO opt-in via shared xport codec).
@@ -113,6 +120,7 @@ SITE_TIERS = {
     # slot-walking attention (attn_core::dense_decode::launch_slots) on Qwen3.8-27B HIP packed cohorts. Same per-row
     # arithmetic and bit-exact token IDs as per-slot launches (0 scratch, 0 spills on gfx1151 ROCm 10.2). Default on;
     # =0 restores per-slot launches.
+    "STRIX_QWEN_GDN_IN_I4": "turbo",
     "STRIX_QWEN_PACKED_GDN_GROUPED": "exact",
     "STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH": "exact",
     # docs/engine/prefill/hc-normalized-recompute.md: the 128-row projection CTA keeps every accumulator's operands and
@@ -265,9 +273,14 @@ SITE_TIERS = {
     # Experimental split attention pending device identity and quality gates.
     "STRIX_MUSE_CAUSAL_REUSE": "unclassified",
     "STRIX_MUSE_CAUSAL_ADAPTIVE": "unclassified",
+    "STRIX_HC_INJECT_NORM_AHEAD": "exact",
     "STRIX_HC_LOADS_AHEAD": "exact",
     "STRIX_HC_C1_INJECT_NORM": "exact",
     "STRIX_MOE_WAVE_AHEAD": "exact",
+    "STRIX_MOE_GROUPED_K_DOWN": "exact",
+    "STRIX_MOE_WAVE_FUSED_AHEAD": "exact",
+    "STRIX_MOE_WAVE_KQUANT_AHEAD": "exact",
+    "STRIX_MOE_WAVE_LAUNCH_FOLD": "exact",
     # docs/engine/transport/communicator.md. Scheduling only. The scatter's
     # system-release event remains mandatory under both prepost schedules.
     "STRIX_DIST_GPU_GAP_PREPOST": "exact",
@@ -279,10 +292,17 @@ SITE_TIERS = {
     # Single-ioctl SGU_IOC_STEP batching and 1D ring collective routing: bit-exact transport scheduling.
     "STRIX_DIST_GPU_BATCH_STEP": "exact",
     "STRIX_DIST_COLLECTIVE_TOPOLOGY": "exact",
+    "STRIX_NANO_GDP_QK_GATES": "exact",
+    "STRIX_NANO_ROUTE_DEDUP128": "exact",
     "STRIX_NANO_B17_FULLHIT16": "exact",
+    "STRIX_MOE_B17_UP_READAHEAD": "exact",
+    "STRIX_MOE_B17_W1_TRANSPOSE": "exact",
+    "STRIX_NANO_SCREEN_HEAD_ROT_BATCH": "turbo",
+    "STRIX_NANO_MOE_DEDUP256_T16": "turbo",
     "STRIX_NANO_MOE_MASK6_TILE16": "exact",
     "STRIX_NANO_ROUTE_COMBINE_FAST": "turbo",
     "STRIX_NANO_B17_WAVE32": "exact",
+    "STRIX_SCREENED_HEAD_PASS1_ILP2": "exact",
     # CUDA screened head stage PDL and single-group streaming weight loads: bit-exact schedule/cache-policy flags.
     "STRIX_CUDA_SCREENED_HEAD_PDL": "exact",
     "STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS": "exact",

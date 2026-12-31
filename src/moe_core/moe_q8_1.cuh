@@ -9,6 +9,7 @@
 #endif
 #include "../core/act_q8_1.cuh"
 #include "b17_lane_reader.cuh"
+#include <strix/env_flags.hpp>
 #include <strix/moe/w2_pair_reader.hpp>
 
 namespace strix::moe_core::q8_1 {
@@ -335,7 +336,51 @@ __device__ __forceinline__ void load_b17_u32x4(
     load_b17_e8m0_u32x4(blk, safe_tail, unused_e8m0, w0, w1, w2, w3);
 }
 
-template <int RPB = 16, int MAX_T = 8>
+// All waves visit the same hits. Only dispatch on complete row blocks:
+// both barriers must include every wave, including across grid-stride reuse.
+template <int RPB, int Width>
+__device__ __forceinline__ void store_b17_w1_transposed(
+    const float (&sums)[Width], const unsigned (&slots)[Width], int ns,
+    float *out, unsigned inter, float clamp) {
+    static_assert(Width <= 32);
+    // Pad the planes so lanes 0..3 write different banks.
+    __shared__ float partial[4][Width * RPB + 1];
+    __shared__ unsigned slot[Width];
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned wave = threadIdx.x >> 5U;
+    // Both launchers require complete row blocks. Every wave walks the same
+    // read-only mask for blockIdx.y + k * gridDim.y, so ns is block-uniform.
+    if (ns == 1) {
+        const float v = warp_sum32(sums[0]);
+        if (lane == 0U) {
+            const unsigned row = blockIdx.x * RPB + wave;
+            out[size_t(slots[0]) * inter + row] = apply_sq_clamp_q8_1(v, clamp);
+        }
+        return;
+    }
+#pragma unroll
+    for (int t = 0; t < Width; ++t) {
+        if (t >= ns) break;
+        float v = sums[t];
+#pragma unroll
+        for (int offset = 16; offset >= 4; offset >>= 1)
+            v += strix::core::warp_xor32(v, offset);
+        if (lane < 4U) partial[lane][unsigned(t) * RPB + wave] = v;
+        if (threadIdx.x == 0U) slot[t] = slots[t];
+    }
+    __syncthreads();
+    const unsigned i = threadIdx.x;
+    if (i < unsigned(ns) * RPB) {
+        // Lane zero's XOR 2 then XOR 1, including operand order.
+        const float even = partial[0][i] + partial[2][i];
+        const float odd = partial[1][i] + partial[3][i];
+        const unsigned row = blockIdx.x * RPB + i % RPB;
+        out[size_t(slot[i / RPB]) * inter + row] = apply_sq_clamp_q8_1(even + odd, clamp);
+    }
+    __syncthreads();
+}
+
+template <int RPB = 16, int MAX_T = 8, bool Transpose = false, bool ReadAhead = false>
 __global__ void moe_b17_up_dedup128_q8_1_kernel(
     const std::uint8_t *__restrict__ up_exps,
     const unsigned *__restrict__ d_uniq_eid,
@@ -359,35 +404,59 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
     const unsigned nblocks = latent >> 5;
     const unsigned n_groups_64 = latent >> 6;
 
+    // ReadAhead is admitted only for one block per lane. Prime once, then
+    // reuse the same mask words and raw block after their last use.
+    B17LaneReader::RawBlock pending{};
+    std::uint64_t masks[2]{};
+    auto fetch = [&](unsigned id) {
+        if (lane < nblocks)
+            pending = B17LaneReader::expert_row(up_exps, id, r, inter, nblocks, experts).read_raw(lane);
+    };
+    if constexpr (ReadAhead) {
+        masks[0] = d_uniq_mask[2U * blockIdx.y];
+        masks[1] = d_uniq_mask[2U * blockIdx.y + 1U];
+        if (masks[0] || masks[1]) fetch(d_uniq_eid[blockIdx.y]);
+    }
     for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
-        const unsigned eid = d_uniq_eid[u];
+        unsigned eid = 0;
+        if constexpr (!ReadAhead) eid = d_uniq_eid[u];
         unsigned slots[MAX_T];
         unsigned toks[MAX_T];
         float sums[MAX_T]{};
         int ns = 0;
 #pragma unroll
         for (int word = 0; word < 2; ++word) {
-            std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
+            std::uint64_t mask = ReadAhead ? masks[word] : d_uniq_mask[u * 2U + unsigned(word)];
             while (mask && ns < MAX_T) {
                 const int s = (word << 6) + (__ffsll(static_cast<long long>(mask)) - 1);
                 slots[ns] = unsigned(s);
-                toks[ns] = unsigned(s) / top_k;
+                if constexpr (!ReadAhead) toks[ns] = unsigned(s) / top_k;
                 ++ns;
                 mask &= (mask - 1ULL);
             }
         }
-        if (ns == 0) continue;
+        // Issue uniform metadata before the dot. No mask load may queue
+        // behind the weight read at the end of this iteration.
+        unsigned next = 0;
+        if constexpr (ReadAhead) {
+            next = u + gridDim.y;
+            if (next < uniq_count) {
+                eid = d_uniq_eid[next];
+                masks[0] = d_uniq_mask[2U * next];
+                masks[1] = d_uniq_mask[2U * next + 1U];
+            }
+        } else if (ns == 0) {
+            continue;
+        }
 
-        const size_t row_idx = size_t(eid) * inter + r;
-        const bool row_safe = (experts > 0U)
-            ? ((row_idx + 1U) < size_t(experts) * inter)
-            : ((r + 1U) < inter);
-        const std::uint8_t *wrow = up_exps + row_idx * nblocks * 17U;
-
-        B17LaneReader reader{wrow, nblocks, row_safe, (reinterpret_cast<std::uintptr_t>(up_exps) & 3U) == 0U};
-        for (unsigned b = lane; b < nblocks; b += 32U) {
+        B17LaneReader reader{};
+        if constexpr (!ReadAhead)
+            reader = B17LaneReader::expert_row(up_exps, eid, r, inter, nblocks, experts);
+        for (unsigned b = ns ? lane : nblocks; b < nblocks; b += 32U) {
             const unsigned grp64 = b >> 1U;
-            const auto [e8m0, w0, w1, w2, w3] = reader.take(b);
+            const auto [e8m0, w0, w1, w2, w3] = ReadAhead
+                ? B17LaneReader::decode_raw(pending)
+                : reader.take(b);
             const float d_w = e8m0_to_f32(e8m0) * 0.5f;
             std::int32_t wl0, wl1, wl2, wl3, wh0, wh1, wh2, wh3;
             unpack_e2m1x8_to_i8x4_pair(w0, wl0, wh0);
@@ -395,10 +464,19 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
             unpack_e2m1x8_to_i8x4_pair(w2, wl2, wh2);
             unpack_e2m1x8_to_i8x4_pair(w3, wl3, wh3);
             const unsigned x4_off = b << 1U;
+#if defined(__gfx1151__)
+            // Full T8 unrolling keeps per-hit activation addresses live across
+            // blocks. Limit the unroll so tokens and sums stay register-indexed.
+            // Check the 96 VGPR budget with tools/ci/check_dedup128_vgpr.py.
+#pragma clang loop unroll_count(MAX_T == 8 ? 4 : MAX_T)
+#else
 #pragma unroll
+#endif
             for (int t = 0; t < MAX_T; ++t) {
                 if (t >= ns) break;
-                const uint4 *x4 = reinterpret_cast<const uint4 *>(qz_b + size_t(toks[t]) * latent);
+                // Short rows use each token once. Avoid a second live array.
+                const unsigned tok = ReadAhead ? slots[t] / top_k : toks[t];
+                const uint4 *x4 = reinterpret_cast<const uint4 *>(qz_b + size_t(tok) * latent);
                 const uint4 x0 = __ldg(x4 + x4_off);
                 const uint4 x1 = __ldg(x4 + x4_off + 1U);
                 std::int32_t a0 = dot4_i8(wl0, static_cast<std::int32_t>(x0.x), 0);
@@ -409,9 +487,20 @@ __global__ void moe_b17_up_dedup128_q8_1_kernel(
                 a1 = dot4_i8(wh2, static_cast<std::int32_t>(x1.z), a1);
                 a0 = dot4_i8(wl3, static_cast<std::int32_t>(x0.w), a0);
                 a1 = dot4_i8(wh3, static_cast<std::int32_t>(x1.w), a1);
-                const float d_x = __ldg(sz_b + size_t(toks[t]) * n_groups_64 + grp64);
+                const float d_x = __ldg(sz_b + size_t(tok) * n_groups_64 + grp64);
                 sums[t] = fmaf(d_w * d_x, static_cast<float>(a0 + a1), sums[t]);
             }
+            // The transpose and read-ahead launchers admit at most one block per lane.
+            // Drop the loop backedge so sums need no loop-carried registers.
+            if constexpr (Transpose || ReadAhead) break;
+        }
+        if constexpr (ReadAhead) {
+            if (next < uniq_count && (masks[0] || masks[1])) fetch(eid);
+            if (ns == 0) continue;
+        }
+        if constexpr (Transpose) {
+            store_b17_w1_transposed<RPB>(sums, slots, ns, d_act_orig, inter, clamp);
+            continue;
         }
 #pragma unroll
         for (int t = 0; t < MAX_T; ++t) {
@@ -531,9 +620,22 @@ inline void launch_moe_b17_up_dedup128_q8_1(
     unsigned dedup_grid_y,
     stream_t stream,
     unsigned experts = 0U) {
-    moe_b17_up_dedup128_q8_1_kernel<RPB, MAX_T><<<dim3((inter + RPB - 1U) / RPB, dedup_grid_y), RPB * 32U, 0, stream>>>(
-        up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
-        latent, inter, top_k, clamp, experts);
+    const bool short_row = latent <= 32U * 32U;
+    const bool ahead = short_row && strix::envcfg::moe_b17_up_readahead();
+    const dim3 grid((inter + RPB - 1U) / RPB, dedup_grid_y);
+    auto launch = [&]<bool Transpose, bool ReadAhead>() {
+        moe_b17_up_dedup128_q8_1_kernel<RPB, MAX_T, Transpose, ReadAhead><<<grid, RPB * 32U, 0, stream>>>(
+            up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
+            latent, inter, top_k, clamp, experts);
+    };
+    if constexpr (RPB == 16 && MAX_T <= 8) {
+        if (short_row && inter % RPB == 0U && strix::envcfg::moe_b17_w1_transpose()) {
+            if (ahead) return launch.template operator()<true, true>();
+            return launch.template operator()<true, false>();
+        }
+    }
+    if (ahead) return launch.template operator()<false, true>();
+    launch.template operator()<false, false>();
 }
 
 template <int RPB = 16, int MAX_T = 8, bool PairPlanes = false>
@@ -1184,7 +1286,7 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
     }
 }
 
-template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4, bool Full16 = false>
+template <int RPB = 16, int TILE_T = 16, bool USE_LDS = true, int MASK_WORDS = 4, bool Full16 = false, bool Transpose = false>
 __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TILE_T)) void moe_b17_up_dedup256_q8_1_kernel(
     const std::uint8_t *__restrict__ up_exps,
     const unsigned *__restrict__ d_uniq_eid,
@@ -1242,6 +1344,10 @@ __global__ __launch_bounds__(RPB * 32, dedup256_q8_1_min_blocks(RPB, USE_LDS, TI
 
                 if constexpr (Packed) {
                     store_b17_full16<true>(sums, full16_slots(d_uniq_mask, u), d_act_orig, inter, clamp);
+                    return;
+                }
+                if constexpr (Transpose) {
+                    store_b17_w1_transposed<RPB>(sums, slots, ns, d_act_orig, inter, clamp);
                     return;
                 }
 #pragma unroll
@@ -1535,6 +1641,14 @@ inline void launch_moe_b17_up_dedup256_q8_1(
     stream_t stream,
     unsigned experts = 0U) {
     if (dedup_grid_y == 0U) return;
+    if constexpr (RPB == 8 && TILE_T <= 16 && !USE_LDS && !Full16) {
+        if (inter % RPB == 0U && strix::envcfg::moe_b17_w1_transpose()) {
+            moe_b17_up_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS, MASK_WORDS, Full16, true><<<dim3((inter + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
+                up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
+                latent, inter, top_k, clamp, experts);
+            return;
+        }
+    }
     moe_b17_up_dedup256_q8_1_kernel<RPB, TILE_T, USE_LDS, MASK_WORDS, Full16><<<dim3((inter + unsigned(RPB) - 1U) / unsigned(RPB), dedup_grid_y), unsigned(RPB) * 32U, 0, stream>>>(
         up_exps, d_uniq_eid, d_uniq_mask, d_uniq_count, qz_b, sz_b, d_act_orig,
         latent, inter, top_k, clamp, experts);

@@ -70,6 +70,7 @@ void Engine::Impl::mtp_input_rows(const float* h, unsigned R, bool pfc, const st
         if (tokens[j] >= kVocab) throw std::out_of_range("token id");
         mtp_rows[j] = Row{slot, tokens[j], pos0 + j};
     }
+    chained_buffer = nullptr;
     hip_ok(hipMemsetAsync(mtp_flag, 0, sizeof(unsigned), stream), "mtp flag");
     hip_ok(hipMemcpyAsync(tok_d, tokens.data(), R * 4, hipMemcpyHostToDevice, stream), "mtp tokens");
     const CallCtx c{&lib, mtp_rows, slot_d, pos_d, mtp_flag, stream, false, nullptr};
@@ -83,6 +84,7 @@ void Engine::Impl::mtp_cache_rows(const float* h, std::span<const std::uint32_t>
                     const strix::session::EmbedSplice* embeds, bool per_row_flags) {
     const auto R = static_cast<unsigned>(tokens.size());
     LayerW& w = layers.back();
+    chained_buffer = nullptr;
     hip_ok(hipMemsetAsync(mtp_flag, 0, (per_row_flags ? R : 1U) * sizeof(unsigned), stream), "mtp flag");
     hip_ok(hipMemcpyAsync(tok_d, tokens.data(), R * 4, hipMemcpyHostToDevice, stream), "mtp tokens");
     hip_ok(hipMemcpyAsync(slot_d, mtp_slots.data(), R * 4, hipMemcpyHostToDevice, stream), "mtp slots");

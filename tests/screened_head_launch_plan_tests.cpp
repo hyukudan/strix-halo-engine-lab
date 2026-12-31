@@ -5,6 +5,8 @@
 #include "core/screened_head_candidates.hpp"
 #include "core/screened_head_plan.hpp"
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -143,6 +145,26 @@ void env_switches_not_frozen() {
         return (value ? ::setenv(key, value, 1) : ::unsetenv(key)) == 0;
 #endif
     };
+    const char* key_bits = "STRIX_QWEN_CLI_SCREENED_LM_HEAD_BITS";
+    const char* prior = strix::envcfg::lookup_unrecorded(key_bits);
+    const std::string saved_bits = prior ? prior : "";
+    const bool was_set = prior != nullptr;
+    expect(set_env(key_bits, nullptr) && plan::qwen_cli_q8_plane_bits() == 4U, "CLI default width");
+    for (unsigned bits : {4U, 6U}) {
+        expect(set_env(key_bits, std::to_string(bits).c_str()) && plan::qwen_cli_q8_plane_bits() == bits,
+               "CLI plane width", bits);
+        expect(sh::dispatch_plane_bits(bits, []<unsigned Bits> { return Bits; }) == bits, "dispatch", bits);
+    }
+    for (const char* bad : {"2", "5", "8", "06", "6x", " 4"}) {
+        expect(set_env(key_bits, bad), "set invalid width");
+        try {
+            (void)plan::qwen_cli_q8_plane_bits();
+            expect(false, "invalid CLI width accepted");
+        } catch (const std::invalid_argument& e) {
+            expect(std::string_view(e.what()).find(key_bits) != std::string_view::npos, "names invalid switch");
+        }
+    }
+    expect(set_env(key_bits, was_set ? saved_bits.c_str() : nullptr), "restore CLI width");
     const auto check_toggle = [&](const char* key, bool (*reader)(), const char* label) {
         const char* prev = strix::envcfg::lookup_unrecorded(key);
         const bool had_prev = prev != nullptr;
@@ -161,7 +183,54 @@ void env_switches_not_frozen() {
 
 }  // namespace
 
+static void q6k_plane() {
+    constexpr unsigned width = 512U, rows = 3U, stride = 424U;
+    std::array<std::uint8_t, rows * stride> bytes{};
+    std::array<float, rows * width> reference{};
+    for (unsigned r = 0; r < rows; ++r) {
+        for (unsigned g = 0; g < 2U; ++g) {
+            auto* b = bytes.data() + r * stride + g * 210U;
+            // Low nibbles 1,2,3,4 and upper pairs 0,1,2,3 across the four quarters.
+            for (unsigned half = 0; half < 2U; ++half) {
+                std::fill_n(b + half * 64U, 32U, std::uint8_t{0x31});
+                std::fill_n(b + half * 64U + 32U, 32U, std::uint8_t{0x42});
+            }
+            std::fill_n(b + 128U, 64U, std::uint8_t{0xe4});
+            b[209] = g ? 0x38 : 0x3c; // half 0.5 or 1
+            constexpr int codes[] = {-31, -14, 3, 20};
+            for (unsigned j = 0; j < 16U; ++j) {
+                const int scale = static_cast<int>(j + r) - 8;
+                b[192U + j] = static_cast<std::uint8_t>(scale);
+                for (unsigned l = 0; l < 16U; ++l) {
+                    reference[r * width + g * 256U + j * 16U + l] =
+                        static_cast<float>(scale * codes[j / 2U % 4U]) * (g ? 0.5F : 1.0F);
+                }
+            }
+        }
+    }
+    const auto expected = sh::build_plane_rows(width, rows, 6U, 1U, [&](unsigned r, std::span<float> out) {
+        std::copy_n(reference.data() + r * width, width, out.begin());
+    });
+    const auto actual = plan::plan_resident_q6k(bytes.data(), stride, rows, width, 6U);
+    expect(actual.usable && expected.usable && actual.plane.data == expected.data &&
+           actual.plane.amplitude == expected.amplitude && actual.plane.residual == expected.residual,
+           "Q6_K six-bit plane and bounds");
+    expect(!plan::plan_resident_q6k(bytes.data(), 419U, rows, width, 6U).usable &&
+           !plan::plan_resident_q6k(bytes.data(), stride, rows, 384U, 6U).usable, "Q6_K geometry");
+    bytes[209] = 0x7c;
+    expect(!plan::plan_resident_q6k(bytes.data(), stride, rows, width, 6U).usable, "Q6_K infinite scale");
+}
+
 int main() {
+    q6k_plane();
+    plan::CandidateStats stats;
+    stats.add({0.F, 1U, plan::kAllRows, 0U}, plan::kCapacity);
+    expect(stats.samples == 0 && stats.average() == 0.0 && stats.overflows == 0, "guard has no count");
+    stats.add({0.F, 0U, plan::kCapacity, 0U}, plan::kCapacity);
+    stats.add({0.F, 0U, plan::kCapacity + 1U, 0U}, plan::kCapacity);
+    expect(stats.steps == 3 && stats.fallbacks == 2 && stats.overflows == 1, "strict capacity overflow");
+    expect(stats.samples == 2 && stats.minimum == plan::kCapacity && stats.maximum == plan::kCapacity + 1U &&
+           stats.average() == plan::kCapacity + 0.5, "include real overflow counts");
     static_assert(plan::Q8Window::admits(129280, 5120, 1));
     static_assert(plan::Q8Window::admits(129280, 5120, 8));
     static_assert(!plan::Q8Window::admits(129280, 5120, 0));

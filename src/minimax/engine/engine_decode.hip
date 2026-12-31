@@ -1120,11 +1120,31 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
         enqueue_layers();
     }
     std::vector<std::uint32_t> out;
+    // Run-ahead has retired its enqueue workers. Index and JIT producers
+    // are joined by their consumers. The independent warm stream needs a wait.
+    const bool event_step = ahead && step_event && xf->options().stream == nullptr;
     if (use_xfer()) {  // head + GPU argmax candidates + pick through the module; retire the reply here
         if (!ahead) enqueue_head();
         out.resize(n);
         tmark(tmark_at(kLayers, 0));
-        hip_ok(hipMemcpy(out.data(), out_ids_d, n * 4, hipMemcpyDeviceToHost), "ids");
+        if (event_step) {
+            if (xb_warm_stream) {
+                hip_ok(hipEventRecord(warm_done, xb_warm_stream), "warm done");
+                hip_ok(hipStreamWaitEvent(nullptr, warm_done, 0), "step wait warm");
+            }
+            // Reuse pinned input staging only after its H2D on this stream.
+            // Re-record its lifetime guard before any fallible transport drain.
+            hip_ok(hipMemcpyAsync(tok_h, out_ids_d, n * sizeof(*tok_h), hipMemcpyDeviceToHost, nullptr), "ids");
+            const auto recorded = hipEventRecord(tok_free, nullptr);
+            if (recorded != hipSuccess) {
+                hip_ok(hipStreamSynchronize(nullptr), "retire ids staging");
+                hip_ok(recorded, "step event");
+            }
+            hip_ok(hipEventSynchronize(tok_free), "step");
+            std::memcpy(out.data(), tok_h, n * sizeof(*tok_h));
+        } else {
+            hip_ok(hipMemcpy(out.data(), out_ids_d, n * 4, hipMemcpyDeviceToHost), "ids");
+        }
         xf->drain();
         for (auto t : out)
             if (t == mx::kNonFinite) throw std::runtime_error("non-finite logits");
@@ -1133,7 +1153,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
         out = head_argmax(hn, n);
         tmark(tmark_at(kLayers, 0));
     }
-    hip_ok(hipDeviceSynchronize(), "step");
+    if (!event_step) hip_ok(hipDeviceSynchronize(), "step");
     settle_decode_join(false);  // the shared argmax already stopped both ranks on a non-finite join
     if (tracing()) read_trace(n);
     ++calls;

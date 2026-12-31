@@ -435,6 +435,14 @@ the window owners of all requests use one stream.
 4. Each request then accepts its longest prefix, commits its deferred GDN rows and PLE snapshot, rewinds
    its frontier and publishes its rows through its own target capture, as after its own window.
 
+`STRIX_HIP_MOE_FUSED_NARROW=1` opts into an unqualified HIP BF16 wave-row prototype for
+serial decode and direct known windows. One workgroup per active row computes gate, up,
+activation and ordered down in one launch. Validation and output commit remain separate.
+It accepts 1–5 rows for Q4_K or Q5_K gate/up with Q4_K, Q5_K, Q6_K or Q5_1 down,
+and 1–8 rows for all-Q8_0. The activation tile holds up to 4096 floats.
+A8, split execution and wider shapes keep their existing schedules. Restart with the
+switch unset or `0` for the default. Device identity and interleaved timing are pending.
+
 Exact MoE plan. The exact routed-rows union
 plans in one 512-thread block (`exact_rows_plan_kernel`) instead of a clear and four dispatches (count,
 scan, fill, single-thread summary). It writes the same plan words; the pair lists are in ascending

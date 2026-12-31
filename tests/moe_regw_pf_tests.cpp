@@ -11,6 +11,9 @@ namespace {
 using namespace strix::hip::core::regw;
 static_assert(wave_floor(5, true) == 8 && wave_floor(6, true) == 6 && wave_floor(7, true) == 6);
 static_assert(wave_floor(6, false) == 8 && wave_floor(7, false) == 8);
+static_assert(only_first_bucket(16) && !only_first_bucket(17) && !only_first_bucket(full_rows));
+static_assert(strix::moe::var16::next(0, 0, 16).fragments() == 1);
+static_assert(strix::moe::var16::next(0, 0, 17).fragments() == 2);
 constexpr unsigned k = 128, n = 512;
 
 void check(bool ok) {

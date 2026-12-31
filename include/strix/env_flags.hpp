@@ -222,6 +222,11 @@ inline bool flag(const char* name, bool default_on, EnvFlagMatch match = EnvFlag
     return on;
 }
 
+inline bool act_q8_1_t8_pair_scales() {
+    static const bool enabled = flag("STRIX_ACT_Q8_1_T8_PAIR_SCALES", false);
+    return enabled;
+}
+
 inline bool attn_alpha_skip() {
     static const bool enabled = flag("STRIX_ATTN_ALPHA_SKIP", false);
     return enabled;
@@ -242,6 +247,16 @@ inline bool nano_ep2_graph_t8() {
 
 inline bool nano_hc_x16_deferred() {
     static const bool enabled = flag("STRIX_NANO_HC_X16_DEFERRED", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+inline bool moe_b17_up_readahead() {
+    static const bool enabled = envcfg::flag("STRIX_MOE_B17_UP_READAHEAD", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+inline bool moe_b17_w1_transpose() {
+    static const bool enabled = envcfg::flag("STRIX_MOE_B17_W1_TRANSPOSE", false, EnvFlagMatch::exact);
     return enabled;
 }
 
@@ -274,6 +289,15 @@ inline bool nano_http_k1(bool default_on = false) {
     return flag("STRIX_NANO_HTTP_K1", default_on, EnvFlagMatch::exact);
 }
 
+inline bool nano_copy15_graph() {
+    return envcfg::flag("STRIX_NANO_COPY15_GRAPH", false, EnvFlagMatch::exact);
+}
+inline bool nano_copy15_pool() {
+    return envcfg::flag("STRIX_NANO_COPY15_POOL", false, EnvFlagMatch::exact);
+}
+inline bool nano_copy_views() {
+    return envcfg::flag("STRIX_NANO_COPY_VIEWS", false, EnvFlagMatch::exact);
+}
 inline bool nano_copy15() {
     return envcfg::flag("STRIX_NANO_COPY15", false, EnvFlagMatch::exact);
 }
@@ -337,6 +361,10 @@ inline bool strict_flag(const char* name, bool default_value) {
     const bool on = parse_strict_flag(name, raw, default_value);
     record(name, raw, on ? "1" : "0");
     return on;
+}
+
+inline bool nano_verify_split_kv() {
+    return envcfg::flag("STRIX_NANO_VERIFY_SPLIT_KV", false, EnvFlagMatch::exact);
 }
 
 inline bool nano_gdp_beta_alpha_a4(bool default_on = false) {

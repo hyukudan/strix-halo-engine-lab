@@ -1259,14 +1259,18 @@ template<class Get>
 // (HipGreedyOutput: first-max, all-finite status) replaces the per-step
 // full-vocabulary D2H + host first-max. Same ids by construction; runtime
 // full-logit consumers (digest/bitcalc env) are excluded at the call site.
-[[nodiscard]] inline bool known_prefix_device_greedy(const Options& o) noexcept {
-    return o.known_prefix_window && o.generate_tokens && !o.mtp.enabled && !o.mtp.supplied &&
+[[nodiscard]] inline bool plain_device_greedy(const Options& o) noexcept {
+    return o.generate_tokens && !o.mtp.enabled && !o.mtp.supplied &&
         !mtp_sampling(o.mtp) && !o.http_serve && !o.prompt_lookup && o.serving_prefix_files.empty() &&
         !o.teacher_forced_score && o.logprob_token_ids.empty() && o.raw_recording_path.empty() &&
         o.reference_path.empty() && o.validation_final_state_path.empty() && !o.prefix_cache_roundtrip &&
         o.session_save.empty() && o.session_load.empty() && !o.session_live_control && !o.session_management_requested &&
         o.execution.mode == strix::DecodeExecutionMode::eager &&
         o.execution.integer_head == strix::DecodeIntegerHead::none;
+}
+
+[[nodiscard]] inline bool known_prefix_device_greedy(const Options& o) noexcept {
+    return o.known_prefix_window && plain_device_greedy(o);
 }
 
 // The wrapper can omit a terminal stateless head without allocating a GPU
@@ -4097,6 +4101,26 @@ inline void apply_numerical_profile(
     if (!has_q4k_a8_runtime)
         throw std::invalid_argument("numerical profile requires the Q4K A8 runtime: this build lacks it, configure with "
             "-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON");
+    // The Qwen4 capability column already admits grouped float Q5_1. Change only
+    // its down arithmetic, preserving the resolved HC choice and serial organization.
+    if (model.name == model_data::qwen4_35b_a3b::name) {
+        const auto tier = lever_tier(admission_tier(options));
+        const auto recipe = options.hc_splitk_capability ?
+            DecodeNumericalProfile::hc_splitk_f32_q51_a8_down_v1 : DecodeNumericalProfile::q51_a8_down_v1;
+        if ((tier != qwen_lever::Tier::fast && tier != qwen_lever::Tier::turbo) ||
+            !options.product_profile_inputs.allow_pending || !options.numerical_profile_explicit ||
+            options.numerical_profile != recipe || !options.lever_capability_applied ||
+            !options.q4k_a8g32_gate_up || !options.grouped_exact_q51_down || !options.q51_slot_parallel_down ||
+            !options.batched_moe_activation || !options.deferred_moe_status || !options.prepared_eager ||
+            options.mtp.enabled || options.known_prefix_window || !model.validate().empty() ||
+            !manifest.layout_identity || model_manifest_layout_identity(manifest) != manifest.layout_identity)
+            throw std::invalid_argument("Qwen4 A8 down requires FAST/TURBO --allow-pending, serial Q4_K/Q5_1 "
+                "capability and --numerical-profile " + std::string(numerical_profile_name(recipe)));
+        moe_q4k_a8::validate_uniform_q51(model, moe_q4k_a8::classify_runtime_manifest(model, manifest));
+        validate_prefill_numerical_profile_cli(options);
+        resolution.selected += "+" + std::string(numerical_profile_name(recipe));
+        return;
+    }
     if ((content_identity != validated_model_content_identity && !gsq_content) ||
         !model.validate().empty() || model.hidden_size != canonical.hidden_size ||
         model.hidden_layers != canonical.hidden_layers || model.vocab_size != canonical.vocab_size ||

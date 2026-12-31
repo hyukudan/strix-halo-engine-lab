@@ -1073,7 +1073,7 @@ struct Bench {
                         throw std::runtime_error("diverse bucket counts mismatch " + label);
                     for (const char* grid : {"0", "1"}) {
                         interleave.set(grid);
-                        for (const char* single : {"0", "1"}) {
+                        for (const char* single : {"0", "1", "2"}) {
                             mode.set(single);
                             // DOWN_SPLIT 0 = fused finish, 1 = measured regime only, 2 = every v4 down.
                             for (const char* split : {"0", "1", "2"}) {
@@ -1086,7 +1086,7 @@ struct Bench {
                                 opt::enqueue_moe(observed, nullptr);
                                 const auto counts = d2h(reader_counts, 2);
                                 const bool eligible = strix::minimax::route::moe_single_reader(
-                                    single[0] == '1', n, u, s_count, false, 1, bits,
+                                    static_cast<unsigned>(single[0] - '0'), n, u, s_count, false, 1, bits,
                                     strix::minimax::route::wide_for(n, wide_mode), waves, depth);
                                 // One counter arrival per CTA: two GU matrices x 24 groups x 16 splits;
                                 // down has 96 groups x 4 splits. Shared/reused slots must contribute zero.
@@ -1111,13 +1111,13 @@ struct Bench {
                             }
                         }
                     }
-                    // All eight batch arms equal `batch`; compare every row against all eight standalone arms.
+                    // Compare each batch row against every standalone arm.
                     for (unsigned r = 0; r < n; ++r) {
                         auto v = diverse_view(1, route_ids + r * 4, route_weights + r * 4);
                         v.y = y + std::size_t{r} * H;
                         for (const char* grid : {"0", "1"}) {
                             interleave.set(grid);
-                            for (const char* single : {"0", "1"}) {
+                            for (const char* single : {"0", "1", "2"}) {
                                 mode.set(single);
                                 for (const char* split : {"0", "2"}) {
                                     down.set(split);
@@ -1147,7 +1147,7 @@ struct Bench {
         if (!o.diverse_fallback && observed_cases == 0) throw std::runtime_error("singleton reader never ran");
         if (split_arms == 0) throw std::runtime_error("down split never ran");
         std::printf("diverse fatal: mode=%s WIDE=%d bits=%u W=%u Depth=%u overlap=%d cases=%u reader_cases=%u split_arms=%u "
-                    "N=1..8 every feasible U/S GU_INTERLEAVE=0/1 SINGLE=0/1 DOWN_SPLIT=0/1/2 output/workspace/routes rows==alone: PASS\n",
+                    "N=1..8 every feasible U/S GU_INTERLEAVE=0/1 SINGLE=0/1/2 DOWN_SPLIT=0/1/2 output/workspace/routes rows==alone: PASS\n",
                     o.diverse_fallback ? "fallback" : "singleton", wide_mode, bits, waves, depth, overlap, cases, observed_cases,
                     split_arms);
     }

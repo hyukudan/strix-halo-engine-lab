@@ -39,19 +39,20 @@ static void routed_contract(bool enabled) {
     check(strix::moe::W2PairShard{0, 1}.project(0, 8.f) == 8.f);
 }
 
-static void bm2_contract() {
+static void batch_contract(unsigned rows) {
     using strix::moe::w2_pair_slots;
     constexpr unsigned k = flash::top_k;
     static_assert(w2_pair_slots(2, k) == 2 * k && w2_pair_slots(1, k) == k);
-    static_assert(!w2_pair_slots(0, k) && !w2_pair_slots(3, k) && !w2_pair_slots(2, 32768));
-    float weights[2 * k]{};
-    unsigned ids[2 * k]{};
-    for (unsigned i = 0; i < 2 * k; ++i) {
+    static_assert(!w2_pair_slots(0, k) && !w2_pair_slots(5, k) && !w2_pair_slots(4, 16384) && !w2_pair_slots(2, 32768));
+    check(w2_pair_slots(rows, k) == rows * k);
+    float weights[4 * k]{};
+    unsigned ids[4 * k]{};
+    for (unsigned i = 0; i < rows * k; ++i) {
         weights[i] = float(i + 1) / 16.f;
         ids[i] = 6 + (i + i / k) % 4;
     }
     const strix::moe::W2PairShard batch{7, 2, weights, 3.f};
-    for (unsigned i = 0; i < w2_pair_slots(2, k); ++i) {
+    for (unsigned i = 0; i < w2_pair_slots(rows, k); ++i) {
         const unsigned base = (i / k) * k;
         const strix::moe::W2PairShard single{7, 2, weights + base, 3.f};
         unsigned local = 0;
@@ -64,7 +65,7 @@ static void bm2_contract() {
 }
 
 int main(int argc, char**) {
-    bm2_contract();
+    for (unsigned rows = 1; rows <= 4; ++rows) batch_contract(rows);
     routed_contract(argc == 1);
     flash::Runtime runtime;
     std::vector<std::uint8_t> src(W2::expert_bytes);
@@ -81,7 +82,7 @@ int main(int argc, char**) {
         return 0;
     }
     check(ready);
-    check(!runtime.view(0, 7).codes && !runtime.view(3, 7).codes && !runtime.view(1, 8).codes);
+    check(!runtime.view(0, 7).codes && !runtime.view(5, 7).codes && !runtime.view(1, 8).codes);
     const auto p = runtime.view(1, 7);
     check(p.experts == 1 && p.codes && p.exponents == p.codes + W2::code_bytes);
     for (unsigned r = 0; r < flash::D; ++r) {
@@ -100,8 +101,9 @@ int main(int argc, char**) {
     std::fill(resident.begin() + stride + W2::expert_bytes, resident.end(), 42);
     check(runtime.prepare_shard(7, 2, stride, resident.data()));
     const auto shard = runtime.view(1, 7);
-    check(shard.experts == 2 && !runtime.view(3, 7).codes && !runtime.view(1, 8).codes);
+    check(shard.experts == 2 && !runtime.view(5, 7).codes && !runtime.view(1, 8).codes);
     check(runtime.view(2, 7).codes == shard.codes && runtime.view(2, 7).exponents == shard.exponents);
+    check(runtime.view(3, 7).codes == shard.codes && runtime.view(4, 7).codes == shard.codes);
     check(shard.exponents == shard.codes + 2 * W2::code_bytes);
     check(shard.codes[0] == (src[0] % 16 + (src[8] % 16) * 16));
     check(shard.exponents[0] == src[W2::code_bytes]);

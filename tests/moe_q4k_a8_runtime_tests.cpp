@@ -31,7 +31,64 @@ strix::ModelManifest manifest(const strix::ModelContract& model) {
     return m;
 }
 }
+static void check_qwen4_packs() {
+    using namespace strix::moe_q4k_a8;
+    const auto model = strix::ModelContract::qwen4_35b_a3b();
+    auto pack = manifest(model);
+    constexpr std::uint64_t blocks = 2048ULL * 512 * 256 / 256;
+    std::vector<std::uint32_t> all, early, middle, late;
+    for (std::uint32_t i = 0; i < 40; ++i) {
+        all.push_back(i);
+        (i < 16 ? early : i < 24 ? middle : late).push_back(i);
+        for (unsigned slot = 0; slot < 3; ++slot) {
+            auto& t = pack.tensors.at(3 * i + slot);
+            t.dimensions = slot < 2 ? std::vector<std::uint64_t>{2048,512,256} :
+                std::vector<std::uint64_t>{512,2048,256};
+            t.ggml_type = slot < 2 ? 12U : 7U;
+            t.byte_size = blocks * (slot < 2 ? 144 : 8 * 24);
+        }
+    }
+    const auto base = classify_runtime_manifest(model, pack);
+    check(base.quantized_layers == all && base.q4k_with_q51_down_layers == all &&
+        base.legacy_q5k_layers.empty() && base.q4k_with_q5k_down_layers.empty() &&
+        base.q4k_with_q6k_down_layers.empty() && base.q5k_with_q6k_down_layers.empty(),
+        "Qwen4 retains all 40 Q4_K/Q5_1 layers");
+    validate_slot_parallel_manifest(model, base, true);
+    for (auto i : all) {
+        if (i >= 24) {
+            for (auto slot : {0U, 1U}) {
+                auto& t = pack.tensors[3 * i + slot];
+                t.ggml_type = 13;
+                t.byte_size = blocks * 176;
+            }
+        }
+        auto& down = pack.tensors[3 * i + 2];
+        down.ggml_type = i < 16 ? 13U : 14U;
+        down.byte_size = blocks * (i < 16 ? 176 : 210);
+    }
+    const auto ud = classify_runtime_manifest(model, pack);
+    check(ud.q4k_with_q5k_down_layers == early && ud.q4k_with_q6k_down_layers == middle &&
+        ud.q5k_with_q6k_down_layers == late && ud.quantized_layers.size() == 24 &&
+        ud.legacy_q5k_layers == late && ud.q4k_with_q51_down_layers.empty() &&
+        ud.q4k_with_q80_down_layers.empty() && ud.q5k_with_q80_down_layers.empty(),
+        "UD paired triples at layers 0-15, 16-23 and 24-39");
+    rejects([&]{ validate_slot_parallel_manifest(model, ud, true); }, "UD lacks grouped Q5_1 down");
+    rejects([&]{ validate_q5k_a8_manifest(model, ud); }, "UD lacks canonical Q5_K recipe");
+    auto bad = pack;
+    const auto classify = [&]{ (void)classify_runtime_manifest(model, bad); };
+    bad.tensors[3 * 16 + 2].byte_size = blocks * 176;
+    rejects(classify, "Q6_K down with Q5_K stride");
+    bad = pack;
+    bad.tensors[3 * 39 + 2].byte_size -= 210;
+    rejects(classify, "missing final Q6_K block");
+    bad = pack;
+    bad.tensors[3 * 24 + 1].ggml_type = 12;
+    bad.tensors[3 * 24 + 1].byte_size = blocks * 144;
+    rejects(classify, "divergent gate/up with valid individual sizes");
+}
+
 int main() {
+    check_qwen4_packs();
     using namespace strix::moe_q4k_a8;
     const auto l = build_runtime_workspace(2560,640,512,10);
     check(l.gate_up_offset == 0 && l.gate_up_bytes == 51200 && l.accumulation_offset == 51200 &&

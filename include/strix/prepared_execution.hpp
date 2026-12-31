@@ -71,7 +71,8 @@ private:
     friend PreparedEagerExecutionResult execute_prepared_serial_token(
         const PreparedEagerExecution& prepared, SerialSessionContext& session,
         const ExecutionRuntimeResources& resources, std::uint32_t input_token_id,
-        EagerExecutionDispatcher& dispatcher, const std::function<void()>& before_commit);
+        EagerExecutionDispatcher& dispatcher, const std::function<void()>& before_commit,
+        bool* dynamic_validated);
     struct Impl;
     std::unique_ptr<const Impl> impl_;
 };

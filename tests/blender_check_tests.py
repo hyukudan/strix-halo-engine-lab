@@ -2,7 +2,7 @@
 """Unit and integration tests for tools/blender_check (P0a + P0b).
 
 Runs completely without Blender using pure Python + numpy.
-Blender CLI smoke tests execute CPU-only if Blender is available, and skip visibly otherwise.
+Set STRIX_BLENDER_NATIVE_TESTS=1 to run CPU-only Blender GLB smoke tests.
 """
 
 from __future__ import annotations
@@ -189,51 +189,61 @@ class TestChecksAndFixtures(unittest.TestCase):
             f"clean fixture had unexpected violations: {report['violations']}",
         )
 
+    def _assert_defect(self, key: str, *expected: tuple[str, str, str | None], complete: bool = True) -> dict:
+        report = self._eval(key)
+        self.assertEqual(report["complete"], complete)
+        self.assertCountEqual(
+            [(v["code"], v["region"], v["morph"]) for v in report["violations"]],
+            expected,
+        )
+        return report
+
     def test_defect_hole(self) -> None:
-        r = self._eval("defect_hole")
-        hits = [v for v in r["violations"] if v["code"] == "boundary_edges" and v["region"] == "head"]
-        self.assertTrue(hits, f"expected boundary_edges in head, got {r['violations']}")
+        self._assert_defect("defect_hole", ("boundary_edges", "head", None), ("open_shell", "head", None))
 
     def test_defect_local_flip(self) -> None:
-        r = self._eval("defect_local_flip")
-        hits = [v for v in r["violations"] if v["code"] == "winding_conflict" and v["region"] == "head"]
-        self.assertTrue(hits, f"expected winding_conflict in head, got {r['violations']}")
+        self._assert_defect(
+            "defect_local_flip",
+            ("winding_conflict", "head", None),
+            ("normal_mismatch", "head", None),
+            ("uv_flipped", "head", None),
+        )
 
     def test_defect_full_flip(self) -> None:
-        r = self._eval("defect_full_flip")
-        hits = [v for v in r["violations"] if v["code"] == "inverted_shell" and v["region"] == "eyeball_L"]
-        self.assertTrue(hits, f"expected inverted_shell in eyeball_L, got {r['violations']}")
+        self._assert_defect(
+            "defect_full_flip",
+            ("inverted_shell", "eyeball_L", None),
+            ("normal_mismatch", "eyeball_L", None),
+            ("uv_flipped", "eyeball_L", None),
+            ("contact_prerequisite", "eyelid_L/eyeball_L", "blink"),
+            complete=False,
+        )
 
     def test_defect_degenerate(self) -> None:
-        r = self._eval("defect_degenerate")
-        hits = [v for v in r["violations"] if v["code"] == "degenerate_tri" and v["region"] == "head"]
-        self.assertTrue(hits, f"expected degenerate_tri in head, got {r['violations']}")
+        self._assert_defect(
+            "defect_degenerate",
+            ("degenerate_tri", "head", None),
+            ("collapsed_face", "head", None),
+            ("open_shell", "head", None),
+            ("boundary_edges", "head", None),
+            ("non_manifold_edges", "head", None),
+        )
 
     def test_defect_bad_uv(self) -> None:
-        r = self._eval("defect_bad_uv")
-        hits = [v for v in r["violations"] if v["code"] == "uv_flipped" and v["region"] == "head"]
-        self.assertTrue(hits, f"expected uv_flipped in head, got {r['violations']}")
+        self._assert_defect("defect_bad_uv", ("uv_flipped", "head", None))
 
     def test_defect_scale(self) -> None:
-        r = self._eval("defect_scale")
-        hits = [v for v in r["violations"] if v["code"] == "scale_out_of_range" and v["region"] == "asset"]
-        self.assertTrue(hits, f"expected scale_out_of_range in asset, got {r['violations']}")
+        self._assert_defect("defect_scale", ("scale_out_of_range", "asset", None))
 
     def test_defect_axis(self) -> None:
-        r = self._eval("defect_axis")
-        hits = [v for v in r["violations"] if v["code"] == "axis_up_mismatch" and v["region"] == "asset"]
-        self.assertTrue(hits, f"expected axis_up_mismatch in asset, got {r['violations']}")
+        self._assert_defect("defect_axis", ("axis_up_mismatch", "asset", None))
 
     def test_defect_blink_contact(self) -> None:
-        r = self._eval("defect_blink_contact")
-        hits = [
-            v
-            for v in r["violations"]
-            if v["code"] == "contact_penetration"
-            and v["region"] == "eyelid_L/eyeball_L"
-            and v["morph"] == "blink"
-        ]
-        self.assertTrue(hits, f"expected contact_penetration for eyelid_L/eyeball_L blink, got {r['violations']}")
+        r = self._assert_defect(
+            "defect_blink_contact",
+            *[("contact_intersection", "eyelid_L/eyeball_L", "blink")] * 3,
+            *[("contact_penetration", "eyelid_L/eyeball_L", "blink")] * 3,
+        )
         contact = r["metrics"]["contacts"]["eyelid_L/eyeball_L"]
         self.assertIsNotNone(contact["first_fail"])
         self.assertGreater(contact["max_depth_mm"], contact["limit_mm"])
@@ -310,7 +320,24 @@ class TestGate(unittest.TestCase):
         cand = self._rep(topo="topo-2", terms={"a": {"value": 1.0, "basis": "observed"}})
         res = gate.decide(base, base, cand, {"min_gain": 0.1})
         self.assertEqual(res["decision"], "reject")
+        self.assertCountEqual(res["reasons"], ["topology_identity_changed"])
         self.assertFalse(res["lines"]["valid"])
+
+    def test_defect_identity_and_severity(self):
+        row = dict(key=["normal_mismatch", "L", "face", None, None], measured=2, limit=0)
+        base = self._rep(violations=[row], terms={"a": {"value": 2, "basis": "observed"}})
+        for change in (dict(key=["normal_mismatch", "R", "face", None, None]), dict(measured=3)):
+            cand = self._rep(violations=[dict(row, **change)], terms={"a": {"value": 1, "basis": "observed"}})
+            self.assertFalse(gate.decide(base, base, cand)["lines"]["no_new"])
+
+    def test_loop_rejects_replaced_code(self):
+        from tools.blender_check.loop import evaluate_gate
+        row = dict(check="normals", code="normal_mismatch", region="face")
+        base = dict(ok=True, score=2, violations=[row])
+        cand = dict(base, score=1, violations=[dict(row, code="inverted_shell")])
+        self.assertEqual(evaluate_gate(base, base, cand), (False, ["new_violations:1"]))
+        cand["violations"][0]["key"] = [row["code"], None, "face", None, None]
+        self.assertFalse(evaluate_gate(base, base, cand)[0])
 
     def test_reject_new_violation_vs_baseline(self) -> None:
         base = self._rep(terms={"a": {"value": 2.0, "basis": "observed"}})
@@ -320,6 +347,7 @@ class TestGate(unittest.TestCase):
         )
         res = gate.decide(base, base, cand, {"min_gain": 0.1})
         self.assertEqual(res["decision"], "reject")
+        self.assertCountEqual(res["reasons"], ["new_violations:1"])
         self.assertFalse(res["lines"]["no_new"])
         self.assertEqual(len(res["new_violations"]), 1)
 
@@ -328,6 +356,7 @@ class TestGate(unittest.TestCase):
         cand = self._rep(terms={"a": {"value": 1.995, "basis": "observed"}})
         res = gate.decide(base, base, cand, {"min_gain": 0.01})
         self.assertEqual(res["decision"], "reject")
+        self.assertCountEqual(res["reasons"], ["insufficient_gain:0.005000"])
         self.assertFalse(res["lines"]["material"])
 
     def test_reject_trade_beyond_tolerance(self) -> None:
@@ -345,6 +374,7 @@ class TestGate(unittest.TestCase):
         )
         res = gate.decide(base, base, cand, {"min_gain": 0.1, "trade_tol": 0.1})
         self.assertEqual(res["decision"], "reject")
+        self.assertCountEqual(res["reasons"], ["trade_exceeded:1"])
         self.assertFalse(res["lines"]["no_trade"])
 
     def test_reject_incomplete(self) -> None:
@@ -356,6 +386,7 @@ class TestGate(unittest.TestCase):
         )
         res = gate.decide(base, base, cand, {"min_gain": 0.1, "required_checks": ["geometry", "contact_pairs"]})
         self.assertEqual(res["decision"], "reject")
+        self.assertCountEqual(res["reasons"], ["incomplete_evaluation:candidate", "check_not_ok:candidate:contact_pairs"])
         self.assertFalse(res["lines"]["complete"])
 
     def test_estimated_alone_cannot_accept(self) -> None:
@@ -363,8 +394,8 @@ class TestGate(unittest.TestCase):
         cand = self._rep(terms={"profile_est": {"value": 1.0, "basis": "estimated"}})
         res = gate.decide(base, base, cand, {"min_gain": 0.01})
         self.assertEqual(res["decision"], "reject")
+        self.assertCountEqual(res["reasons"], ["estimated_only_cannot_accept"])
         self.assertFalse(res["lines"]["material"])
-        self.assertIn("estimated_only_cannot_accept", res["reasons"])
 
     def test_estimated_cannot_offset_worse_observed(self) -> None:
         base = self._rep(
@@ -381,86 +412,50 @@ class TestGate(unittest.TestCase):
         )
         res = gate.decide(base, base, cand, {"min_gain": 0.01, "trade_tol": 0.05})
         self.assertEqual(res["decision"], "reject")
+        self.assertCountEqual(res["reasons"], ["insufficient_gain:-0.200000", "trade_exceeded:1"])
         self.assertFalse(res["lines"]["material"])
         self.assertFalse(res["lines"]["no_trade"])
 
 
+@unittest.skipUnless(
+    os.environ.get("STRIX_BLENDER_NATIVE_TESTS") == "1",
+    "set STRIX_BLENDER_NATIVE_TESTS=1 for native Blender CPU smoke tests",
+)
 class TestBlenderCliOptional(unittest.TestCase):
+    def setUp(self) -> None:
+        self.blender = _find_blender()
+        if not self.blender:
+            self.fail("Native tests requested but Blender was not found")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def _check(self, asset: Path, job: Path, expected_codes: list[str]) -> None:
+        out = asset.with_suffix(".report.json")
+        proc = subprocess.run(
+            [self.blender, "--background", "--factory-startup", "--disable-autoexec", "--offline-mode",
+             "--python-exit-code", "1", "--python", str(TOOL_DIR / "check_glb.py"), "--",
+             "--glb", str(asset), "--job", str(job), "--out", str(out)],
+            env=dict(os.environ, CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="", ROCR_VISIBLE_DEVICES=""),
+            capture_output=True, text=True, errors="replace", timeout=60,
+        )
+        self.assertEqual(proc.returncode, int(bool(expected_codes)), proc.stdout + proc.stderr)
+        report = json.loads(out.read_text(encoding="utf-8"))
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["frame"], "blender_z_up")
+        self.assertCountEqual([v["code"] for v in report["violations"]], expected_codes)
+
     def test_blender_cpu_cli_smoke(self) -> None:
-        blender_exe = _find_blender()
-        if not blender_exe:
-            self.skipTest("Blender not found on PATH or standard Windows install path")
+        fixtures = make_fixtures.generate_all_fixtures(self.tmp)
+        self._check(fixtures["clean"], fixtures["job"], [])
+        self._check(fixtures["defect_hole"], fixtures["job"], ["boundary_edges", "open_shell"])
 
-        env = os.environ.copy()
-        env["CUDA_VISIBLE_DEVICES"] = ""
-        env["HIP_VISIBLE_DEVICES"] = ""
-        env["ROCR_VISIBLE_DEVICES"] = ""
-
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            fixtures = make_fixtures.generate_all_fixtures(tmp)
-            out_clean = tmp / "report_clean.json"
-            proc_clean = subprocess.run(
-                [
-                    blender_exe,
-                    "--background",
-                    "--factory-startup",
-                    "--disable-autoexec",
-                    "--offline-mode",
-                    "--python-exit-code",
-                    "1",
-                    "--python",
-                    str(TOOL_DIR / "check_glb.py"),
-                    "--",
-                    "--glb",
-                    str(fixtures["clean"]),
-                    "--job",
-                    str(fixtures["job"]),
-                    "--out",
-                    str(out_clean),
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            self.assertEqual(
-                proc_clean.returncode,
-                0,
-                f"clean GLB failed in Blender:\nSTDOUT:\n{proc_clean.stdout}\nSTDERR:\n{proc_clean.stderr}",
-            )
-            rep_clean = json.loads(out_clean.read_text(encoding="utf-8"))
-            self.assertEqual(rep_clean["frame"], "blender_z_up")
-            self.assertEqual(rep_clean["summary"]["violation_count"], 0)
-
-            out_hole = tmp / "report_hole.json"
-            proc_hole = subprocess.run(
-                [
-                    blender_exe,
-                    "--background",
-                    "--factory-startup",
-                    "--disable-autoexec",
-                    "--offline-mode",
-                    "--python-exit-code",
-                    "1",
-                    "--python",
-                    str(TOOL_DIR / "check_glb.py"),
-                    "--",
-                    "--glb",
-                    str(fixtures["defect_hole"]),
-                    "--job",
-                    str(fixtures["job"]),
-                    "--out",
-                    str(out_hole),
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            self.assertEqual(proc_hole.returncode, 1)
-            rep_hole = json.loads(out_hole.read_text(encoding="utf-8"))
-            self.assertIn("boundary_edges", rep_hole["summary"]["violation_codes"])
+    def test_blender_exported_cubes(self) -> None:
+        for key, asset in make_fixtures.export_cube_fixtures(self.blender, self.tmp).items():
+            with self.subTest(asset=key):
+                job = asset.with_suffix(".json")
+                job.write_text(json.dumps(make_fixtures.build_cube_job(asset.name)), encoding="utf-8")
+                self._check(asset, job, [])
 
 
 if __name__ == "__main__":

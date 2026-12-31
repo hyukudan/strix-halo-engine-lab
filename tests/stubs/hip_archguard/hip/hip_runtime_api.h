@@ -22,6 +22,7 @@ struct hipDeviceProp_t {
     char gcnArchName[32];
     int warpSize;
     int multiProcessorCount = 0;
+    int l2CacheSize = 0;
 };
 
 namespace hip_archguard_test {

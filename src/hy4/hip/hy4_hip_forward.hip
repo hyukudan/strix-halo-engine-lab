@@ -273,6 +273,8 @@ struct Forward::Impl {
     // STRIX_HY4_FUSED_HC: shared fused HC mix_final + collapse + RMSNorm (core/hc_collapse_rms.hpp, bit-identical to
     // enqueue_mixes + enqueue_collapse + rmsnorm_kernel<NormTraits, 256>; cuts 2 launches per HC site: 168 per pass
     // across 42 layers + 2 for the head); 0/false = separate launches.
+    bool trace_mtp_reads = strix::envcfg::strict_flag("STRIX_HY4_TRACE_MTP_READS", false);
+    std::uint64_t mtp_reads = 0;
     bool fused_hc = strix::envcfg::strict_flag("STRIX_HY4_FUSED_HC", true);
     bool pf_trace = strix::envcfg::flag("STRIX_HY4_PF_TRACE", false);
     // Opt-in slow FP32 BASE reference for native int4_g128 routed experts (Chunk<int4_g128>, per-layer verification).
@@ -6442,6 +6444,11 @@ void Forward::mtp_round_read(std::uint32_t count, std::uint32_t* host) {
     if (!feed || !host || count > kMtpRoundFeed) throw std::invalid_argument("hy4 HIP: invalid MTP round read");
     check(hipMemcpyAsync(host, feed, count * sizeof(std::uint32_t), hipMemcpyDeviceToHost, impl_->s), "MTP feed read");
     check(hipStreamSynchronize(impl_->s), "MTP feed sync");
+    // The host owns the returned words immediately. Device consumers can use
+    // mtp_round_feed() directly. Count successful host joins without logging IDs.
+    if (impl_->trace_mtp_reads)
+        std::fprintf(stderr, "hy4 MTP feed read=%llu words=%u\n",
+                     static_cast<unsigned long long>(++impl_->mtp_reads), count);
 }
 bool Forward::slot_prefill_uses_verify_rows() const noexcept { return impl_->rmax == 0U; }
 void Forward::commit_slots(const std::uint32_t* accept) { impl_->commit_slots(accept); }

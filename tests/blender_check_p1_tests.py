@@ -13,7 +13,7 @@ Requires NO Blender and NO GPU. Tests:
      vertex/face indices, keeps top-3 worst failures, formats terms as
      [best, candidate], and includes sensitivity hints.
   5. Inner search repairs a synthetic perturbed quadratic objective with
-     memoization, runs T2 ONLY on the winner, enforces <= 8 controls, and
+     memoization, compares incumbent and finalist at T2, enforces <= 8 controls, and
      computes exact finite-difference sensitivity signs.
   6. Outer loop stops after 2 non-accepts, rejects bad LLM calls safely,
      restores best state on reject, handles finish -> fresh-process certification,
@@ -284,12 +284,14 @@ class TestInnerSearch(unittest.TestCase):
         def eval_fn(ctrl: Dict[str, float], tier: str) -> Dict[str, Any]:
             tier_calls[tier] += 1
             score = sum((ctrl[k] - target[k]) ** 2 for k in target)
-            return {"ok": True, "score": score, "terms": {"quad": score}, "violations": []}
+            return {"ok": True, "complete": True, "score": score, "terms": {"quad": score}, "violations": []}
 
         cache = search.EvalCache(names=("a", "b", "c"))
+        start = {"a": -5.0, "b": 6.0, "c": -4.0}
+        cache.evaluate(start, "T0", eval_fn)
         res = search.pattern_search(
             specs,
-            {"a": -5.0, "b": 6.0, "c": -4.0},
+            start,
             eval_fn,
             max_evals=60,
             step_schedule=(4, 2, 1),
@@ -300,7 +302,7 @@ class TestInnerSearch(unittest.TestCase):
         self.assertTrue(res.improved)
         self.assertEqual(res.best_score, 0.0)
         self.assertEqual(res.best_controls, target)
-        self.assertEqual(tier_calls["T2"], 1, "T2 must run ONLY once on the winner")
+        self.assertEqual(tier_calls["T2"], 2, "T2 must compare the incumbent and best finalist")
         self.assertLessEqual(tier_calls["T1"], 3)
         self.assertGreater(res.cache_stats["hits"], 0)
 
@@ -324,8 +326,113 @@ class TestInnerSearch(unittest.TestCase):
 
     def test_search_rejects_more_than_8_controls(self) -> None:
         specs = [search.ControlSpec(f"c{i}", -1.0, 1.0, step=1.0) for i in range(9)]
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "^At most 8 controls allowed, got 9$"):
             search.pattern_search(specs, {}, lambda c, t: {"ok": True, "score": 0.0})
+
+
+def _report(score, tier="T2"):
+    return {
+        "ok": True, "valid": True, "complete": True, "tier": tier, "score": score,
+        "topology_id": "mesh", "checks_run": {"contact": "ok"}, "violations": [],
+        "terms": {"fit": {"basis": "observed", "value": score}},
+    }
+
+
+class TestLoopEvidence(unittest.TestCase):
+    step = {"op": "step_controls", "edits": [{"control": "x", "step": 1}]}
+    finish = {"op": "finish", "reason": "target_met"}
+    optimize = {"op": "optimize", "controls": ["x"], "goal": "overall", "effort": "high"}
+
+    def run_ops(self, evaluate, *ops, **options):
+        replies = iter(ops)
+        self.restored = []
+        self.certified = []
+
+        def backend(payload):
+            return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(next(replies))}}]}
+
+        return loop.run_loop(
+            specs=[search.ControlSpec("x", -10, 10, step=1)], initial_controls={"x": 0},
+            eval_fn=evaluate, config=loop.LoopConfig(max_turns=len(ops), **options),
+            llm_client=llm.LLMClient("schema", "mock", ["x"], ["overall"], transport_fn=backend),
+            restore_fn=self.restored.append, certify_fn=self.certified.append,
+        )
+
+    def test_strict_gate(self):
+        base = _report(2)
+        for change in ({"topology_id": "other"}, {"valid": False}, {"checks_run": {"uv": "ok"}},
+                       {"terms": {"fit": {"basis": "estimated", "value": 0}}},
+                       {"terms": base["terms"]}, {"tier": "T1"}, {"complete": False}):
+            with self.subTest(change=change):
+                candidate = dict(_report(1), **change)
+                self.assertFalse(loop.evaluate_gate(base, base, candidate, min_gain=0)[0])
+
+    def test_observed_trades(self):
+        base, trial = _report(3), _report(1)
+        for report, value in ((base, 0), (trial, 0.25)):
+            report["terms"]["eyes"] = {"basis": "observed", "value": value}
+        for tol, expected in (({}, False), ({"eyes": 0.1}, False), ({"eyes": 0.25}, True)):
+            self.assertEqual(loop.evaluate_gate(base, base, trial, term_tolerances=tol)[0], expected)
+
+    def test_bad_baseline_never_ready(self):
+        for key in ("valid", "tier", "complete", "checks_run", "terms", "topology_id"):
+            with self.subTest(key=key):
+                report = _report(1)
+                del report[key]
+                result = self.run_ops(lambda *_: report, self.finish)
+                self.assertEqual(result.stop_reason, "invalid_baseline")
+                self.assertEqual(result.work["llm"], 0)
+                self.assertEqual(self.certified, [])
+
+    def test_manual_promotion_requires_each_tier(self):
+        for bad in ("T0", "T1", "T2"):
+            for change in ({"tier": "wrong"}, {"complete": False}):
+                def evaluate(vec, tier):
+                    report = _report(1 - vec["x"], tier)
+                    if vec["x"] and tier == bad:
+                        report.update(change)
+                    return report
+
+                result = self.run_ops(evaluate, self.step, max_evals_per_turn=4)
+                self.assertEqual(result.accepted_turns, 0)
+                self.assertEqual(result.work["T2"], 1 + int(bad == "T2"))
+
+    def test_inspections_preserve_streak(self):
+        inspect = {"op": "inspect", "check": "contact", "region": "face"}
+        result = self.run_ops(lambda v, t: _report(v["x"] ** 2, t),
+                              self.step, inspect, inspect, self.finish)
+        self.assertEqual(result.stop_reason, "finish:target_met")
+        self.assertEqual(result.work["inspect"], 2)
+        self.assertEqual([r["non_accept_streak"] for r in result.history], [1, 1, 1, 1])
+
+    def test_invalid_promotions_cannot_overspend_effort(self):
+        def evaluate(vec, tier):
+            report = _report(vec["x"] ** 2 if tier == "T2" else 10 - vec["x"], tier)
+            if tier == "T1" and vec["x"] >= 8:
+                report["complete"] = False
+            return report
+
+        result = self.run_ops(evaluate, self.optimize, self.finish, effort_evals={"high": 18})
+        self.assertEqual(result.stop_reason, "finish:target_met")
+        self.assertEqual(result.history[0]["rejection_codes"], ["evaluation_limit"])
+        self.assertEqual(sum(result.work[t] for t in ("T0", "T1", "T2")), 18)
+
+    def test_short_manual_step_rejects_only_one_turn(self):
+        result = self.run_ops(lambda v, t: _report(1 - v["x"], t),
+                              self.step, self.step, max_evals_per_turn=3)
+        self.assertEqual(result.history[0]["rejection_codes"], ["evaluation_limit"])
+        self.assertEqual(result.history[1]["decision"], "accepted")
+
+    def test_losing_search_and_short_budget_continue(self):
+        for limit in (3, 16):
+            result = self.run_ops(lambda v, t: _report(v["x"] ** 2, t),
+                                  self.optimize, self.finish, max_evals_per_turn=limit)
+            self.assertEqual(result.history[0]["decision"], "rejected")
+            self.assertEqual(result.stop_reason, "finish:target_met")
+            self.assertEqual(self.restored[1], {"x": 0})
+            self.assertLessEqual(sum(result.work[t] for t in ("T0", "T1", "T2")), limit)
+            if limit == 16:
+                self.assertEqual(result.work["T2"], 5)
 
 
 class TestOuterLoop(unittest.TestCase):
@@ -336,7 +443,7 @@ class TestOuterLoop(unittest.TestCase):
         def eval_fn(ctrl: Dict[str, float], tier: str) -> Dict[str, Any]:
             # Already optimal at x=0; any move worsens score
             score = ctrl["x"] ** 2
-            return {"ok": True, "score": score, "terms": {"x2": score}, "violations": []}
+            return _report(score, tier)
 
         replies = [
             json.dumps({"op": "step_controls", "edits": [{"control": "x", "step": 2}]}),  # worse -> reject #1
@@ -384,7 +491,7 @@ class TestOuterLoop(unittest.TestCase):
 
         def eval_fn(ctrl: Dict[str, float], tier: str) -> Dict[str, Any]:
             score = sum((ctrl[k] - target[k]) ** 2 for k in target)
-            return {"ok": True, "score": score, "terms": {"fit": score}, "violations": []}
+            return _report(score, tier)
 
         ops = [
             {"op": "optimize", "controls": ["a", "b"], "goal": "eyes", "effort": "high"},
@@ -420,7 +527,7 @@ class TestWorkerProtocol(unittest.TestCase):
         return [sys.executable, script, "--serve", *(extra_args or [])]
 
     def test_worker_ping_load_stale_state_and_recycle(self) -> None:
-        with worker.WorkerClient(cmd=self._worker_cmd(["--max-loads", "2"]), max_loads=2, timeout_s=5.0) as w:
+        with worker.WorkerClient(cmd=self._worker_cmd(["--test-stub", "--max-loads", "2"]), max_loads=2, timeout_s=5.0) as w:
             r_ping = w.call("ping")
             self.assertTrue(r_ping["ok"])
             first_pid = r_ping["result"]["pid"]
@@ -475,13 +582,13 @@ class TestWorkerProtocol(unittest.TestCase):
             "    return {'ok': True}\n"
             "raise SystemExit(run_worker_server(handler=h))\n"
         )
-        with worker.WorkerClient(cmd=[sys.executable, "-c", code], timeout_s=0.4, auto_restart_on_timeout=True) as w:
+        with worker.WorkerClient(cmd=[sys.executable, "-c", code], timeout_s=5.0, auto_restart_on_timeout=True) as w:
             r_load = w.call("load", {"path": "x.glb", "asset_sha256": "deadbeef", "controls": {"jaw": 5.0}})
             self.assertTrue(r_load["ok"])
             old_pid = w.call("ping")["result"]["pid"]
 
             with self.assertRaises(worker.WorkerTimeoutError):
-                w.call("hang")
+                w.call("hang", timeout_s=0.4)
 
             self.assertEqual(w.restart_count, 1)
             new_state = w.call("get_state")["result"]

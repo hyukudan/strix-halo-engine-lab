@@ -4,6 +4,7 @@
 #include "strix/model_runtime_binding.hpp"
 #include <cstdint>
 #include <atomic>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -91,6 +92,10 @@ struct RuntimeLayerClassification {
     std::vector<std::uint32_t> q5k_with_q80_down_layers;
     // GSQ-RCO Q2_0 gate/up layers (STRIX_GSQ_Q20_A8=1 only); their down is Q2_0, Q5_1 or Q8_0.
     std::vector<std::uint32_t> q20_layers;
+    // Paired gate/up and K-quant down inventory only. No grouped down admission.
+    std::vector<std::uint32_t> q4k_with_q5k_down_layers;
+    std::vector<std::uint32_t> q4k_with_q6k_down_layers;
+    std::vector<std::uint32_t> q5k_with_q6k_down_layers;
 };
 // True when every routed layer is a Q2_0 gate/up layer (GSQ-RCO file or hybrid, opt-in).
 [[nodiscard]] bool q20_manifest(const RuntimeLayerClassification&);
@@ -98,6 +103,12 @@ struct RuntimeLayerClassification {
 // This runs before GPU ownership or full weight loading.
 [[nodiscard]] RuntimeLayerClassification classify_runtime_manifest(
     const ModelContract& model, const ModelManifest& manifest);
+// Q6_K down is inventory-only until grouped K-down kernels exist. Keep both
+// capability() and the explicit --q4k-a8g32-gate-up CLI refusing Q6_K down.
+inline void validate_gate_up_manifest(const RuntimeLayerClassification& classification) {
+    if (!classification.q4k_with_q6k_down_layers.empty() || !classification.q5k_with_q6k_down_layers.empty())
+        throw std::invalid_argument("Q4K A8 runtime unsupported down type (Q6_K down has no grouped A8 route)");
+}
 // Explicit current-model slot-parallel admission before residency. The five
 // noneligible layers retain their existing per-slot fallback.
 // `capability_contracts`: the capability lever set applied (strix/qwen_lever_capability.hpp): another described
@@ -110,6 +121,21 @@ void validate_slot_parallel_manifest(
 void validate_a8_down_manifest(const ModelContract&, const RuntimeLayerClassification&,
     bool a8_down_q51, bool a8_down_q80);
 void validate_a8_down_content(const ModelContentIdentity&);
+
+// An explicitly admitted uniform pack is pinned to the file checked at load.
+struct UniformQ51Binding {
+    ModelContentIdentity content{};
+    std::uint32_t layers = 0;
+    void validate_layer(const ModelContentIdentity& actual, std::uint32_t layer) const {
+        if (!content.valid() || content != actual || layer >= layers)
+            throw std::invalid_argument("uniform Q5_1 A8 down content or layer mismatch");
+    }
+};
+inline void validate_uniform_q51(const ModelContract& model, const RuntimeLayerClassification& pack) {
+    validate_slot_parallel_manifest(model, pack, true);
+    if (model.is_qwen38_flash_next() || pack.q4k_with_q51_down_layers.size() != model.hidden_layers)
+        throw std::invalid_argument("uniform A8 down requires Q4_K gate/up and Q5_1 down on every layer");
+}
 // The explicit Q5_K candidate promotes only canonical layer 2. Classification
 // remains by stored weight type; it does not relabel Q5_K as Q4_K.
 void validate_q5k_a8_manifest(const ModelContract&, const RuntimeLayerClassification&);

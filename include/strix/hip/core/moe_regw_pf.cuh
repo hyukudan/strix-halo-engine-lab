@@ -78,6 +78,9 @@ inline bool admitted_chunk(const std::uint8_t *data, std::size_t bytes, std::siz
 
 // One partial tile per expert. The last bucket also holds all full tiles.
 inline constexpr unsigned buckets = 7;
+constexpr bool only_first_bucket(unsigned max_expert_rows) {
+    return max_expert_rows <= moe::var16::fragment;
+}
 struct Counts { unsigned size[buckets]; };
 
 STRIX_REGW_HD constexpr unsigned limit(unsigned f, unsigned experts, unsigned slots) {
@@ -291,7 +294,8 @@ __global__ __launch_bounds__(256, wave_floor(Bucket, relax_large_tiles)) void ge
 template<bool Up, class Ops, unsigned F = 1>
 inline hipError_t launch(Work work, const unsigned *starts, const std::uint8_t *weights,
                          const std::uint16_t *input, void *out, unsigned experts, unsigned slots,
-                         unsigned k, unsigned n, float clamp, hipStream_t stream, bool gfx1151_wave32) {
+                         unsigned k, unsigned n, float clamp, hipStream_t stream, bool gfx1151_wave32,
+                         unsigned max_expert_rows = full_rows) {
     if constexpr (F == 1) {
         if (!gfx1151_wave32) return hipErrorNotSupported;
         if (!admitted(experts, slots) || !k || k % 64 || !n || n % 256 || !weights || !input || !out ||
@@ -321,6 +325,9 @@ inline hipError_t launch(Work work, const unsigned *starts, const std::uint8_t *
         }
         if (auto err = hipGetLastError(); err != hipSuccess) return err;
     }
+    // Only use a caller-proven bound. F1 is ordered for both projections.
+    if constexpr (F == 1)
+        if (only_first_bucket(max_expert_rows)) return hipSuccess;
     if constexpr (F < buckets)
         return launch<Up, Ops, F + 1>(work, starts, weights, input, out, experts, slots,
                                       k, n, clamp, stream, gfx1151_wave32);

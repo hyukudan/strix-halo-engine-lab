@@ -40,6 +40,8 @@
 
 Each fold keeps the reply bits of the separate launches and has a switch to turn it off: `STRIX_HIP_TAIL_READOUT` (the next residual readout as the O-projection tail's last-block epilogue; the epilogue also stores the next layer-input norm), `STRIX_HIP_CONTROLLER_SITE` (the one-row controller site q/k/v + down -> gate as one launch), `STRIX_INK_HIP_RMS_SET` (the norms of one site as one launch; prefill), `STRIX_SCREENED_HEAD_PICK_FOLD` (the screened head pick in pass 2), `STRIX_HEAD_RESCORE_SELECT_FOLD` (the rescore select in its histogram), `STRIX_HEAD_RESCORE_SCATTER_FOLD` (the rescore scatter as the pass-2 epilogue) and `STRIX_HIP_EMBED_NORM_FOLD` (the decode embedding gather as the embed-norm prologue). `=0` restores the separate launch.
 
+`STRIX_SCREENED_HEAD_PASS1_ILP2=1` opts into paired weight loads in HIP screened greedy pass 1 when a wave handles one row for one activation. The lane keeps one accumulator in unit order. The default (`0`) loads one unit at a time. Restart before comparison. Grouped activations and sampling retain their original schedule. Device identity and speed are pending qualification.
+
 `STRIX_HIP_STEP_EPILOGUE` (default on, exact) runs the captured one-row attention step with the output gate as the
 attention output store's epilogue and the split merge inside the flash. It removes the gate and combine launches. The
 fold applies only to BF16 attention layers. FAST and TURBO bind the low-bit attention pack and therefore keep
@@ -1911,8 +1913,12 @@ Three EXACT levers, each bitwise its incumbent path:
   gate/up {Q4_K, Q5_K, Q8_0} and down {Q5_1, Q8_0, Q5_K} keep the incumbent launches. With the A8 set the MoE
   workspace is the max of both layouts.
 
-`STRIX_HC_LOADS_AHEAD=1` selects the HIP norm and lane-chain output loads-ahead schedule for admitted widths; it
-defaults to 0.
+`STRIX_HC_LOADS_AHEAD=1` selects loads ahead for standalone HIP normalization and lane-chain output at
+admitted widths. It defaults to 0. Keep it at 0 and set `STRIX_HC_INJECT_NORM_AHEAD=1` to isolate the
+experimental folded inject + normalization schedule for one-row and window launches. The latter switch
+defaults to 0 and requires a process restart. Widths beyond eight features per thread retain the original
+schedule. Device identity and performance remain unverified for this variant.
+
 `STRIX_HC_C1_INJECT_NORM` (default 1, exact schedule, same tokens on the device identity receipt; `=0` restores the
 separate steps) lets the one-row eager
 loops hand an HC inject step and the HC mix that reads its streams to the backend as one pair
@@ -1927,6 +1933,12 @@ formed by the consumer: the folded HC inject prologue (merge + shared add + HC i
 or, where no such fold runs, the combine (merge + shared add), so the routed rows are never written and read back
 (`include/strix/moe_routed_merge.hpp`). An observed or multi-reader routed step, a multi-pass step, the exact
 chain and unadmitted geometries keep the earlier step and record a `strix-decline/v1` line.
+
+`STRIX_HIP_MOE_SCATTER_REDUCE=1` opts the HIP wave-row gate/up and down launches into a 256-leaf
+scatter reduction where they use the virtual block tree. Restart with the switch unset or `=0` to restore
+the default. The schedule requests 12 lane exchanges instead of 40 and preserves ordered addition pairs.
+Native instruction counts, NaN payload identity and workload performance remain unverified.
+
 `STRIX_MOE_WAVE_AHEAD` (default on; exact) selects the shared loads-ahead trait for admitted Q4_K and Q5_1 wave rows
 in decode and grouped verification and for the Q5_1 slot-parallel raw dots of the A8 gate/up route (whole 256-feature
 chunks): a wave issues the packed codes, scales and activations of several chunks before the first FMA, then applies
@@ -1934,6 +1946,28 @@ them in the incumbent order with the incumbent expressions, so the bits are the 
 `STRIX_QPF2K_DEFAULTS=0` restore the one-chunk loops. Evidence for the wave and exact rows on an earlier integration
 tip (Qwen4 35B-A3B Q4_K EXACT, one Strix node, 256 tokens, ABAB): logits and ids equal with the switch on and off; decode 6634 / 6602 ms ->
 6356 / 6338 ms; one MTP pair 5590 -> 5073 ms.
+
+With loads-ahead enabled, `STRIX_MOE_WAVE_FUSED_AHEAD=1` pairs Q4_K gate and up loads in groups of up to
+four 256-feature chunks and fuses activation. This HIP decode experiment requires one row per wave, whole
+chunks and no Dot2 or H32 staging. Unset or `0` keeps separate activation with loads-ahead. Device identity,
+register use and spills remain unverified.
+
+With loads-ahead enabled, `STRIX_MOE_WAVE_KQUANT_AHEAD=1` also issues two chunks at a time for HIP decode
+wave rows using Q5_K, Q8_0 or plain IQ4_NL gate/up and down, and Q6_K down. Only single-row waves with
+whole 256-feature chunks and no Dot2 or H32 staging qualify. Unset or `0` keeps the original loops for
+these formats. This schedule preserves the source accumulation order. Device bit identity, register use,
+spills and timing remain unverified.
+
+`STRIX_MOE_WAVE_LAUNCH_FOLD=1` skips one asynchronous clear per ordinary HIP wave-row decode layer.
+Down writes every valid output from a zero seed. The single validation block initializes local status
+before checking routes, or the launcher reuses validated producer status. Commit and status reporting
+are unchanged. Unset or `0` retains the clear. Device identity and timing are pending.
+
+`STRIX_MOE_GROUPED_K_DOWN=1` selects an experimental HIP Q5_K or Q6_K down schedule for FP32 wave rows
+and the exact down fallback of an already admitted A8 gate/up launch. With 2–8 slots, whole 256-feature
+chunks and no Dot2 or H32 staging, one block computes one output with one wave per slot. Each wave reads
+two chunks ahead in a group. The block combines FP32 dots in ascending slot order. Unset or `0` keeps
+the incumbent schedule. Pack admission is unchanged. Device bit identity and speed remain unverified.
 
 The exact grouped routed experts (the full-T EXACT prompt step and the serial-chain window rows) run the tile trait
 of the grouped projection by default (`STRIX_MOE_EXACT_TILE`, `=0` restores the wave form). The exact dot keeps its

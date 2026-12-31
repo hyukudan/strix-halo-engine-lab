@@ -1,5 +1,6 @@
 #include "strix/execution_buffers.hpp"
 #include "strix/execution_io.hpp"
+#include "strix/moe_q4k_a8_runtime.hpp"
 
 #include <cstdint>
 #include <iostream>
@@ -196,6 +197,11 @@ int main() {
     a8_down.q51_slot_parallel_down = true;
     const auto exact_down_buffers = strix::build_serial_execution_buffer_plan(model, a8_down);
     a8_down.a8_down_q51 = true;
+    const auto uniform_model = strix::ModelContract::qwen4_35b_a3b();
+    const auto uniform_layout = strix::moe_q4k_a8::build_runtime_workspace(uniform_model.hidden_size,
+        uniform_model.moe_intermediate_size, uniform_model.num_experts, uniform_model.num_experts_per_token, true, true);
+    expect(strix::build_serial_execution_buffer_plan(uniform_model, a8_down).mlp_intermediate_bytes >=
+        uniform_layout.total_bytes, "Qwen4 Q5_1 down reserves the complete A8 workspace");
     const auto quantized_down_buffers = strix::build_serial_execution_buffer_plan(model, a8_down);
     expect(quantized_down_buffers.mlp_intermediate_bytes > exact_down_buffers.mlp_intermediate_bytes,
            "down quantization reserves distinct codes scales and sums beyond exact raw dots");

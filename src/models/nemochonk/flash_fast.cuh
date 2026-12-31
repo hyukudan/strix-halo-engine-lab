@@ -2334,7 +2334,7 @@ class PartialLink {
 
     // Zero-copy BF16 wire exchange: GPU already packed tx_bf16 and will unpack+sum rx_bf16.
     void exchange_bf16_raw(std::span<const unsigned> ids, const std::uint16_t *tx_bf16,
-                           std::uint16_t *rx_bf16, std::size_t n_elems) {
+                           std::uint16_t *rx_bf16, std::size_t n_elems, const unsigned* route_tag = nullptr) {
         const std::size_t payload_bytes = n_elems * sizeof(std::uint16_t);
         const std::size_t frame_bytes = sizeof(PartialHeader) + payload_bytes;
         if (tx_.size() < frame_bytes) {
@@ -2348,7 +2348,7 @@ class PartialLink {
         mine.rank = ls.rank;
         mine.round = ls.round;
         mine.ack_round = ls.ack_round;
-        mine.routes = dist::frame_checksum({reinterpret_cast<const std::uint8_t *>(ids.data()), ids.size_bytes()});
+        mine.routes = route_tag ? *route_tag : dist::frame_checksum({reinterpret_cast<const std::uint8_t *>(ids.data()), ids.size_bytes()});
         std::memcpy(tx_.data() + sizeof(PartialHeader), tx_bf16, payload_bytes);
         const bool verified = transport_.verifies_delivery();
         if (!verified)
@@ -2639,7 +2639,7 @@ private:
     bool mtp_prof_en_ = false;
     bool use_hip_graphs_ = false;
     strix::hip::core::nano_mapped_join::MappedJoinFrame mapped_join_;
-    std::function<void(std::span<const unsigned>, const std::uint16_t *, std::uint16_t *, std::size_t)> bf16_exchange_fn_;
+    std::function<void(std::span<const unsigned>, const std::uint16_t *, std::uint16_t *, std::size_t, const unsigned*)> bf16_exchange_fn_;
     // Graphs embed live and snapshot addresses. Cache each bank separately.
     exec::VerifyState gdp_state_{};
     using LayerGraphs = std::array<hipGraphExec_t, 92>;
@@ -2925,6 +2925,8 @@ private:
     float *h_ver_moe_mixed_ = nullptr;
     float *d_ver_tp_tmp_ = nullptr;           // [4, kD] mapped
     float *h_ver_tp_tmp_ = nullptr;
+    bool device_route_tag_ = strix::envcfg::strict_flag("STRIX_F422_DEVICE_ROUTE_TAG", false);
+    unsigned *mapped_ver_tag_ = nullptr;
     unsigned *h_ver_ids_ = nullptr;           // [4, kTopK] mapped
     float *h_ver_wts_ = nullptr;              // [4, kTopK] mapped
 
@@ -3606,13 +3608,17 @@ private:
     }
 
     void verify_planar_w2(const PlanarResidentLayer &pl, unsigned rows, unsigned max_groups) {
-        if (rows == 2U) {
+        if (rows == 2U || ((rows == 3U || rows == 4U) &&
+                           strix::envcfg::flag("STRIX_FLASH_W2_PAIR_VERIFY34", false, strix::EnvFlagMatch::exact))) {
             const auto view = pl.pairs.view(rows, first_expert_);
             hipError_t status = hipSuccess;
+            auto launch = [&]<unsigned R>() {
+                return w2_pair::try_launch_routed<R>(view, first_expert_, d_ver_ids_, kTopK,
+                    d_ver_moe_act_slots_, d_ver_moe_y_slots_, d_ver_wts_, kRoutedScale, stream_, status);
+            };
             if (view.experts == expert_count_ &&
-                w2_pair::try_launch_routed<2>(view, first_expert_, d_ver_ids_, kTopK,
-                                              d_ver_moe_act_slots_, d_ver_moe_y_slots_, d_ver_wts_,
-                                              kRoutedScale, stream_, status)) {
+                (rows == 2U ? launch.operator()<2>() :
+                 rows == 3U ? launch.operator()<3>() : launch.operator()<4>())) {
                 gpu::check(status);
                 return;
             }
@@ -3743,6 +3749,8 @@ private:
             gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_tp_tmp_), h_ver_tp_tmp_, 0));
         }
         gpu::check(hipHostMalloc(&h_ver_ids_, B * kTopK * sizeof(unsigned), hipHostMallocMapped | hipHostMallocCoherent));
+        if (device_route_tag_)
+            gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&mapped_ver_tag_), h_ver_ids_, 0));
         gpu::check(hipHostMalloc(&h_ver_wts_, B * kTopK * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
 
         const double gib = 1024.0 * 1024.0 * 1024.0;
@@ -3899,7 +3907,7 @@ private:
         tp_moe_sh_reduce_fn_ = std::move(fn);
     }
     void set_bf16_exchange(
-        std::function<void(std::span<const unsigned>, const std::uint16_t *, std::uint16_t *, std::size_t)> fn) {
+        std::function<void(std::span<const unsigned>, const std::uint16_t *, std::uint16_t *, std::size_t, const unsigned*)> fn) {
         bf16_exchange_fn_ = std::move(fn);
     }
     [[nodiscard]] pair::int8_g256_wire::WireFormat decode_wire_format() const noexcept {
@@ -3922,7 +3930,7 @@ private:
     bool mapped_decode_reduce_pair_with_overlap(std::span<const unsigned> r_ids,
                                                 float *d_buf1, std::size_t n1,
                                                 float *d_buf2, std::size_t n2,
-                                                OnTxReady &&on_tx_ready) {
+                                                OnTxReady &&on_tx_ready, const unsigned* route_tag = nullptr) {
         namespace wire = pair::int8_g256_wire;
         const std::size_t total = n1 + n2;
         if (!mapped_join_en_ || !bf16_exchange_fn_ || total < 1024U) return false;
@@ -3951,7 +3959,7 @@ private:
         }
         // Launch overlapped GPU work (e.g. replicated shared_w1/w2) AFTER pack finished and BEFORE USB4 exchange.
         on_tx_ready();
-        bf16_exchange_fn_(r_ids, mapped_join_.tx_cpu(), mapped_join_.rx_cpu(), wire_u16);
+        bf16_exchange_fn_(r_ids, mapped_join_.tx_cpu(), mapped_join_.rx_cpu(), wire_u16, route_tag);
         std::atomic_thread_fence(std::memory_order_release);
         if (fmt == wire::WireFormat::int8_g256) {
             strix::hip::core::nano_mapped_join::launch_sum_int8_g256_pair(
@@ -4039,7 +4047,7 @@ private:
             gpu::check(hipStreamSynchronize(stream_comm_));
         }
         if (st.use_mapped) {
-            bf16_exchange_fn_(std::span<const unsigned>{}, mapped_join_.tx_cpu(), mapped_join_.rx_cpu(), st.wire_u16);
+            bf16_exchange_fn_(std::span<const unsigned>{}, mapped_join_.tx_cpu(), mapped_join_.rx_cpu(), st.wire_u16, nullptr);
             std::atomic_thread_fence(std::memory_order_release);
             if (st.wire_fmt == wire::WireFormat::int8_g256) {
                 strix::hip::core::nano_mapped_join::launch_sum_int8_g256_pair(
@@ -4500,11 +4508,12 @@ private:
             const bool do_ar_overlap = pf_ar_overlap_en_ && direct_ready &&
                                        fl.has_moe && (std::size_t(T) * kD >= 1024U) &&
                                        (std::size_t(T) * kLatent > 8U * kLatent);
-            const bool sh_async = fl.has_moe && sh_overlap_en_ && w4a16_en_ &&
+            // Scheduling: sh_async would defer the shared all-reduce until after EP;
+            // when sh_ar_before_ep can overlap it with the routed suffix, keep shared GEMMs on stream_.
+            const bool sh_ar_before_ep = do_ar_overlap && shared_needs_ar();
+            const bool sh_async = fl.has_moe && sh_overlap_en_ && !sh_ar_before_ep && w4a16_en_ &&
                                   fl.moe->shared_w1.fmt == DenseFormat::IU4 &&
                                   fl.moe->shared_w2.fmt == DenseFormat::IU4;
-            // Only the synchronous sharded path reduces shared output over the routed suffix.
-            const bool sh_ar_before_ep = do_ar_overlap && shared_needs_ar() && !sh_async;
             const bool sh_ar_after_ep = shared_needs_ar() && !sh_ar_before_ep;
             const bool split_routed = sh_async || sh_ar_before_ep;
             const std::size_t attn_next_b = sh_ar_before_ep ? tp_wire_bytes : ep_wire_bytes;
@@ -6668,6 +6677,8 @@ private:
             gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_tp_tmp_), h_ver_tp_tmp_, 0));
         }
         gpu::check(hipHostMalloc(&h_ver_ids_, B * kTopK * sizeof(unsigned), hipHostMallocMapped | hipHostMallocCoherent));
+        if (device_route_tag_)
+            gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&mapped_ver_tag_), h_ver_ids_, 0));
         gpu::check(hipHostMalloc(&h_ver_wts_, B * kTopK * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
     }
 
@@ -7211,6 +7222,9 @@ private:
                             bm_gemv(m.shared_w2, d_ver_sh_act_, d_ver_sh_out_, BM);
                         }
                     };
+                    // Stable across graph replays. A host fallback rematerializes
+                    // the full route list before its payload synchronization.
+                    const bool tag_only = world_ > 1 && device_route_tag_ && mapped_join_en_ && !prof_en_;
                     auto emit_moe_pre = [&]() {
                         if (!pending_ar.active) emit_norm();
                         if (dense_fmt_ == DenseFormat::IU4 && BM >= 2U && BM <= 4U) {
@@ -7250,7 +7264,11 @@ private:
                         reduce_routed_slots_batch_kernel<<<dim3((kLatent + 255U) / 256U, BM), 256, 0, stream_>>>(
                             d_ver_moe_y_slots_, d_ver_ids_, first_expert_, expert_count_, kTopK, d_ver_moe_mixed_, kLatent);
                         if (!pending_ar.active) emit_shared();
-                        if (world_ > 1) {
+                        if (tag_only) {
+                            strix::hip::core::nano_mapped_join::route_checksum_kernel<<<1, 1, 0, stream_>>>(
+                                d_ver_ids_, std::size_t(BM) * kTopK, mapped_ver_tag_);
+                            gpu::check(hipGetLastError());
+                        } else if (world_ > 1) {
                             gpu::check(hipMemcpyAsync(h_ver_ids_, d_ver_ids_, std::size_t(BM) * kTopK * sizeof(unsigned),
                                                       hipMemcpyDeviceToHost, stream_));
                         }
@@ -7271,7 +7289,9 @@ private:
                     }
                     const auto tx0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
                     if (world_ > 1) {
-                        const auto route_span = std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK);
+                        const auto routes = [&] {
+                            return std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK);
+                        };
                         const std::size_t sh_n = shared_needs_ar() ? (std::size_t(BM) * kD) : 0U;
                         float *sh_buf = shared_needs_ar() ? (d_ver_moe_mixed_ + std::size_t(BM) * kLatent) : nullptr;
                         auto launch_rep_sh = [&]() {
@@ -7280,7 +7300,12 @@ private:
                             }
                         };
                         if (!mapped_decode_reduce_pair_with_overlap(
-                                route_span, d_ver_moe_mixed_, std::size_t(BM) * kLatent, sh_buf, sh_n, launch_rep_sh)) {
+                                tag_only ? std::span<const unsigned>{} : routes(), d_ver_moe_mixed_,
+                                std::size_t(BM) * kLatent, sh_buf, sh_n, launch_rep_sh, tag_only ? h_ver_ids_ : nullptr)) {
+                            const auto route_span = routes();
+                            if (tag_only)
+                                gpu::check(hipMemcpyAsync(h_ver_ids_, d_ver_ids_, route_span.size_bytes(),
+                                                          hipMemcpyDeviceToHost, stream_));
                             fallback_host_reduce(d_ver_moe_mixed_, h_ver_moe_mixed_, std::size_t(BM) * kLatent + sh_n, launch_rep_sh, [&]() {
                                 if (tp_moe_sh_reduce_fn_) {
                                     tp_moe_sh_reduce_fn_(route_span, h_ver_moe_mixed_, std::size_t(BM) * kLatent + sh_n);

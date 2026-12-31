@@ -116,6 +116,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends python3-numpy
 
+      - name: Blender GLB checker unit tests (Python only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for module in blender_check_tests blender_check_p1_tests blender_check_mcp_tests; do
+            test -s "tests/$module.py" || { echo "Missing test module: $module"; exit 1; }
+          done
+          python3 -B -m unittest discover -s tests -p "blender_check*tests.py" -v
+
       - name: Logit gate unit tests
         shell: bash
         run: |

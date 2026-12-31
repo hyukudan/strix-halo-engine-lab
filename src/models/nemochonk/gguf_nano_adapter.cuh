@@ -17,13 +17,13 @@
 #include "strix/exec/advance_decode_slots.cuh"
 #include "strix/exec/route_counters.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/models/nemochonk/nano_shortcut_overlap_runtime.hpp"
+#include "strix/models/nemochonk/nano_pf_side_overlap.hpp"
 #include "strix/models/nemochonk/nano_launch_defaults.hpp"
 #include "strix/core/ep2_graph_cache_key.hpp"
 #include "strix/serve/packed_segments.hpp"
 #include "strix/core/prefill_chunk_policy.hpp"
 #include "strix/moe/ep2_route_filter.hpp"
-#include "strix/moe/route_lane.hpp"
+#include "moe_core/route_cached.cuh"
 #ifdef __HIPCC__
 #include "core/iu4a4_gdp6_hip.hpp"
 #include "strix/hip/core/gdp_decode_fused.cuh"
@@ -136,6 +136,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #include "spec/adaptive_mtp_planner.hpp"
 #include "spec/round_rate_planner.hpp"
 #include "strix/models/nemochonk/nano_copy15_loop.hpp"
+#include "strix/tokenizer/tekken.hpp"
 #include "attn_core/affine_folded_kv8.hpp"
 #include "attn_core/alpha_skip_pv_share.hpp"
 #include "moe_core/gfold2_tile_queue.hpp"
@@ -2045,6 +2046,10 @@ struct ResidentTensor {
     std::unique_ptr<TensorInfo> owned_info;
     std::unique_ptr<gpu::Buffer<Byte>> pair_planes;
 
+#ifdef __HIPCC__
+    std::unique_ptr<gpu::Buffer<Byte>> w1_rows{};
+#endif
+
     const Byte *original_down() const {
         if (!dev) throw std::logic_error("original W2 required after pair conversion");
         return dev->p;
@@ -3290,10 +3295,12 @@ struct CublasCtx {
     // gfx1151 WMMA fast path: hipblasGemmEx(BF16, BF16 -> BF16, COMPUTE_32F) is ~10x faster than BF16 -> F32!
     mutable std::uint16_t *c_bf16 = nullptr;
     mutable size_t c_bf16_cap = 0;
+    std::function<void()> invalidate_copy15;
     mutable std::uint16_t *moe_c_bf16[kMoeStreams]{};
     mutable size_t moe_c_bf16_cap[kMoeStreams]{};
     void ensure_c_buf(std::uint16_t *&buf, size_t &cap, size_t need) const {
         if (cap >= need) return;
+        if (buf && invalidate_copy15) invalidate_copy15();
         if (buf) (void)hipFree(buf);
         const size_t alloc_n = std::max(need, size_t(1ULL << 20));
         gpu::check(hipMalloc(reinterpret_cast<void **>(&buf), alloc_n * sizeof(std::uint16_t)));
@@ -6345,12 +6352,13 @@ inline void prepare_pair_down(ResidentStore& store, unsigned experts, STRIX_GN_A
 
 inline bool launch_pair_down(STRIX_GN_API(Stream_t) stream, const ResidentTensor& down, unsigned rows,
                              unsigned experts, unsigned latent, const unsigned* ids, unsigned slots,
-                             const float* act, float* out) {
+                             const float* act, float* out, bool wide = false,
+                             moe::W2PairMasks route = {}) {
     namespace pair = nano_w2_pair_sparse;
-    if (!down.pair_planes || !pair::routed_slots(rows, slots, !down.dev) || latent != pair::D) return false;
+    if (!down.pair_planes || !pair::routed_slots(rows, slots, !down.dev, wide) || latent != pair::D) return false;
     STRIX_GN_API(Error_t) status{};
     if (!pair::try_launch_routed(down.pair_planes->p, experts, ids, slots,
-                                 act, out, stream, status)) return false;
+                                 act, out, stream, status, route)) return false;
     gpu::check(status);
     return true;
 }
@@ -7308,65 +7316,7 @@ __global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const floa
     float peak = -sf::u2f(0x7f800000U);
 
     if (n <= 512U) {
-        float lv[16];
-        strix::moe::RouteLane16 list;
-        const float neg_inf = peak;
-#pragma unroll
-        for (int t = 0; t < 16; ++t) {
-            const unsigned i = lane + unsigned(t) * 32U;
-            if (i < n) {
-                lv[t] = logits[i];
-                list.scores[t] = strix::moe::route512::ranking_key<ScoreBias>(lv[t], bias[i]);
-            } else {
-                lv[t] = neg_inf;
-                list.scores[t] = neg_inf;
-            }
-        }
-        auto head = list.maximum(lane, neg_inf);
-        for (unsigned j = 0; j < k; ++j) {
-            // Shuffle copies only. Other lanes retain their local maxima.
-            float best_val = head.score;
-            unsigned best_idx = head.id;
-#ifdef __HIPCC__
-            for (int d = 16; d > 0; d >>= 1) {
-                const float ov = __shfl_down(best_val, d, 32);
-                const unsigned oi = __shfl_down(best_idx, d, 32);
-                if (ov > best_val || (ov == best_val && oi < best_idx)) { best_val = ov; best_idx = oi; }
-            }
-            best_idx = __shfl(best_idx, 0, 32);
-#else
-            for (int d = 16; d > 0; d >>= 1) {
-                const float ov = __shfl_down_sync(0xffffffffU, best_val, d);
-                const unsigned oi = __shfl_down_sync(0xffffffffU, best_idx, d);
-                if (ov > best_val || (ov == best_val && oi < best_idx)) { best_val = ov; best_idx = oi; }
-            }
-            best_idx = __shfl_sync(0xffffffffU, best_idx, 0);
-#endif
-            float a_lane = 0.f;
-#pragma unroll
-            for (int t = 0; t < 16; ++t) {
-                if (lane + unsigned(t) * 32U == best_idx) {
-                    a_lane = lv[t];
-                }
-            }
-#ifdef __HIPCC__
-            float a = __shfl(a_lane, int(best_idx & 31U), 32);
-#else
-            float a = __shfl_sync(0xffffffffU, a_lane, int(best_idx & 31U));
-#endif
-            if (lane == 0) {
-                ids[j] = best_idx;
-                a = fminf(a, 0.f) - log1pf(expf(-fabsf(a)));
-                weights[j] = a;
-                peak = fmaxf(peak, a);
-            }
-            if (j + 1U < k) list.refresh(head, lane, best_idx, neg_inf);
-        }
-        if (lane == 0) {
-            float sum = 0.f;
-            for (unsigned j = 0; j < k; ++j) { const float e = expf(weights[j] - peak); weights[j] = e; sum += e; }
-            for (unsigned j = 0; j < k; ++j) weights[j] /= sum;
-        }
+        strix::moe::route512::cached_row<ScoreBias>(logits, bias, n, k, ids, weights, lane, peak);
         return;
     }
 
@@ -7892,43 +7842,6 @@ __global__ void gdp_conv_silu_batch_kernel(float *__restrict__ history, const fl
     }
 #pragma unroll
     for (int t = 0; t < TCONV; ++t) history[c * TCONV + t] = p[t];
-}
-
-// Stage 1b: L2 normalize Q and K_0..K_{R-1} in parallel across all (head, tok)
-template <int K, int V, int R>
-__global__ void gdp_qk_l2norm_batch_kernel(float *__restrict__ x_conv_b, unsigned heads, float qk_eps) {
-    constexpr int W = K + (K + V) * R;
-    const unsigned h = blockIdx.x, tok = blockIdx.y;
-    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
-    if (wid > R) return;
-    float *base = x_conv_b + size_t(tok) * heads * W + h * W + wid * K;
-    float ss = 0.f;
-    for (int i = int(lane); i < K; i += 32) {
-        const float v = base[i];
-        ss = fmaf(v, v, ss);
-    }
-    ss = warp_bcast32(warp_sum32(ss), 0) + qk_eps;
-    const float inv = 1.f / sqrtf(ss);
-    for (int i = int(lane); i < K; i += 32) base[i] *= inv;
-}
-
-// Stage 1c: Precompute retain[tok, h] and inv_beta[tok, h, r] once per (h, tok)
-// instead of recomputing expf/log1pf/div 64x redundantly inside gdp_state_recur_reg_kernel!
-template <int R>
-__global__ void gdp_precompute_gates_kernel(float *__restrict__ decay_b, float *__restrict__ beta_b,
-                                            const float *__restrict__ log_a, const float *__restrict__ bias,
-                                            unsigned heads, unsigned n_tok, float floor_val) {
-    const unsigned h = blockIdx.x;
-    const unsigned tok = blockIdx.y * blockDim.x + threadIdx.x;
-    if (tok >= n_tok) return;
-    const float la_exp = expf(log_a[h]);
-    const float dt = decay_b[size_t(tok) * heads + h] + bias[h];
-    decay_b[size_t(tok) * heads + h] =
-        expf(fmaxf(floor_val, -la_exp * (fmaxf(dt, 0.f) + log1pf(expf(-fabsf(dt))))));
-    float *bp = beta_b + (size_t(tok) * heads + h) * R;
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-        bp[r] = 1.f / (1.f + expf(-bp[r]));
 }
 
 // Stage 2: Warp-per-v register-resident state recurrence!
@@ -11185,6 +11098,13 @@ inline unsigned masked_width(unsigned rows) {
 }
 #endif
 
+#ifdef __HIPCC__
+inline bool moe_single_dedup256_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_MOE_DEDUP256_T16", false);
+    return enabled;
+}
+#endif
+
 inline bool moe_q8_1_enabled() {
     static const int env_override = []() {
         const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_Q8_1");
@@ -11457,6 +11377,7 @@ struct NanoRunner {
         gpu::Buffer<rot::Index> index{1};
         gpu::Buffer<rot::Workspace> scratch{1};
         NanoRotHead head{};
+        bool ordered_batch = false;
     };
     std::unique_ptr<RotatedHead> rotated;
     using RotHalfCfg = rot::Config<rot::width, rot::rows / 2U, rot::default_prefix>;
@@ -11554,6 +11475,7 @@ struct NanoRunner {
     bool profile_prefill = false;
     bool profile_decode = false;
     bool split_kv_enabled = false;
+    const bool verify_split_kv_opt_in = strix::envcfg::nano_verify_split_kv();
     unsigned ep_rank = 0U;
     unsigned ep_world = 1U;
     unsigned ep_exp_start = 0U;
@@ -11732,6 +11654,7 @@ struct NanoRunner {
     strix::hip::core::nano_mapped_join::PinnedHostBuffer<float> ep_h_mixed;
     strix::hip::core::nano_mapped_join::PinnedHostBuffer<std::uint16_t> ep_h_tx_u16, ep_h_rx_u16;
     join::StreamJoin ep_mapped_join;
+    bool ep_device_winners = false;
     wire::WireFormat decode_wire = wire::WireFormat::fp32;
 
     bool negotiate_ep_chunk() const {
@@ -11776,13 +11699,17 @@ struct NanoRunner {
         // Slot 13: bit 0 = shared_view (hybrid ring->TP2), bit 1 = drafter_ring (PR-4),
         // bit 2 = decode_skip_indexer, bits 3..4 = iu4a4_group_mode (0=32, 1=64, 2=s1).
         const bool drafter_ring = hybrid_ring_tp2() && (mtp_drafter != nullptr);
+        ep_device_winners = strix::envcfg::strict_flag("STRIX_NANO_DEVICE_WINNERS", false) &&
+                            decode_wire != wire::WireFormat::fp32;
         const unsigned hybrid_flags = unsigned(hybrid_ring_tp2()) |
+                                      (unsigned(ep_device_winners) << 9U) |
                                       (unsigned(drafter_ring) << 1U) |
                                       (unsigned(decode_skip_indexer) << 2U) |
                                       ((unsigned(iu4a4_group_mode()) & 3U) << 3U) |
                                       (unsigned(mtp_adaptive) << 5U) |
                                       (unsigned(mtp_h_first) << 6U) |
-                                      (unsigned(mtp_pre_norm) << 7U);
+                                      (unsigned(mtp_pre_norm) << 7U) |
+                                      (unsigned(split_kv_enabled && verify_split_kv_opt_in) << 8U);
         ep_hooks.agree({0x45503202U, ep_rank, layout, wire::encode_decode_compact_wire(decode_wire),
                         unsigned(ep_hooks.has_direct), overlap, prefill_chunk, draft, batch,
                         tier == "exact" ? 0U : (tier == "fast" ? 1U : 2U),
@@ -11883,6 +11810,7 @@ struct NanoRunner {
     std::map<unsigned, std::unique_ptr<MultiSlotAttnCache>> attn_cache_slots;
     std::unique_ptr<gpu::Buffer<unsigned>> d_pos_slots;
     DecodeGraph multislot_decode_graph;
+    unsigned pair_target_rows = 0; // Set only after opt-in target rotation.
     std::unique_ptr<gpu::Buffer<unsigned>> d_mtp_pos_slots;
     std::unique_ptr<gpu::Buffer<unsigned>> d_slot_tok_ids;
     std::unique_ptr<gpu::Buffer<unsigned>> d_slot_draft_ids;
@@ -11903,6 +11831,7 @@ struct NanoRunner {
     CublasCtx cublas;
     DecodeGraph decode_graph;
     DecodeGraph mtp_ar_graph;
+    DecodeGraph copy15_graphs[nano_copy_verify_rows + 1]; // indexed by target rows
     // [neural depth][copied prefix], with row zero reserved for verify-only copies.
     DecodeGraph mtp_copy_graphs[6][strix::lookup::max_draft + 1];
     DecodeGraph mtp_graphs[6]; // 1..5: learned draft depth
@@ -12474,8 +12403,10 @@ struct NanoRunner {
     std::pair<std::int8_t *, float *> q8_scratch(unsigned bm, unsigned k) {
         const size_t bytes = size_t(bm) * k;
         const size_t need = bytes + (bytes / 64U) * sizeof(float);
-        if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need)
+        if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need) {
+            reset_copy15_graphs();
             pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(need / sizeof(_Float16));
+        }
         auto *q = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
         return {q, reinterpret_cast<float *>(q + bytes)};
     }
@@ -12709,6 +12640,7 @@ struct NanoRunner {
 #endif
         for (auto &g : snap_graphs) g.reset();
         for (auto &g : mtp_graphs) g.reset();
+        reset_copy15_graphs();
         for (auto &row : mtp_copy_graphs)
             for (auto &g : row)
                 g.reset();
@@ -12882,6 +12814,82 @@ struct NanoRunner {
     }
 #endif
 
+    void reset_copy15_graphs() {
+        for (auto &g : copy15_graphs) g.reset();
+    }
+
+    template <class T>
+    void ensure_copy15_buffer(std::unique_ptr<gpu::Buffer<T>> &buf, size_t need) {
+        if (!need || (buf && buf->n >= need)) return;
+        if (buf) reset_copy15_graphs();
+        buf = std::make_unique<gpu::Buffer<T>>(need);
+    }
+
+#ifdef STRIX_NANO_HAS_BLAS
+#ifdef __HIPCC__
+    std::set<std::pair<unsigned, unsigned>> copy15_blas_shapes;
+#endif
+    void reserve_copy15_dense() {
+#ifdef __HIPCC__
+        size_t max_k = 0;
+        copy15_blas_shapes.clear();
+#endif
+        // Only dense projections use the staging buffer. Embeddings, heads and
+        // expert banks have their own kernels and can dwarf the largest GEMM.
+        size_t weights = 0, max_rows = 0;
+        const auto inspect = [&](const ResidentStore &st) {
+            for (const auto &[name, rt] : st.map) {
+                // Match quantize_dense_tensor_in, including GGUF singleton padding.
+                // Otherwise the first BLAS width can grow w_bf16_tmp during capture.
+                if (!rt.info || !strix::weight::rank_at_most(rt.info->dims, 2) ||
+                    name == "output.weight" || name == "token_embd.weight") continue;
+                const size_t rows = size_t(rt.info->dims[1]);
+                const size_t k = size_t(rt.info->dims[0]);
+                max_rows = std::max(max_rows, rows);
+#ifdef __HIPCC__
+                if (&st == &store && k && rows && is_dense_proj_tensor(name)) {
+                    max_k = std::max(max_k, k);
+                    copy15_blas_shapes.emplace(unsigned(k), unsigned(rows));
+                }
+#endif
+                if (rt.dtype != GgmlType::IU4_G64_SOA && rt.dtype != GgmlType::Q8_0_SOA) continue;
+                weights = std::max(weights, rows * k);
+            }
+        };
+        inspect(store);
+        if (mtp_drafter) inspect(mtp_drafter->store);
+#ifdef __HIPCC__
+        ensure_copy15_buffer(pf.x_bf16, nano_copy_verify_rows * max_k);
+        cublas.invalidate_copy15 = [this] { reset_copy15_graphs(); };
+        cublas.ensure_c_buf(cublas.c_bf16, cublas.c_bf16_cap, nano_copy_verify_rows * max_rows);
+#else
+        const size_t pair_rows = size_t(cfg.experts) + cfg.latent;
+        weights = std::max(weights, pair_rows * cfg.hidden);
+        ensure_copy15_buffer(pf_y_cat, nano_copy_verify_rows * pair_rows);
+        // Widths 9..15 share the 16-row plan but also need padded X and Y.
+        warmup_fp8_dense(nano_copy_verify_rows, nullptr, true);
+        if (mtp_drafter) warmup_fp8_dense(nano_copy_verify_rows, &mtp_drafter->store, true);
+#endif
+        ensure_copy15_buffer(pf.w_bf16_tmp, weights);
+    }
+
+#ifdef __HIPCC__
+    void warmup_copy15_blas(unsigned t) {
+        // A T=16 prefill or replay can bypass hipBLAS entirely. Prime the
+        // narrower BF16 GEMMs on the capture handle without advancing KV/GDP.
+        if (t <= 8U || t > 16U) return;
+        if (copy15_blas_shapes.empty()) return;
+        gpu::check(hipMemsetAsync(pf.w_bf16_tmp->p, 0, pf.w_bf16_tmp->n * sizeof(std::uint16_t), stream));
+        gpu::check(hipMemsetAsync(pf.x_bf16->p, 0, pf.x_bf16->n * sizeof(std::uint16_t), stream));
+        cublas.set_stream(stream);
+        for (const auto &[k, rows] : copy15_blas_shapes)
+            cublas.gemm_bf16_bf16_raw(cublas.handle, pf.w_bf16_tmp->p, pf.x_bf16->p,
+                                      cublas.c_bf16, t, k, rows);
+        gpu::check(hipStreamSynchronize(stream));
+    }
+#endif
+#endif
+
     void ensure_prefill_scratch(unsigned max_t) {
         if (pf.cap >= max_t) return;
 #ifdef __HIPCC__
@@ -12889,6 +12897,7 @@ struct NanoRunner {
         if (dsa_topk && !score_count)
             throw std::invalid_argument("Nano DSA requires a nonempty score row within 256 MiB");
 #endif
+        reset_copy15_graphs();
         shortcut_runner.reset();
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         ++ep_buffer_epoch;
@@ -12925,11 +12934,16 @@ struct NanoRunner {
         // Reserve both stream-ordered Q8_1 packs before single-slot graph capture.
         if (max_t >= 5U && q8_fast_capable && moe_q8_1_enabled() && cfg.top_k &&
             cfg.top_k <= 128U / 5U && cfg.latent % 64U == 0U) {
-            const size_t rows = std::min({max_t, nano_launch::dedup128_rows, 128U / cfg.top_k});
+            const size_t rows = max_t > nano_launch::dedup128_rows && cfg.top_k <= 16U &&
+                                moe_single_dedup256_enabled()
+                ? std::min(max_t, nano_launch::dedup256_rows)
+                : std::min({max_t, nano_launch::dedup128_rows, 128U / cfg.top_k});
             const size_t codes = rows * std::max<size_t>(cfg.latent, size_t(cfg.top_k) * 4096U);
             const size_t need = (codes + codes / 64U * sizeof(float)) / sizeof(_Float16);
-            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < need)
+            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < need) {
+                reset_copy15_graphs();
                 pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(need);
+            }
         }
         if (wmma_decode_enabled()) {
             const size_t max_k = std::max<size_t>({
@@ -12941,8 +12955,10 @@ struct NanoRunner {
                 size_t(local_attn_heads) * cfg.head_dim,
             });
             const size_t x16_need = std::max(T * H, size_t(std::min<unsigned>(max_t, 15U)) * max_k);
-            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need)
+            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need) {
+                reset_copy15_graphs();
                 pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
+            }
         }
         if (dense_iu4a4_enabled() && max_t >= 16U) {
             namespace iu4d = strix::core::iu4a4_dense;
@@ -13116,6 +13132,7 @@ struct NanoRunner {
 
     void ensure_gdp_snaps(unsigned max_snaps) {
         if (!gdp_snaps.empty() && gdp_snaps.begin()->second.cap >= max_snaps) return;
+        reset_copy15_graphs();
         gdp_snaps.clear();
         for (const auto &[l, st] : gdp_state) {
             GdpSnap sn;
@@ -13207,47 +13224,52 @@ struct NanoRunner {
         }
         ensure_prefill_scratch(std::max(prefill_chunk, max_m));
 #ifdef __HIPCC__
-        // Pre-allocate hip_x16_tmp / hip_x16_act for multislot batch width max_m so
-        // multislot_decode_graph capture (including C=8 verify2) cannot trigger lazy allocations.
-        {
-            const size_t max_k = std::max<size_t>({
-                size_t(cfg.hidden),
-                size_t(local_dinter),
-                size_t(local_shexp_inter),
-                size_t(cfg.latent),
-                size_t(local_gdp_heads) * 64U,
-                size_t(local_attn_heads) * cfg.head_dim,
-            });
-            const size_t q8_t16_bytes =
-                size_t(16U) * max_k + size_t(16U) * ((max_k + 63U) >> 6) * sizeof(float);
-            // Separate from x16 casts, routed packs and the asynchronous shared FFN.
-            if (enable_dense_t16_q8 && C >= strix::nemochonk::nano_launch::t16_verify_slots &&
-                (!dense_t16_q8 || dense_t16_q8->n < q8_t16_bytes))
-                dense_t16_q8 = std::make_unique<gpu::Buffer<std::int8_t>>(q8_t16_bytes);
-            const unsigned moe_tc = std::min(max_m, 64U);
-            const size_t moe_slots = size_t(moe_tc) * std::max<unsigned>(cfg.top_k, 1U);
-            const size_t max_moe_inter = std::max<size_t>(local_moe_inter, 4096U);
-            const size_t moe_q8_bytes = std::max(
-                size_t(moe_tc) * cfg.latent + size_t(moe_tc) * ((cfg.latent + 63U) >> 6) * sizeof(float),
-                moe_slots * max_moe_inter + moe_slots * ((max_moe_inter + 63U) >> 6) * sizeof(float));
-            const size_t mtp_moe_q8_bytes =
-                (with_mtp && mtp_drafter)
-                    ? std::max(size_t(C) * cfg.latent + size_t(C) * ((cfg.latent + 63U) >> 6) * sizeof(float),
-                               size_t(C) * std::max<unsigned>(cfg.top_k, 1U) * 4096U +
-                                   size_t(C) * std::max<unsigned>(cfg.top_k, 1U) * (4096U >> 6) * sizeof(float))
-                    : 0ULL;
-            const size_t q8_need_elems =
-                (std::max({q8_t16_bytes, moe_q8_bytes, mtp_moe_q8_bytes}) + sizeof(_Float16) - 1U) /
-                sizeof(_Float16);
-            const size_t x16_need = std::max(size_t(max_m) * max_k, q8_need_elems);
-            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need)
-                pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
-            const size_t x16_act_need = size_t(max_m) * std::max<size_t>(local_dinter, local_shexp_inter);
-            if (x16_act_need > 0U && (!pf.hip_x16_act || pf.hip_x16_act->n < x16_act_need))
-                pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(x16_act_need);
-        }
+        reserve_graph_scratch(max_m, C, with_mtp);
 #endif
     }
+
+#ifdef __HIPCC__
+    // Reserve casts and packs for the widest replay before any narrower capture.
+    void reserve_graph_scratch(unsigned max_m, unsigned C, bool with_mtp) {
+        const size_t max_k = std::max<size_t>({
+            size_t(cfg.hidden),
+            size_t(local_dinter),
+            size_t(local_shexp_inter),
+            size_t(cfg.latent),
+            size_t(local_gdp_heads) * 64U,
+            size_t(local_attn_heads) * cfg.head_dim,
+        });
+        const size_t q8_t16_bytes =
+            size_t(16U) * max_k + size_t(16U) * ((max_k + 63U) >> 6) * sizeof(float);
+        // Separate from x16 casts, routed packs and the asynchronous shared FFN.
+        if (enable_dense_t16_q8 && C >= strix::nemochonk::nano_launch::t16_verify_slots &&
+            (!dense_t16_q8 || dense_t16_q8->n < q8_t16_bytes))
+            dense_t16_q8 = std::make_unique<gpu::Buffer<std::int8_t>>(q8_t16_bytes);
+        const unsigned moe_tc = std::min(max_m, 64U);
+        const size_t moe_slots = size_t(moe_tc) * std::max<unsigned>(cfg.top_k, 1U);
+        const size_t max_moe_inter = std::max<size_t>(local_moe_inter, 4096U);
+        const size_t moe_q8_bytes = std::max(
+            size_t(moe_tc) * cfg.latent + size_t(moe_tc) * ((cfg.latent + 63U) >> 6) * sizeof(float),
+            moe_slots * max_moe_inter + moe_slots * ((max_moe_inter + 63U) >> 6) * sizeof(float));
+        const size_t mtp_moe_q8_bytes =
+            (with_mtp && mtp_drafter)
+                ? std::max(size_t(C) * cfg.latent + size_t(C) * ((cfg.latent + 63U) >> 6) * sizeof(float),
+                           size_t(C) * std::max<unsigned>(cfg.top_k, 1U) * 4096U +
+                               size_t(C) * std::max<unsigned>(cfg.top_k, 1U) * (4096U >> 6) * sizeof(float))
+                : 0ULL;
+        const size_t q8_need_elems =
+            (std::max({q8_t16_bytes, moe_q8_bytes, mtp_moe_q8_bytes}) + sizeof(_Float16) - 1U) /
+            sizeof(_Float16);
+        const size_t x16_need = std::max(size_t(max_m) * max_k, q8_need_elems);
+        if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need) {
+            reset_copy15_graphs();
+            pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
+        }
+        const size_t x16_act_need = size_t(max_m) * std::max<size_t>(local_dinter, local_shexp_inter);
+        if (x16_act_need > 0U && (!pf.hip_x16_act || pf.hip_x16_act->n < x16_act_need))
+            pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(x16_act_need);
+    }
+#endif
 
     void copy_single_state_to_slot(unsigned slot) {
         for (const auto &[l, st] : gdp_state) {
@@ -13503,17 +13525,16 @@ struct NanoRunner {
         size_t capacity = 0;
         unsigned live = 0, stride = 0;
 
-        void reserve(unsigned width, unsigned k, unsigned rows, cudaStream_t stream) {
+        void reserve(NanoRunner &owner, unsigned width, unsigned k, unsigned rows, cudaStream_t stream) {
             if (capacity < size_t(width) * k) {
                 // End every live input at the same boundary. Its zero tail is never overwritten.
                 capacity = size_t(width) * k;
                 const size_t tail = size_t(15) * k;
-                x = std::make_unique<gpu::Buffer<float>>(capacity + tail);
+                owner.ensure_copy15_buffer(x, capacity + tail);
                 gpu::check(cudaMemsetAsync(x->p + capacity, 0, tail * sizeof(float), stream));
                 source = nullptr;
             }
-            if (!y || y->n < size_t(width) * rows)
-                y = std::make_unique<gpu::Buffer<float>>(size_t(width) * rows);
+            owner.ensure_copy15_buffer(y, size_t(width) * rows);
         }
     };
     // Keep captured addresses stable across different graph widths.
@@ -13530,13 +13551,14 @@ struct NanoRunner {
         static const bool fp8_fa = strix::envcfg::strict_flag("STRIX_NANO_FP8_FAST_ACCUM", false);
         auto &slot = fp8_soa_cache[T];
         if (!slot || slot->max_k_dim() < max_k) {
+            if (slot) reset_copy15_graphs();
             // Timing-based Lt selection can change FP8 accumulation order between loads.
             slot = std::make_unique<strix::cuda::core::nvfp4::sm120::FourLtFp8Soa>(
                 T, max_k, 48ULL << 20, /*fast_accum=*/fp8_fa, /*autotune=*/false);
         }
         return slot.get();
     }
-    void warmup_fp8_dense(unsigned T, const ResidentStore *target = nullptr) {
+    void warmup_fp8_dense(unsigned T, const ResidentStore *target = nullptr, bool padded = false) {
         if (!use_fp8_dense() || T <= 8U) return;
         auto *fp8 = get_fp8_soa(fp8_width(T));
         if (!fp8) return;
@@ -13560,8 +13582,8 @@ struct NanoRunner {
                 fp8->warmup_q8(bytes, reinterpret_cast<const __half *>(bytes + need), n, k, stream);
             }
         }
-        if (max_rows && T != fp8_width(T))
-            fp8_padding[fp8_width(T)].reserve(fp8_width(T), fp8->max_k_dim(), max_rows, stream);
+        if (max_rows && (padded || T != fp8_width(T)))
+            fp8_padding[fp8_width(T)].reserve(*this, fp8_width(T), fp8->max_k_dim(), max_rows, stream);
     }
     void stage_weight_bf16_cuda(const ResidentTensor &rt, unsigned rows, unsigned k, std::uint16_t *dst) const {
         const size_t need = size_t(rows) * k;
@@ -13728,8 +13750,10 @@ struct NanoRunner {
                 const _Float16 *x16_ptr = prepacked_x16;
                 if (!x16_ptr) {
                     const size_t x_need = size_t(T) * k;
-                    if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
+                    if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need) {
+                        reset_copy15_graphs();
                         pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
+                    }
                     if (!reuse_x_bf16 && !(casts && casts->fp16)) {
                         flash_w4a16::enqueue_f32_to_x16(X, pf.hip_x16_tmp->p, T, k, stream);
                         if (casts) casts->fp16 = true;
@@ -13762,7 +13786,7 @@ struct NanoRunner {
                         bool reuse = reuse_x_bf16;
                         if (width != T) {
                             auto &pad = fp8_padding[width];
-                            pad.reserve(width, k, rows, stream);
+                            pad.reserve(*this, width, k, rows, stream);
                             const size_t live = size_t(T) * k;
                             float *staged = pad.x->p + (pad.capacity - live);
                             reuse = reuse && pad.source == X && pad.live == T && pad.stride == k;
@@ -13801,8 +13825,7 @@ struct NanoRunner {
                 }
 #endif
                 const size_t need = size_t(rows) * k;
-                if (!pf.w_bf16_tmp || pf.w_bf16_tmp->n < need)
-                    pf.w_bf16_tmp = std::make_unique<gpu::Buffer<std::uint16_t>>(need);
+                ensure_copy15_buffer(pf.w_bf16_tmp, need);
                 if (type == GgmlType::Q8_0_SOA) {
                     const size_t n_blocks = need / 32U;
                     const auto *bytes = static_cast<const std::uint8_t *>(w);
@@ -13874,6 +13897,7 @@ struct NanoRunner {
                 const size_t s_elems = size_t(16U) * (k >> 6);
                 const size_t need_bytes = q_bytes + s_elems * sizeof(float);
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                    reset_copy15_graphs();
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
                 }
                 auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
@@ -13893,6 +13917,7 @@ struct NanoRunner {
                 const size_t s_elems = size_t(8U) * (k >> 6);
                 const size_t need_bytes = q_bytes + s_elems * sizeof(float);
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                    reset_copy15_graphs();
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
                 }
                 auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
@@ -14582,6 +14607,12 @@ struct NanoRunner {
                          cfg.gdp_r, cfg.gdp_t, is_gfx1151_wave32());
         bool qkv_half = false;
         bool qkv_panel_fused = false;
+        constexpr unsigned kWyMallSubTok = 512U;
+        const bool standalone_wy = hip_use_wy && !direct_pf && !request_g1;
+        static const bool hip_wy_mall_chunk = strix::envcfg::flag("STRIX_NANO_WY_MALL_CHUNK", false);
+        const bool chunk_wy = standalone_wy && hip_wy_mall_chunk;
+        bool delay_projection = false;
+        flash_w4a16::Gdp6View delayed_view{};
 #endif
         bool hip_did_fused_gdp6 = false;
         if ((gdp_bf16
@@ -14714,11 +14745,21 @@ struct NanoRunner {
                 const size_t n = size_t(T) * cfg.hidden;
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
-                flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+                delay_projection = chunk_wy && T > kWyMallSubTok && nano_pf_recurrence_delay();
+                if (!delay_projection)
+                    flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
                 const char *names[6] = {"attn_q.weight", "attn_k.weight", "attn_v.weight",
                                         "ssm_beta.weight", "ssm_alpha.weight", "attn_gate.weight"};
                 const unsigned outs[6] = {GH * 128U, GH * 384U, GH * 192U,
                                           GH * 3U, GH, GH * 64U};
+                // IU4 G64: each output row holds K/64 FP16 scales after the code plane.
+                // At K=3072 a fixed K64 stage across 16 aligned-start output rows
+                // touches 12 distinct 128B lines for 32 useful scale bytes (96B
+                // stride). Later stages can reuse them. This is address coverage,
+                // not measured traffic. A possible bit-preserving scale permutation
+                // for complete tiles is [output/16][group/4][group%4][output%16]:
+                // four stages consume one aligned line if staged together. Keep
+                // tails separate and change packer and reader together before use.
                 flash_w4a16::Gdp6View gv{};
                 gv.in = cfg.hidden; gv.rows = T; gv.tile0 = 0U;
                 gv.qkv = pf.gdp_qkv->p; gv.beta = pf.gdp_beta_hr->p;
@@ -14728,7 +14769,10 @@ struct NanoRunner {
                     gv.w[i] = bytes;
                     gv.s[i] = reinterpret_cast<const std::uint16_t *>(bytes + (size_t(outs[i]) * cfg.hidden) / 2U);
                 }
-                nano_hip_pf::enqueue_nano_gdp6_iu4_x16(gv, pf.hip_x16_tmp->p, stream, GH);
+                if (delay_projection)
+                    delayed_view = gv;
+                else
+                    nano_hip_pf::enqueue_nano_gdp6_iu4_x16(gv, pf.hip_x16_tmp->p, stream, GH);
                 pf_prof.gdp_proj_ms += prof_mark();
                 nano_hip_pf::pack_gdp_taps_only_kernel<<<GH, 256, 0, stream>>>(
                     store.f32(p + "ssm_conv1d.weight"), pf.gdp_taps->p, GH);
@@ -15007,17 +15051,14 @@ struct NanoRunner {
 #ifdef __HIPCC__
         // WY prep owns its own convolution. Explicit G1 uses the standalone path
         // (including its separate conv + L2 fallback) and keeps gate preparation.
-        if (hip_use_wy && !direct_pf && !request_g1) {
-            static const bool hip_wy_mall_chunk =
-                strix::envcfg::flag("STRIX_NANO_WY_MALL_CHUNK", false);
+        if (standalone_wy) {
             static const bool hip_wy_split2 = strix::envcfg::flag("STRIX_NANO_WY_SPLIT2", false);
             const bool split2 = hip_wy_split2 && GH == 24U && cfg.gdp_k == 128U &&
                                 cfg.gdp_v == 64U && cfg.gdp_r == 3U && cfg.gdp_t == 4U;
             // Sub-chunk WY prep->scan to keep workspace inside the 32 MiB MALL on gfx1151
             // (~27.9 MB for H=24 at 512 tokens vs ~223 MB at T=4096). 512 % 16 == 0 preserves
             // exact 16-token inner chunk boundaries; memory & history thread bit-exact across calls.
-            constexpr unsigned kWyMallSubTok = 512U;
-            const unsigned wy_sub_tok = hip_wy_mall_chunk ? kWyMallSubTok : T;
+            const unsigned wy_sub_tok = chunk_wy ? kWyMallSubTok : T;
             const unsigned ws_chunks = (std::min(T, wy_sub_tok) + 15U) / 16U;
             if (pf.hip_wy_chunks < ws_chunks) {
                 pf.hip_wy_chunks = ws_chunks;
@@ -15032,18 +15073,36 @@ struct NanoRunner {
                 pf.hip_wy_q_dec->p, pf.hip_wy_k_end->p, pf.hip_wy_w_mat->p,
                 pf.hip_wy_a_mat->p, pf.hip_wy_p_mat->p, pf.hip_wy_gamma_end->p, pf.hip_wy_chunks};
             double wy_p_ms = 0.0, wy_s_ms = 0.0;
-            for (unsigned t0 = 0; t0 < T; t0 += wy_sub_tok) {
-                const unsigned sub_t = std::min(wy_sub_tok, T - t0);
+            auto project = [&](unsigned t0, unsigned rows) {
+                // X16 is [K/64][rows][64]. Repack each slice with its own
+                // pitch. All four outputs are token-major and disjoint.
+                auto v = delayed_view;
+                v.rows = rows;
+                const size_t base = size_t(t0) * GH;
+                v.qkv += base * 704U;
+                v.beta += base * 3U;
+                v.decay += base;
+                v.gate += base * 64U;
+                flash_w4a16::enqueue_f32_to_x16(pf.x->p + size_t(t0) * v.in, pf.hip_x16_tmp->p,
+                                                rows, v.in, stream);
+                nano_hip_pf::enqueue_nano_gdp6_iu4_x16(v, pf.hip_x16_tmp->p, stream, GH);
+                pf_prof.gdp_proj_ms += prof_mark();
+            };
+            auto prepare = [&](unsigned t0, unsigned sub_t) {
                 const unsigned sub_chunks = (sub_t + 15U) / 16U;
                 const std::size_t qkv_off = std::size_t(t0) * GH * 704U;
                 const std::size_t beta_off = std::size_t(t0) * GH * 3U;
                 const std::size_t decay_off = std::size_t(t0) * GH;
-                const std::size_t gv_off = std::size_t(t0) * GH * 64U;
                 flash_wy_fa::gdp_wy_prep_kernel<<<dim3(GH, sub_chunks), 256, 0, stream>>>(
                     st.history.p, pf.gdp_qkv->p + qkv_off, pf.gdp_taps->p,
                     pf.gdp_beta_hr->p + beta_off, pf.gdp_decay->p + decay_off,
                     gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"), sub_t, -20.f, 1e-6f, ws);
                 wy_p_ms += prof_mark();
+            };
+            auto scan = [&](unsigned t0, unsigned sub_t) {
+                const unsigned sub_chunks = (sub_t + 15U) / 16U;
+                const std::size_t qkv_off = std::size_t(t0) * GH * 704U;
+                const std::size_t gv_off = std::size_t(t0) * GH * 64U;
                 dispatch_gdp_state([&](auto *tag) {
                     using StateT = std::remove_pointer_t<decltype(tag)>;
                     if constexpr (std::is_same_v<StateT, float>) {
@@ -15060,7 +15119,8 @@ struct NanoRunner {
                         store.f32(p + "ssm_norm.weight"), pf.gdp_out->p + gv_off, sub_t, sub_chunks, cfg.rms_eps, ws);
                 });
                 wy_s_ms += prof_mark();
-            }
+            };
+            nano_pf_wy_schedule(T, wy_sub_tok, delay_projection, project, prepare, scan);
             pf_prof.gdp_wy_prep_ms += wy_p_ms;
             pf_prof.gdp_wy_scan_ms += wy_s_ms;
             pf_prof.gdp_recur_ms += (wy_p_ms + wy_s_ms);
@@ -15149,14 +15209,26 @@ struct NanoRunner {
                 gdp_conv_silu_batch_kernel<128, 64, 3, 4><<<dim3(GH, (704 + 127) / 128), 128, 0, stream>>>(
                     st.history.p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p, GH, T, sh, ssh);
             }
+            using strix::core::gdp::gdp_qk_l2norm_batch_kernel;
+            using strix::core::gdp::gdp_precompute_gates_kernel;
 #ifdef __HIPCC__
-            if (!use_g1)
+            static const bool fuse_qk_gates = strix::envcfg::flag("STRIX_NANO_GDP_QK_GATES", false);
+            if (fuse_qk_gates && q8_fast_capable && !use_g1 && T >= 2U && T <= 8U) {
+                strix::core::gdp::qk_gates_kernel<128, 64, 3><<<dim3(GH, T), 128, 0, stream>>>(
+                    pf.gdp_xconv->p, GH, 1e-6f, pf.gdp_decay->p, pf.gdp_beta_hr->p,
+                    gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"), -20.f);
+            } else
 #endif
-                gdp_qk_l2norm_batch_kernel<128, 64, 3><<<dim3(GH, T), 128, 0, stream>>>(
-                    pf.gdp_xconv->p, GH, 1e-6f);
-            gdp_precompute_gates_kernel<3><<<dim3(GH, (T + 255) / 256), 256, 0, stream>>>(
-                pf.gdp_decay->p, pf.gdp_beta_hr->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
-                GH, T, -20.f);
+            {
+#ifdef __HIPCC__
+                if (!use_g1)
+#endif
+                    gdp_qk_l2norm_batch_kernel<128, 64, 3><<<dim3(GH, T), 128, 0, stream>>>(
+                        pf.gdp_xconv->p, GH, 1e-6f);
+                gdp_precompute_gates_kernel<3><<<dim3(GH, (T + 255) / 256), 256, 0, stream>>>(
+                    pf.gdp_decay->p, pf.gdp_beta_hr->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
+                    GH, T, -20.f);
+            }
             double mc = prof_mark(); pf_prof.gdp_conv_ms += mc;
         }
 
@@ -15310,7 +15382,7 @@ struct NanoRunner {
                           const float *next_hc_read_w = nullptr, const float *next_norm_w = nullptr,
                           float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false,
                           bool defer_ep_and_hc = false, bool local_full_width = false, const PackedPass *pack = nullptr,
-                          [[maybe_unused]] const unsigned *prefill_pos = nullptr) {
+                          [[maybe_unused]] const unsigned *prefill_pos = nullptr, bool verify = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -15619,7 +15691,12 @@ struct NanoRunner {
                 }
             }
 #endif
-            if (!multislot && dim == 256U && (AH == 16U || AH == 8U) && rows >= 16U) {
+            // T=9..15 already use split-KV below. Give verify priority over the
+            // tiled path at T=16, without changing prefill or packed segments.
+            const bool prefer_split = !pack && !multislot && !prefill_pos &&
+                nano_launch::prefer_verify_split_kv(verify_split_kv_opt_in, verify, rows, capacity) &&
+                split_kv_ready(dim, rows);
+            if (!prefer_split && !multislot && dim == 256U && (AH == 16U || AH == 8U) && rows >= 16U) {
 #ifndef __HIPCC__
                 static const bool cuda_attn_scalar = (strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR") != nullptr);
                 if (!cuda_attn_scalar) {
@@ -15968,6 +16045,24 @@ struct NanoRunner {
             }
         }
 #endif
+#ifdef __HIPCC__
+        static const bool fuse_route = strix::envcfg::flag("STRIX_NANO_ROUTE_DEDUP128", false);
+        const bool fused_mask = fuse_route && ep_world == 1U && cfg.experts <= 512U &&
+            nano_launch::hip_single_dedup128(T, cfg.top_k, cfg.experts, q8_fast_capable, pf.cap,
+                pf.moe_ids->n, pf.d_uniq_eid->n, pf.d_uniq_mask->n);
+#endif
+        const auto route_rows = [&]() {
+            const float *bias = store.f32(p + "exp_probs_b.bias");
+#ifdef __HIPCC__
+            if (fused_mask) {
+                strix::hip::core::nano_slot::route_dedup128_kernel<kScoreBias><<<1, 256, 0, stream>>>(
+                    pf.moe_logits->p, bias, cfg.experts, cfg.top_k, T, pf.moe_ids->p, pf.moe_weights->p,
+                    pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                return;
+            }
+#endif
+            launch_route(T, stream, pf.moe_logits->p, bias, pf.moe_ids->p, pf.moe_weights->p);
+        };
         const auto moe_pair_dt = store.req(p + "ffn_gate_inp.weight").dtype;
         const bool moe_pair_same =
             store.req(p + "ffn_latent_down.weight").dtype == moe_pair_dt;
@@ -15999,8 +16094,7 @@ struct NanoRunner {
                 {store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent},
             }});
             prof_dec_mark(&dec_prof.moe_gate_ms);
-            launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
-                         pf.moe_ids->p, pf.moe_weights->p);
+            route_rows();
             prof_dec_mark(&dec_prof.moe_topk_ms);
 #endif
         } else if (((T >= 2 && T <= 4) || T == 8) && (moe_pair_bf16 ||
@@ -16098,8 +16192,7 @@ struct NanoRunner {
                     pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
             } else
 #endif
-            launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
-                         pf.moe_ids->p, pf.moe_weights->p);
+            route_rows();
             prof_dec_mark(&dec_prof.moe_topk_ms);
         } else {
             bool sc_cast = false;
@@ -16154,17 +16247,14 @@ struct NanoRunner {
                 const unsigned r0 = cfg.experts, r1 = cfg.latent, tot_r = r0 + r1;
                 const size_t w_need = size_t(tot_r) * cfg.hidden;
                 const size_t y_need = size_t(T) * tot_r;
-                if (!pf.w_bf16_tmp || pf.w_bf16_tmp->n < w_need)
-                    pf.w_bf16_tmp = std::make_unique<gpu::Buffer<std::uint16_t>>(w_need);
-                if (!pf_y_cat || pf_y_cat->n < y_need)
-                    pf_y_cat = std::make_unique<gpu::Buffer<float>>(y_need);
+                ensure_copy15_buffer(pf.w_bf16_tmp, w_need);
+                ensure_copy15_buffer(pf_y_cat, y_need);
                 stage_weight_bf16_cuda(store.req(p + "ffn_gate_inp.weight"), r0, cfg.hidden, pf.w_bf16_tmp->p);
                 stage_weight_bf16_cuda(store.req(p + "ffn_latent_down.weight"), r1, cfg.hidden, pf.w_bf16_tmp->p + size_t(r0) * cfg.hidden);
                 cublas.gemm_bf16_f32(pf.w_bf16_tmp->p, pf.x_bf16->p, pf_y_cat->p, T, cfg.hidden, tot_r, stream);
                 split_pair_rows_kernel<<<T, 256, 0, stream>>>(pf_y_cat->p, pf.moe_logits->p, r0, pf.moe_z->p, r1);
                 pf_prof.moe_gate_gemm_ms += prof_mark();
-                launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
-                             pf.moe_ids->p, pf.moe_weights->p);
+                route_rows();
                 pf_prof.moe_topk_ms += prof_mark();
                 pf_prof.moe_route_ms = pf_prof.moe_gate_gemm_ms + pf_prof.moe_topk_ms + pf_prof.moe_lat_down_ms;
             } else
@@ -16193,8 +16283,7 @@ struct NanoRunner {
                     pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
             } else
 #endif
-            launch_route(T, stream, pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"),
-                         pf.moe_ids->p, pf.moe_weights->p);
+            route_rows();
             pf_prof.moe_topk_ms += prof_mark();
 #ifdef __HIPCC__
             launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent, -1.f, sc_reuse, a4_moe_reuse, true, sc_x16);
@@ -16210,10 +16299,11 @@ struct NanoRunner {
 
         const auto &up_exps = store.req(p + "ffn_up_exps.weight");
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
-        if (!dn_exps.dev && (!dn_exps.pair_planes || multislot || multislot_verify2 ||
+        if (!dn_exps.dev && (!dn_exps.pair_planes ||
+            ((multislot || multislot_verify2) && !pair_target_rows) ||
             !(active_full_width() && has_full_width_weights()) || tp2_moe ||
             up_exps.dtype != GgmlType::MXFP4 ||
-            !nano_w2_pair_sparse::verify_shape(T, cfg.top_k, cfg.experts, cfg.latent, mtp_drafter != nullptr)))
+            !nano_w2_pair_sparse::verify_shape(T, cfg.top_k, cfg.experts, cfg.latent, mtp_drafter != nullptr, pair_target_rows)))
             throw std::logic_error("pair-only W2 outside compact AR decode");
         constexpr unsigned INTER = 4096;
         bool shexp_done_pre_ep = false;
@@ -16277,12 +16367,22 @@ struct NanoRunner {
 #endif
 
 #ifdef __HIPCC__
-        const bool hip_ms_moe_q8_1 = multislot && T > 8U && cfg.top_k <= 16U &&
-                                        (cfg.latent & 63U) == 0U && moe_q8_1_enabled();
+        const bool single_wide = !multislot &&
+#if defined(STRIX_ROW_EP2)
+            (local_full_width || ep_world <= 1U) &&
+#endif
+            nano_launch::hip_single_dedup256(T, cfg.top_k, cfg.experts, q8_fast_capable, pf.cap,
+                pf.moe_ids->n, pf.d_uniq_eid->n, pf.d_uniq_mask->n) &&
+            up_exps.dtype == GgmlType::MXFP4 && dn_exps.dtype == GgmlType::MXFP4 &&
+            dn_exps.dev && moe_single_dedup256_enabled() && !strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BF16");
+        // COPY15 also needs the same dedup256 W1 when dense W2 is replaced by pair-sparse.
+        const bool pair_wide = !dn_exps.dev && pair_target_rows;
+        const bool hip_wide_moe_q8_1 = (multislot || single_wide || pair_wide) && T > 8U && cfg.top_k <= 16U &&
+            (cfg.latent & 63U) == 0U && (INTER & 63U) == 0U && moe_q8_1_enabled();
 #endif
 #ifdef STRIX_NANO_HAS_BLAS
 #ifndef __HIPCC__
-        const bool hip_ms_moe_q8_1 = false;
+        const bool hip_wide_moe_q8_1 = false;
 #endif
         const bool cuda_ms_dedup256 =
 #ifndef __HIPCC__
@@ -16293,7 +16393,7 @@ struct NanoRunner {
 #else
             false;
 #endif
-        if (T > 8 && !hip_ms_moe_q8_1 && !cuda_ms_dedup256) {
+        if (T > 8 && !hip_wide_moe_q8_1 && !cuda_ms_dedup256) {
             const unsigned total_slots = T * cfg.top_k;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
             if (!local_full_width && ep_world > 1U) {
@@ -16543,13 +16643,15 @@ struct NanoRunner {
                             pf.moe_z->p, pf.sorted_tok->p, out, total_slots, cfg.latent);
                     }
                     gpu::check(hipGetLastError());
+                    // Finite scores let top-k remove each winner, bounding each expert to <= T rows.
+                    // (Non-finite logits falling back to expert 0 are outside this proof.)
                     const auto launch_up = moe_regw_fast_up16 && cfg.expert_clamp == 16.0f
                         ? &rw::launch<true, strix::hip::core::b17::FastUp16Ops<Ops>>
                         : &rw::launch<true, Ops>;
                     gpu::check(launch_up(pf.regw, pf.offsets->p, up_exps.dev->p, z16, act16,
-                        cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream, gfx1151_wave32()));
+                        cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream, gfx1151_wave32(), T));
                     gpu::check(rw::launch<false, Ops>(pf.regw, nullptr, dn_exps.original_down(), act16,
-                        pf.moe_slots->p, cfg.experts, total_slots, INTER, cfg.latent, -1.f, stream, gfx1151_wave32()));
+                        pf.moe_slots->p, cfg.experts, total_slots, INTER, cfg.latent, -1.f, stream, gfx1151_wave32(), T));
                     if (moe_dump_layer >= 0 && l == unsigned(moe_dump_layer)) {
                         hipStreamCaptureStatus capture{};
                         gpu::check(hipStreamIsCapturing(stream, &capture));
@@ -16778,10 +16880,14 @@ struct NanoRunner {
             } else
 #endif
             {
-            const auto pair_down = [&](unsigned first, unsigned count) {
+            const auto pair_down = [&](unsigned first, unsigned count, unsigned words = 0U) {
+                // W1 consumes at most count compact IDs. Reuse the tail on the same stream.
+                moe::W2PairMasks route{};
+                if (words && pf.d_uniq_eid->n >= 2U * count && pf.d_uniq_mask->n >= words * count)
+                    route = {pf.d_uniq_mask->p, pf.d_uniq_count->p, words, pf.d_uniq_eid->p + count};
                 const bool ok = launch_pair_down(stream, dn_exps, T, cfg.experts, cfg.latent,
                                         pf.moe_ids->p + first, count, pf.moe_act->p + size_t(first) * INTER,
-                                        pf.moe_slots->p + size_t(first) * cfg.latent);
+                                        pf.moe_slots->p + size_t(first) * cfg.latent, pair_target_rows != 0, route);
                 if (!ok && !dn_exps.dev) throw std::logic_error("pair-only W2 dispatch rejected");
                 return ok;
             };
@@ -16798,7 +16904,7 @@ struct NanoRunner {
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                 }
-                if (!pair_down(0, total_slots)) {
+                if (!pair_down(0, total_slots, 1U)) {
                     if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                         moe_mxfp4_soa_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
                             dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
@@ -16813,7 +16919,7 @@ struct NanoRunner {
                        (!multislot && nano_launch::hip_single_dedup128(
                            T, cfg.top_k, cfg.experts, q8_fast_capable, pf.cap, pf.moe_ids->n,
                            pf.d_uniq_eid->n, pf.d_uniq_mask->n)) ||
-                       hip_ms_moe_q8_1) {
+                       hip_wide_moe_q8_1) {
                 const bool use_moe_q8_1 = moe_q8_1_enabled();
                 if (use_moe_q8_1 &&
                     (cfg.latent & 63U) == 0U && (INTER & 63U) == 0U) {
@@ -16853,8 +16959,10 @@ struct NanoRunner {
                             q8::launch_moe_dedup_slots256_q8_1<4, true>(
                                 ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p, stream);
                         } else if (narrow) {
-                            strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
-                                ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                            if (!fused_mask) {
+                                strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
+                                    ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                            }
                         } else {
                             q8::launch_moe_dedup_slots256_q8_1<MW>(
                                 ids_p, slot_count, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p, stream);
@@ -16879,8 +16987,9 @@ struct NanoRunner {
                                 q_buf, sz_buf, act_p, cfg.latent, INTER, cfg.top_k,
                                 cfg.expert_clamp, dedup_grid_y, stream, cfg.experts);
                         }
-                        if (narrow && full_batch && !dn_exps.dev && dn_exps.dtype == GgmlType::MXFP4) {
-                            pair_down(0U, total_slots);
+                        if ((narrow || pair_target_rows) && full_batch && !dn_exps.dev && dn_exps.dtype == GgmlType::MXFP4) {
+                            // Full16 can encode slot lists instead of bit masks.
+                            pair_down(0U, total_slots, full16 ? 0U : narrow ? 2U : unsigned(MW));
                         } else {
                             q8::launch_quantize_moe_act_q8_1_g64(
                                 act_p, q_buf, sact_buf, slot_count, INTER, stream);
@@ -16919,18 +17028,24 @@ struct NanoRunner {
                     }
                 } else {
                     const unsigned dedup_grid_y = (total_slots < 16U) ? total_slots : 16U;
-                    strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
-                        pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                    if (!fused_mask) {
+                        strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
+                            pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+                    }
                     if (up_exps.dtype == GgmlType::MXFP4_SOA) {
                         strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                             up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                             pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
+                    } else if (up_exps.w1_rows) {
+                        gpu::check(strix::hip::core::nano_slot::row_w1::launch(
+                            up_exps.w1_rows->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                            pf.moe_z->p, pf.moe_act->p, cfg.top_k, cfg.expert_clamp, dedup_grid_y, stream));
                     } else {
                         strix::hip::core::nano_slot::moe_b17_up_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((INTER + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                             up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                             pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                     }
-                    if (!pair_down(0, total_slots)) {
+                    if (!pair_down(0, total_slots, 2U)) {
                         if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
                             strix::hip::core::nano_slot::moe_mxfp4_soa_down_compact_dedup128_kernel<16, nano_launch::dedup128_rows><<<dim3((cfg.latent + 15) / 16, dedup_grid_y), 512, 0, stream>>>(
                                 dn_exps.original_down(), pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
@@ -17624,7 +17739,7 @@ struct NanoRunner {
         bool defer_hc = false;
         auto run_mixer = [&] {
             if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, defer_hc, local_full_width, pack);
-            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, defer_hc, local_full_width, pack, prefill_pos);
+            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, defer_hc, local_full_width, pack, prefill_pos, save_gdp_snaps);
         };
         const bool slice_last_ok = (last_layer_mode != LastLayerMode::full) &&
                                    can_slice_last_layer(l, T, save_gdp_snaps, multislot, multislot_verify2,
@@ -17762,8 +17877,10 @@ struct NanoRunner {
                 attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, true);
             // Pre-size hip_x16_tmp before first split.start() so routed MoE cannot reallocate mid-flight.
             const size_t x16_need = size_t(T) * cfg.hidden;
-            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need)
+            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need) {
+                reset_copy15_graphs();
                 pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
+            }
             const unsigned n_ep_mix = T * cfg.hidden;
             const unsigned mix_tag = (l << 4U) | (is_gdp_l ? 1U : 2U);
             mixer_split = ep2_start_i8_prefill_split(pf.y->p, n_ep_mix, mix_tag, next_ep_bytes(l, T, 0));
@@ -18478,6 +18595,7 @@ struct NanoRunner {
                 const size_t s_elems = size_t(16U) * n_groups;
                 const size_t need_bytes = q_bytes + s_elems * sizeof(float);
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                    reset_copy15_graphs();
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
                 }
                 auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
@@ -18655,10 +18773,17 @@ struct NanoRunner {
     }
 #endif
 
-    void argmax_batch_device(const float *h_batch, unsigned M) {
+    void argmax_batch_device(const float *h_batch, unsigned M, [[maybe_unused]] bool retire_at_step = false) {
         if (M == 0U || M > argmax_batch_cap) {
             throw std::invalid_argument("argmax_batch_device: unsupported batch width M=" + std::to_string(M) +
                                         " (expected 1.." + std::to_string(argmax_batch_cap) + ")");
+        }
+        if (rotated && rotated->ordered_batch && M <= rot::max_batch) {
+            gpu::check(rot::launch_ordered(M, rotated->index.p, rotated->scratch.p, rotated->head,
+                h_batch, bad_flag.p, d_batch_part_val.p, d_batch_part_id.p, rotated->sigma, stream));
+            argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
+                rot::partials, d_batch_best_id.p, d_batch_best_val.p);
+            return;
         }
         // Preserve the batch scorer, including TURBO T8 Q8_1 activation rounding.
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -18715,6 +18840,32 @@ struct NanoRunner {
             }
             if (ep_vocab_start > 0U)
                 ep_add_offset_kernel<<<(M + 31U) / 32U, 32, 0, stream>>>(d_batch_best_id.p, M, ep_vocab_start);
+            // Only the multislot caller retires both the transport and sticky
+            // error at the step boundary. Other callers keep the host exchange.
+            if (retire_at_step && ep_device_winners) {
+                constexpr unsigned tag = 0x57494E52U;
+                const size_t bytes = M * sizeof(join::Winner);
+                const bool direct = direct_decode();
+                auto* tx = direct ? reinterpret_cast<join::Winner*>(pf.ep_tx_i8->p)
+                                  : reinterpret_cast<join::Winner*>(ep_mapped_join.tx_gpu());
+                auto* rx = direct ? reinterpret_cast<join::Winner*>(pf.ep_rx_i8->p)
+                                  : reinterpret_cast<join::Winner*>(ep_mapped_join.rx_gpu());
+                const size_t capacity = direct ? ep_h_tx_u16.size() : ep_mapped_join.capacity();
+                if (bytes / sizeof(std::uint16_t) > capacity)
+                    throw std::length_error("EP2 winner frame exceeds decode scratch");
+                join::pack_winners<<<1, 64, 0, stream>>>(d_batch_best_val.p, d_batch_best_id.p, bad_flag.p, tx, M);
+                gpu::check(hipGetLastError());
+                if (direct) {
+                    if (!ep_hooks.direct_exchange(stream, reinterpret_cast<const std::byte*>(tx),
+                                                  reinterpret_cast<std::byte*>(rx), bytes, tag, 0U, true))
+                        throw std::runtime_error("negotiated EP2 winner exchange unavailable");
+                } else {
+                    gpu::check(ep_mapped_join.submit(stream, tag, nullptr, 0U, bytes / sizeof(std::uint16_t)));
+                }
+                join::merge_winners<<<1, 1, 0, stream>>>(rx, d_batch_best_val.p, d_batch_best_id.p, bad_flag.p, M);
+                gpu::check(hipGetLastError());
+                return;
+            }
             gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_ids.data(), d_batch_best_id.p, M * sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_vals.data(), d_batch_best_val.p, M * sizeof(float),
@@ -19299,6 +19450,7 @@ struct NanoRunner {
                 const size_t sact_bytes = size_t(total_slots) * (4096U >> 6) * sizeof(float);
                 const size_t need_bytes = std::max(qz_bytes + sz_bytes, qact_bytes + sact_bytes);
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n * sizeof(_Float16) < need_bytes) {
+                    reset_copy15_graphs();
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>((need_bytes + 1U) / 2U);
                 }
                 auto *q_buf = reinterpret_cast<std::int8_t *>(pf.hip_x16_tmp->p);
@@ -19347,6 +19499,10 @@ struct NanoRunner {
                     strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<16, 8><<<dim3((4096U + 15U) / 16U, dedup_grid_y), 512, 0, stream>>>(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_z->p, pf.moe_act->p, mc.experts, mc.latent, 4096U, mc.top_k, mc.expert_clamp);
+                } else if (up_exps.w1_rows) {
+                    gpu::check(strix::hip::core::nano_slot::row_w1::launch(
+                        up_exps.w1_rows->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_z->p, pf.moe_act->p, mc.top_k, mc.expert_clamp, dedup_grid_y, stream));
                 } else {
                     strix::hip::core::nano_slot::moe_b17_up_compact_dedup128_kernel<16, 8><<<dim3((4096U + 15U) / 16U, dedup_grid_y), 512, 0, stream>>>(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
@@ -19633,6 +19789,46 @@ inline bool compact_mtp_drafter(std::string_view profile) {
     return profile == "turbo" || profile == "fast";
 #endif
 }
+
+#ifdef __HIPCC__
+// Keep B17 available for prefill, single-row and other non-dedup launches.
+// Budget the entire target and drafter together before allocating any copies.
+inline void prepare_w1_rows(NanoRunner& runner) {
+    namespace w1 = strix::hip::core::nano_slot::row_w1;
+    std::vector<ResidentTensor*> tensors;
+    size_t need = 0;
+    auto collect = [&](ResidentStore& store, const ModelConfig& cfg) {
+        if (cfg.latent != w1::latent || !cfg.experts || cfg.experts > 65535U) return false;
+        for (auto& [name, t] : store.map) {
+            if (!name.ends_with("ffn_up_exps.weight")) continue;
+            if (!t.info || !t.dev || t.dtype != GgmlType::MXFP4) return false;
+            const auto& d = t.info->dims;
+            const size_t bytes = w1::stride * cfg.experts;
+            if (!(d.size() == 3 || (d.size() == 4 && d[3] == 1)) ||
+                d[0] != w1::latent || d[1] != w1::rows || d[2] != cfg.experts ||
+                t.dev->n != bytes || t.info->nbytes != bytes || bytes > SIZE_MAX - need) return false;
+            need += bytes;
+            tensors.push_back(&t);
+        }
+        return true;
+    };
+    if (!collect(runner.store, runner.cfg) || tensors.empty() ||
+        (runner.mtp_drafter && !collect(runner.mtp_drafter->store, runner.mtp_drafter->cfg)))
+        throw std::invalid_argument("STRIX_NANO_W1_ROW_PACK requires full B17 W1 [768,4096,experts]");
+    size_t available = 0, total = 0;
+    gpu::check(hipMemGetInfo(&available, &total));
+    if (need > available || available - need < (1ULL << 30))
+        throw std::runtime_error("STRIX_NANO_W1_ROW_PACK needs " + std::to_string(need) +
+            " additional bytes plus 1 GiB headroom, free " + std::to_string(available) + " (0 disables)");
+    for (auto* t : tensors) {
+        t->w1_rows = std::make_unique<gpu::Buffer<Byte>>(t->dev->n);
+        gpu::check(w1::prepare(t->dev->p, t->w1_rows->p, unsigned(t->info->dims[2]), runner.stream));
+    }
+    gpu::check(hipStreamSynchronize(runner.stream));
+    std::cerr << "HIP W1 row pack enabled for B17 dedup128, extra bytes=" << need << "\n";
+}
+
+#endif
 
 inline void setup_mtp_drafter(NanoRunner &runner, const GgufSet &set, DenseFmt draft_fmt,
                               unsigned draft_shortlist_k, const std::string &draft_shortlist_file) {
@@ -20839,27 +21035,55 @@ inline int run_main(int argc, char **argv) {
         // Batched draft argmax needs a packed head even with a BF16 target.
         if (concurrency > 1U && !draft_head_fmt_set) draft_head_fmt = HeadFmt::IU4;
     }
+    const bool copy15 = concurrency == 1U && runner.ep_world == 1U && mtp_draft && runner.mtp_drafter &&
+                        !use_external && !spec_timing && !profile_decode && strix::envcfg::nano_copy15();
+    const bool copy15_graph = copy15 && use_graph && strix::envcfg::nano_copy15_graph();
+    const bool copy15_pool = copy15 && strix::envcfg::nano_copy15_pool();
+    if (copy15) std::cerr << "COPY15 graph=" << copy15_graph << " pool=" << copy15_pool << '\n';
 #ifdef __HIPCC__
     const bool moe_soa = strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA") != nullptr;
+    const bool wide_pair = nano_w2_pair_sparse::wide_requested();
+    const bool one_shot = distinct_prompts
+        ? nano_w2_pair_sparse::distinct_batch(wide_pair, profile == "turbo", concurrency, distinct_slot_prompts.size())
+        : distinct_prompt_files.empty();
     const nano_w2_pair_sparse::ReplacementRoute pair_route{
         concurrency, full_width_solo_compute ? 1U : eff_ep_world,
-        !prompt.empty() && !distinct_prompts && distinct_prompt_files.empty() &&
+        !prompt.empty() && one_shot &&
             capture_dir.empty() && capture_manifest.empty(),
         serve_stdin,
         runner.tp2_moe || runner.tp2_dense || runner.tp2_attn || runner.tp2_gdp || runner.tp2_shexp,
         use_external || mtp_draft != 0 || !mtp_path.empty() || runner.mtp_drafter != nullptr,
         moe_soa};
-    const bool defer_pair = (pair_route.eligible() || nano_w2_pair_sparse::admit_mtp(
+    const unsigned pair_rows = wide_pair && runner.ep_world == 1U && runner.q8_fast_capable
+        ? nano_w2_pair_sparse::wide_target_rows(pair_route, profile == "exact", use_external, mtp_draft,
+              runner.mtp_drafter && nano_w2_pair_sparse::draft_ready(*runner.mtp_drafter),
+              copy15, moe_q8_1_enabled())
+        : 0U;
+    const bool defer_pair = (pair_rows || (!wide_pair && pair_route.eligible()) || nano_w2_pair_sparse::admit_mtp(
         runner, pair_route, mtp_draft, use_external, profile == "exact")) &&
         runner.decode_mode == NanoRunner::DecodeMode::solo && nano_w2_pair_sparse::enabled() &&
         nano_w2_pair_sparse::compact_decode(1, set.cfg.top_k, set.cfg.experts, set.cfg.latent) &&
         pair_device_admitted() && pair_down_ready(runner.store, set.cfg.n_layers);
+    if (wide_pair && !defer_pair)
+        std::cerr << "warning: STRIX_NANO_W2_PAIR_SPARSE=1-wide requires eligible non-exact solo "
+                     "C=2..8 or COPY15 (distinct requires turbo, Q8_1 above eight rows); retaining dense W2\n";
 #else
+    const bool wide_pair = nano_w2_pair_sparse::wide_requested();
+    if (wide_pair) std::cerr << "warning: STRIX_NANO_W2_PAIR_SPARSE=1-wide requires HIP; retaining dense W2\n";
     constexpr bool defer_pair = false;
 #endif
-    if (!defer_pair && nano_launch::w2_pair_sparse_eligible(
+    if (!wide_pair && !defer_pair && nano_launch::w2_pair_sparse_eligible(
             runner.decode_mode == NanoRunner::DecodeMode::solo,
             concurrency, full_width_solo_compute, runner.tp2_moe)) {
+#ifdef __HIPCC__
+        if (runner.mtp_drafter) {
+            const auto mode = nano_w2_pair_sparse::requested_mode();
+            std::cerr << "warning: STRIX_NANO_W2_PAIR_SPARSE="
+                      << (mode.empty() ? "<default>" : std::string(mode))
+                      << " cannot replace MTP W2 on this route; "
+                         "single-row packing may retain an extra W2 copy (0 disables packing)\n";
+        }
+#endif
         prepare_pair_down(runner.store, set.cfg.experts, runner.stream);
         if (runner.mtp_drafter)
             prepare_pair_down(runner.mtp_drafter->store, runner.mtp_drafter->cfg.experts, runner.stream);
@@ -20960,8 +21184,6 @@ inline int run_main(int argc, char **argv) {
     runner.prefill_chunk = nano_launch::prefill_chunk(
         backend, eff_ep_world, ctx, free_bytes, prefill_chunk_set, prefill_chunk, large_chunk_target);
     const bool copy_world_ok = runner.ep_world == 1U || runner.decode_mode == NanoRunner::DecodeMode::tp2;
-    const bool copy15 = concurrency == 1U && runner.ep_world == 1U && mtp_draft && runner.mtp_drafter &&
-                        !use_external && !spec_timing && !profile_decode && strix::envcfg::nano_copy15();
     const unsigned copy_max = !copy15 && concurrency == 1U && copy_world_ok && !use_external &&
                               !spec_timing && !profile_decode &&
                               mtp_draft && runner.mtp_drafter && strix::envcfg::nano_copy_ngram(mtp_draft)
@@ -21002,6 +21224,7 @@ inline int run_main(int argc, char **argv) {
               << (double(runner.store.total_bytes) / double(1ULL << 30)) << " GiB in " << load_s
               << " s | chunk=" << runner.prefill_chunk
               << " split_kv=" << (verify_split_kv ? "on" : "off")
+              << " verify_split_kv_opt_in=" << (runner.verify_split_kv_opt_in ? 1 : 0)
               << " graph=" << (!use_graph ? "off" :
                   (concurrency > 1U && !multislot_graph_ok ? "off(paired-multislot)" : "on"))
               << " concurrency=" << concurrency
@@ -21043,7 +21266,9 @@ inline int run_main(int argc, char **argv) {
             NanoRunner::rot_device_supported(), rot_shape, full_width_solo_compute,
             runner.decode_mode == NanoRunner::DecodeMode::solo,
             profile, concurrency, head_fmt == HeadFmt::IU4,
-            use_external, mtp_draft, rot_max_drafts);
+            use_external, mtp_draft, rot_max_drafts,
+            concurrency > 1U && strix::envcfg::flag("STRIX_NANO_SCREEN_HEAD_ROT_BATCH", false,
+                                                    strix::EnvFlagMatch::exact));
         rotate_head = auto_rot;
         strix::envcfg::record("STRIX_NANO_SCREEN_HEAD_ROT", rot_raw, auto_rot ? "1" : "0");
     }
@@ -21051,6 +21276,7 @@ inline int run_main(int argc, char **argv) {
         if (!full_width_solo_compute)
             throw std::invalid_argument("Rotated head requires full-width weights");
         runner.init_rotated();
+        runner.rotated->ordered_batch = concurrency > 1U;
         gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
     }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -21086,6 +21312,14 @@ inline int run_main(int argc, char **argv) {
             std::cout << "Host draft, CUDA target verification (draft timing includes transfers)\n";
 #endif
     }
+#ifdef __HIPCC__
+    if (strix::envcfg::flag("STRIX_NANO_W1_ROW_PACK", false)) {
+        if (!is_gfx1151_wave32() || eff_ep_world != 1 || runner.tp2_moe || moe_soa || moe_q8_1_enabled())
+            throw std::invalid_argument("STRIX_NANO_W1_ROW_PACK requires single-device gfx1151 wave32 "
+                                        "B17 with STRIX_NANO_MOE_Q8_1=0 and STRIX_NANO_MOE_SOA unset");
+        prepare_w1_rows(runner);
+    }
+#endif
 #ifndef __HIPCC__
     // The symmetric sweep also passes --spec-timing to its target-only baseline.
     if (spec_timing && (use_external || use_mtp)) {
@@ -21105,8 +21339,7 @@ inline int run_main(int argc, char **argv) {
         runner.warmup_fp8_dense(warm_t);
     }
     if (concurrency >= 16U || (concurrency > 1U && use_mtp && (concurrency * 2U) >= 16U)) {
-        if (!runner.pf.w_bf16_tmp || runner.pf.w_bf16_tmp->n < 12288ULL * 4096ULL)
-            runner.pf.w_bf16_tmp = std::make_unique<gpu::Buffer<std::uint16_t>>(12288ULL * 4096ULL);
+        runner.ensure_copy15_buffer(runner.pf.w_bf16_tmp, 12288ULL * 4096ULL);
         if (dense_fmt != DenseFmt::BF16) {
             if (concurrency >= 16U) runner.warmup_fp8_dense(concurrency);
             if (use_mtp && (concurrency * 2U) >= 16U) runner.warmup_fp8_dense(concurrency * 2U);
@@ -21120,6 +21353,12 @@ inline int run_main(int argc, char **argv) {
     if (use_mtp) {
         runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, max_verify_rows));
         runner.ensure_gdp_snaps(snapshot_rows);
+#ifdef __HIPCC__
+        if (copy15_graph) runner.reserve_graph_scratch(snapshot_rows, concurrency, true);
+#endif
+#ifdef STRIX_NANO_HAS_BLAS
+        if (copy15_graph) runner.reserve_copy15_dense();
+#endif
     }
 
     // Keep committed inputs for deferred MTP KV repair. Consecutive hits
@@ -21132,6 +21371,19 @@ inline int run_main(int argc, char **argv) {
             std::unique_ptr<gpu::Buffer<float>> hidden;
         };
         std::vector<Gap> gaps;
+        size_t active = 0; // Unrepaired prefix. Retain the remaining slots until sequence teardown.
+    };
+    std::optional<strix::tokenizer::Tekken> copy_tokenizer;
+    if (copy15 && strix::envcfg::nano_copy_views()) {
+        const auto root = model_dir.empty() ? std::filesystem::path(shard_paths.front()).parent_path()
+                                            : std::filesystem::path(model_dir);
+        copy_tokenizer.emplace((root / "tekken.json").string());
+        if (copy_tokenizer->size() > set.cfg.vocab)
+            throw std::runtime_error("COPY15 tokenizer exceeds target vocabulary");
+    }
+    auto seed_copy15 = [&](CopySequence &seq, std::span<const unsigned> committed) {
+        if (copy_tokenizer) seq.loop.emplace(committed, *copy_tokenizer);
+        else seq.loop.emplace(committed);
     };
     auto try_copy15 = [&](CopySequence &seq, unsigned &pending, unsigned &position, unsigned left,
                           std::vector<unsigned> &ids, auto &emit, size_t &rounds, size_t &drafted, size_t &accepted) {
@@ -21142,11 +21394,23 @@ inline int run_main(int argc, char **argv) {
             gpu::check(STRIX_GN_API(MemcpyAsync)(dst, src, bytes, kind, runner.stream));
         };
         auto verify = [&](std::span<const unsigned> rows, std::uint64_t, std::span<unsigned> target) {
+            if (start > runner.capacity || rows.size() > runner.capacity - start)
+                throw std::invalid_argument("Nano copy verify exceeds KV capacity");
             transfer(runner.pf.d_tok_ids->p, rows.data(), rows.size_bytes(), STRIX_GN_API(MemcpyHostToDevice));
             transfer(runner.d_pos.p, &start, sizeof(start), STRIX_GN_API(MemcpyHostToDevice));
             const unsigned n = unsigned(rows.size());
-            runner.forward_batch_device(n, runner.d_pos.p, true); // saves every non-final GDP row
-            runner.argmax_batch_device(runner.pf.h_all->p, n);
+            // Only stable runner allocations enter capture. IDs and position change each round.
+            auto body = [&] {
+                runner.forward_batch_device(n, runner.d_pos.p, true); // saves every non-final GDP row
+                runner.argmax_batch_device(runner.pf.h_all->p, n);
+            };
+            if (copy15_graph) {
+                auto &graph = runner.copy15_graphs[n];
+#if defined(__HIPCC__) && defined(STRIX_NANO_USE_HIPBLAS)
+                if (!graph.captured) runner.warmup_copy15_blas(n);
+#endif
+                graph.launch(runner.stream, body);
+            } else body();
             unsigned invalid = 0;
             transfer(target.data(), runner.d_batch_best_id.p, target.size_bytes(), STRIX_GN_API(MemcpyDeviceToHost));
             transfer(&invalid, runner.bad_flag.p, sizeof(invalid), STRIX_GN_API(MemcpyDeviceToHost));
@@ -21154,13 +21418,17 @@ inline int run_main(int argc, char **argv) {
             if (invalid) throw std::runtime_error("non-finite logits during copy verification");
         };
         auto miss = [&](unsigned) {
-            for (const auto &gap : seq.gaps) {
+            for (size_t i = 0; i < seq.active; ++i) {
+                const auto &gap = seq.gaps[i];
                 transfer(runner.pf.d_tok_ids->p, ids.data() + gap.offset, gap.count * sizeof(unsigned),
                          STRIX_GN_API(MemcpyHostToDevice));
                 transfer(runner.d_pos.p, &gap.start, sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice));
                 runner.warm_mtp_kv_batch(gap.count, runner.pf.d_tok_ids->p, gap.hidden->p, runner.d_pos.p, mtp_h_first);
             }
-            seq.gaps.clear();
+            // Repair is queued on runner.stream. No slot is touched again until
+            // verify synchronizes that stream on the next hit, even across repeated misses.
+            seq.active = 0;
+            if (!copy15_pool) seq.gaps.clear();
             seq.loop->append(std::span(&pending, 1));
         };
         const auto result = seq.loop->try_copy(pending, position, ctx, left, std::array{set.cfg.eos_id},
@@ -21182,12 +21450,19 @@ inline int run_main(int argc, char **argv) {
         if (pending != set.cfg.eos_id && left > result.accepted + 1U) {
             const unsigned count = position - start;
             const float *h = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
-            auto saved = std::make_unique<gpu::Buffer<float>>(count * width);
+            if (seq.active == seq.gaps.size()) seq.gaps.emplace_back();
+            auto &gap = seq.gaps[seq.active];
+            auto &saved = gap.hidden;
+            if (!saved || saved->n < count * width)
+                saved = std::make_unique<gpu::Buffer<float>>(count * width);
             const size_t bytes = width * sizeof(float);
             transfer(saved->p, runner.mtp_prev_h.p, bytes, STRIX_GN_API(MemcpyDeviceToDevice));
             if (count > 1) transfer(saved->p + width, h, (count - 1) * bytes, STRIX_GN_API(MemcpyDeviceToDevice));
             transfer(runner.mtp_prev_h.p, h + (count - 1) * width, bytes, STRIX_GN_API(MemcpyDeviceToDevice));
-            seq.gaps.push_back({start - 1U, count, offset, std::move(saved)});
+            gap.start = start - 1U;
+            gap.count = count;
+            gap.offset = offset;
+            ++seq.active;
         }
         return true;
     };
@@ -21231,6 +21506,7 @@ inline int run_main(int argc, char **argv) {
             runner.dsa_selected_64,
             runner.moe_regw,
             runner.moe_regw_fast_up16,
+            moe_single_dedup256_enabled() && moe_q8_1_enabled(),
             use_mtp,
             w,
             seq,
@@ -21515,7 +21791,7 @@ inline int run_main(int argc, char **argv) {
                     const bool copy = !copy15 && copy_world_ok && strix::envcfg::nano_copy_ngram(mtp_draft);
                     strix::lookup::HistoryCopyRing history;
                     CopySequence sequence;
-                    if (copy15) sequence.loop.emplace(turn_prompt);
+                    if (copy15) seed_copy15(sequence, turn_prompt);
                     if (copy) history.append(turn_prompt);
                     while (tgen.size() < turn_max_tokens && tnext != set.cfg.eos_id) {
                         const unsigned remaining = unsigned(turn_max_tokens - tgen.size());
@@ -21761,15 +22037,6 @@ inline int run_main(int argc, char **argv) {
     }
     double prefill_s = std::chrono::duration<double>(Clock::now() - p0).count();
     if (bad) throw std::runtime_error("non-finite logits on prefill");
-#ifdef __HIPCC__
-    // Final one-shot prefill has synchronized. No decode graph may reference B17.
-    if (defer_pair && runner.decode_mode == NanoRunner::DecodeMode::solo && max_tokens > 1U && next_id != set.cfg.eos_id) {
-        if (runner.decode_graph.captured || !pair_down_ready(runner.store, set.cfg.n_layers))
-            throw std::logic_error("unsafe W2 replacement after prefill");
-        nano_w2_pair_sparse::rotate(runner, mtp_draft, copy15, moe_q8_1_enabled());
-    }
-#endif
-
     std::vector<unsigned> generated;
     generated.push_back(next_id);
     std::ofstream stream_file;
@@ -21828,6 +22095,36 @@ inline int run_main(int argc, char **argv) {
             runner.copy_single_state_to_slot(c);
         }
     }
+
+#ifdef __HIPCC__
+    // Both packed and sequential prefill must finish before recycling dense W2.
+    // Slot zero may finish at EOS while other slots still need decode.
+    if (defer_pair && runner.decode_mode == NanoRunner::DecodeMode::solo && max_tokens > 1U &&
+        (distinct_prompts ? std::any_of(distinct_init_tok.begin(), distinct_init_tok.end(),
+                                       [&](unsigned id) { return id != set.cfg.eos_id; })
+                          : next_id != set.cfg.eos_id)) {
+        if (distinct_prompts) gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+        if (runner.decode_graph.captured || !pair_down_ready(runner.store, set.cfg.n_layers))
+            throw std::logic_error("unsafe W2 replacement after prefill");
+        if (pair_rows) {
+            // Multislot draft kernels still read B17. Rotate only the target.
+            if (runner.multislot_decode_graph.captured || runner.multislot_mtp_graph.captured ||
+                !nano_w2_pair_sparse::wide_capacity(runner.pf, pair_rows))
+                throw std::logic_error("unsafe wide W2 replacement after prefill");
+            nano_w2_pair_sparse::check_mtp_graphs(runner);
+            // Reserve the largest Q8_1 pack before capture, including COPY15.
+            if (pair_rows >= 5 && moe_q8_1_enabled()) {
+                const size_t need = size_t(pair_rows) * set.cfg.top_k * nano_w2_pair_sparse::H * 17 / 32;
+                auto& tmp = runner.pf.hip_x16_tmp;
+                if (!tmp || tmp->n < need) tmp = std::make_unique<gpu::Buffer<_Float16>>(need);
+            }
+            prepare_pair_down(runner.store, set.cfg.experts, runner.stream, set.cfg.n_layers);
+            runner.pair_target_rows = pair_rows;
+        } else {
+            nano_w2_pair_sparse::rotate(runner, mtp_draft, copy15, moe_q8_1_enabled());
+        }
+    }
+#endif
 
 #ifndef __HIPCC__
     if (runner.d_w2_stats) {
@@ -21998,11 +22295,11 @@ inline int run_main(int argc, char **argv) {
                 runner.capture_expert_stats = true;
                 runner.reset_expert_stats();
                 runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
-                runner.argmax_batch_device(runner.pf.h_all->p, active_c);
+                runner.argmax_batch_device(runner.pf.h_all->p, active_c, true);
             } else if (profile_decode && step >= 3 && step < 19) {
                 runner.prof_begin_decode_step();
                 runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
-                runner.argmax_batch_device(runner.pf.h_all->p, active_c);
+                runner.argmax_batch_device(runner.pf.h_all->p, active_c, true);
                 runner.prof_end_decode_step();
             } else if (use_graph && multislot_graph_ok) {
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
@@ -22025,13 +22322,21 @@ inline int run_main(int argc, char **argv) {
                 });
             } else {
                 runner.forward_multislot_device(active_c, runner.d_pos_slots->p);
-                runner.argmax_batch_device(runner.pf.h_all->p, active_c);
+                runner.argmax_batch_device(runner.pf.h_all->p, active_c, true);
             }
             gpu::check(STRIX_GN_API(MemcpyAsync)(slot_tok.data(), runner.d_batch_best_id.p,
                                                  active_c * sizeof(unsigned), STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+            if (runner.ep_device_winners) {
+                if (runner.ep_hooks.has_direct && runner.ep_hooks.direct_quiesce)
+                    runner.ep_hooks.direct_quiesce(runner.stream);
+                else
+                    runner.ep_mapped_join.check();
+            }
+#endif
             if (do_stats_step) {
                 expert_stats_summary = runner.summarize_expert_stats();
                 expert_stats_step = step;
@@ -22079,7 +22384,7 @@ inline int run_main(int argc, char **argv) {
                           !profile_decode && strix::envcfg::nano_copy_ngram(mtp_draft);
         strix::lookup::HistoryCopyRing history;
         CopySequence sequence;
-        if (copy15) sequence.loop.emplace(prompt);
+        if (copy15) seed_copy15(sequence, prompt);
         if (copy) history.append(prompt);
         while (generated.size() < max_tokens && next_id != set.cfg.eos_id) {
             const unsigned remaining = unsigned(max_tokens - generated.size());

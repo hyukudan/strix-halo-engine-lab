@@ -26,6 +26,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "../src/core/chunk_contract.hpp"
+#include "../src/core/screened_head_plan.hpp"
 #include "../src/hip_hc_geometries.hpp"
 #include "qwen_pair_transport.hpp"
 #include "strix/qwen_prefill_pair.hpp"
@@ -434,6 +435,8 @@ std::vector<RankedLogit> top_logits(
     return result;
 }
 
+using JoinedGreedyStep = std::function<std::uint32_t(std::uint32_t, std::uint64_t)>;
+
 class HipSerialGreedyStepBackend final
     : public strix::SerialGreedyStepBackend {
 public:
@@ -449,14 +452,17 @@ public:
         std::function<void()> recording_binding = {}, std::function<void()> recording_drain = {},
         std::function<void(std::uint32_t)> execute_override = {}, bool track_logit_hashes = false,
         bool prepublication_completion = false, strix::HipGreedyOutput* greedy_output = nullptr,
-        strix::GenerationOutputDispatcher* output_dispatcher = nullptr)
+        strix::GenerationOutputDispatcher* output_dispatcher = nullptr,
+        strix::HipScreenedGreedyOutput* screen = nullptr, JoinedGreedyStep joined_step = {})
         : compiled_(&compiled),
           session_(&session),
           resources_(&resources),
           dispatcher_(&dispatcher),
           scratch_(&scratch),
           lm_io_(&lm_io),
-          vocab_size_(vocab_size), recording_(std::move(recording)), recording_binding_(std::move(recording_binding)), recording_drain_(std::move(recording_drain)), execute_override_(std::move(execute_override)), track_logit_hashes_(track_logit_hashes), prepublication_completion_(prepublication_completion), greedy_output_(greedy_output), output_dispatcher_(output_dispatcher) {
+          vocab_size_(vocab_size), recording_(std::move(recording)), recording_binding_(std::move(recording_binding)), recording_drain_(std::move(recording_drain)), execute_override_(std::move(execute_override)), track_logit_hashes_(track_logit_hashes), prepublication_completion_(prepublication_completion), greedy_output_(greedy_output), output_dispatcher_(output_dispatcher), screen_(screen), joined_step_(std::move(joined_step)) {
+        if (screen_ && (!output_dispatcher_ || greedy_output_))
+            throw std::logic_error("screened output requires exclusive head omission");
         if(prepublication_completion_&&!execute_override_)
             throw std::invalid_argument("checked completion requires the owned native token executor");
         if (output_dispatcher_ && (recording_ || track_logit_hashes_))
@@ -498,7 +504,7 @@ public:
     std::uint32_t execute_greedy(std::uint32_t input_token, std::uint64_t position,
                                  std::uint64_t vocab_size) override {
         // A full-logits observer needs the vocabulary row: keep the host path.
-        if (!greedy_output_ || logits_observer_) {
+        if ((!greedy_output_ && !screen_) || logits_observer_) {
             const auto start = std::chrono::steady_clock::now();
             auto logits = execute(input_token, position);
             auto correlation = strix::current_execution_correlation();
@@ -522,6 +528,16 @@ public:
         const auto start = std::chrono::steady_clock::now();
         const auto committed_before = session_->committed_tokens;
         try {
+            if (joined_step_) {
+                const auto token = joined_step_(input_token, position);
+                if (recording_binding_) recording_binding_();
+                elapsed_ms_.push_back(std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count());
+                return token;
+            }
+            // Keep the terminal hidden row live instead of launching the full head.
+            std::optional<strix::GenerationOutputDispatcher::StateOnlyScope> omit;
+            if (screen_) omit.emplace(*output_dispatcher_);
             if (execute_override_) execute_override_(input_token);
             else static_cast<void>(strix::execute_serial_token(
                 *compiled_, *session_, *resources_, input_token, *dispatcher_));
@@ -529,11 +545,13 @@ public:
             // completed, including deferred status, before it may read logits.
             if (!prepublication_completion_)
                 check_hip(hipDeviceSynchronize(), "scalar greedy producer completion");
-            const auto logits = strix::resolve_execution_buffer(compiled_->execution_identity,
-                compiled_->arena, *scratch_, lm_io_->writes[0]);
+            omit.reset();
             if (recording_binding_) recording_binding_();
             const auto token = [&] {
                 strix::ExecutionPhaseScope selection(strix::ExecutionPhase::selection);
+                if (screen_) return screen_->select();
+                const auto logits = strix::resolve_execution_buffer(compiled_->execution_identity,
+                    compiled_->arena, *scratch_, lm_io_->writes[0]);
                 return greedy_output_->select(logits, static_cast<std::uint32_t>(vocab_size_),
                     position, session_->committed_tokens);
             }();
@@ -669,6 +687,8 @@ private:
     bool prepublication_completion_ = false;
     strix::HipGreedyOutput* greedy_output_ = nullptr;
     strix::GenerationOutputDispatcher* output_dispatcher_ = nullptr;
+    strix::HipScreenedGreedyOutput* screen_ = nullptr;
+    JoinedGreedyStep joined_step_;
 };
 
 // One stream shared by the window owners of every request of an MTP cohort (a cohort window
@@ -2392,13 +2412,20 @@ static int run_decode_entry(
     const auto q4k_a8_layers = options.q4k_a8g32_gate_up ?
         strix::moe_q4k_a8::classify_runtime_manifest(model,manifest) :
         strix::moe_q4k_a8::RuntimeLayerClassification{};
+    if (options.q4k_a8g32_gate_up)
+        strix::moe_q4k_a8::validate_gate_up_manifest(q4k_a8_layers);
     // A GSQ-RCO manifest (STRIX_GSQ_Q20_A8=1) has no Q5_1 down layer: every routed layer runs the GSQ A8 down.
     if(options.grouped_exact_q51_down && q4k_a8_layers.q4k_with_q51_down_layers.empty() &&
         !strix::moe_q4k_a8::q20_manifest(q4k_a8_layers))
         throw std::invalid_argument("--grouped-exact-q51-down requires a Q4_K gate/up layer with Q5_1 down");
     if (options.q51_slot_parallel_down)
         strix::moe_q4k_a8::validate_slot_parallel_manifest(model, q4k_a8_layers, options.lever_capability_applied);
-    if (a8_down_q51 || a8_down_q80) {
+    strix::moe_q4k_a8::UniformQ51Binding uniform_q51;
+    if (a8_down_q51 && !a8_down_q80 && model.name == strix::model_data::qwen4_35b_a3b::name) {
+        strix::moe_q4k_a8::validate_uniform_q51(model, q4k_a8_layers);
+        uniform_q51 = {mapped.content_identity(), static_cast<std::uint32_t>(model.hidden_layers)};
+        uniform_q51.validate_layer(mapped.content_identity(), 0U);
+    } else if (a8_down_q51 || a8_down_q80) {
         strix::moe_q4k_a8::validate_a8_down_content(mapped.content_identity());
         strix::moe_q4k_a8::validate_a8_down_manifest(model, q4k_a8_layers, a8_down_q51, a8_down_q80);
     }
@@ -2728,6 +2755,7 @@ static int run_decode_entry(
     binding_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     binding_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
     binding_request.q51_slot_parallel_down = options.q51_slot_parallel_down;
+    catalog_config.uniform_q51 = uniform_q51;
     catalog_config.a8_down_q51 = binding_request.a8_down_q51 = a8_down_q51;
     catalog_config.a8_down_q80 = binding_request.a8_down_q80 = a8_down_q80;
     catalog_config.q5k_a8g32_gate_up = binding_request.q5k_a8g32_gate_up = q5k_a8_gateup;
@@ -3061,7 +3089,7 @@ static int run_decode_entry(
         strix::build_serial_execution_tensor_requirements(compiled.execution));
     strix::qsa_input_prefetch::validate_tensor_access(qsa_prefetch_plan,manifest,compiled.execution,tensor_access);
     strix::shared_expert_prefetch::validate_tensor_access(shared_prefetch_plan,manifest,compiled.execution,tensor_access);
-    strix::decode_cli::validate_prompt_tensor_contract(options,manifest,compiled,tensor_access);
+    strix::decode_cli::validate_prompt_tensor_contract(options,model,manifest,compiled,tensor_access);
     const auto hc_next_tile_plan = strix::hc_projection_prefetch::build_plan(
         model, manifest, compiled, tensor_access, options.prefetch_hc_projection_next_tile);
 
@@ -4268,7 +4296,11 @@ static int run_decode_entry(
         ? static_cast<strix::EagerExecutionDispatcher&>(*moe_overlap)
         : static_cast<strix::EagerExecutionDispatcher&>(direct_dispatcher);
     std::unique_ptr<strix::GenerationOutputDispatcher> output_dispatcher;
-    if (coop_rank || strix::decode_cli::needs_generation_output_dispatcher(options))
+    const bool cli_screen_requested = strix::envcfg::flag("STRIX_QWEN_CLI_SCREENED_LM_HEAD", false) &&
+        catalog_config.product_tier_fast && !coop_rank && !lockstep.rank &&
+        !options.rtx_state_import && options.rotary.mode() == strix::RotaryMode::native &&
+        strix::decode_cli::plain_device_greedy(options);
+    if (cli_screen_requested || coop_rank || strix::decode_cli::needs_generation_output_dispatcher(options))
         output_dispatcher = std::make_unique<strix::GenerationOutputDispatcher>(native_dispatcher, compiled);
     strix::EagerExecutionDispatcher& target_dispatcher = output_dispatcher
         ? static_cast<strix::EagerExecutionDispatcher&>(*output_dispatcher)
@@ -6266,7 +6298,7 @@ static int run_decode_entry(
     std::uint64_t input_access_epoch = 1;
     const bool serial_target_http = strix::decode_cli::serial_moe_http(options);
     std::uint64_t serial_prompt_rows = options.tokens.size();
-    const std::function<void(std::uint32_t)> execute_native_token = [&](std::uint32_t token) {
+    const auto execute_native = [&](std::uint32_t token, const std::function<void()>& joined_selection) {
         strix::decode_cli::check_yarn_memory();
         const auto dflash_position = session.next_position;
         if (dflash_binding) dflash_binding->before_token(token, dflash_position);
@@ -6295,7 +6327,7 @@ static int run_decode_entry(
                     if (moe_overlap) moe_overlap->verify_before_commit(
                         output_dispatcher && output_dispatcher->state_only_active());
                     if (device_queue_trace) device_queue_trace->require_healthy_before_commit();
-                    deferred_moe->complete_before_commit();
+                    deferred_moe->complete_before_commit(joined_selection);
                 };
                 if (prepared_eager) static_cast<void>(strix::execute_prepared_serial_token(
                     *prepared_eager, session, deferred_moe->resources(), token, dispatcher, complete_before_commit));
@@ -6327,6 +6359,10 @@ static int run_decode_entry(
         }
         if (dflash_binding && session.next_position == dflash_position + 1U) dflash_binding->committed(dflash_position);
         strix::decode_cli::check_yarn_memory();
+    };
+
+    const std::function<void(std::uint32_t)> execute_native_token = [&](std::uint32_t token) {
+        execute_native(token, {});
     };
 
     std::unique_ptr<strix::RawBaselineRecording> raw_recording;
@@ -6801,7 +6837,16 @@ static int run_decode_entry(
         const bool known_prefix_device_greedy = !lockstep.rank && device_greedy_requested &&
             strix::decode_cli::known_prefix_device_greedy(options) &&
             !raw_recording && !prefill_digest && !bitcalc.enabled() && !strix::mtp_step_logits_digest_enabled();
-        if (options.gpu_greedy_token || known_prefix_device_greedy) {
+        std::unique_ptr<strix::HipScreenedGreedyOutput> screen;
+        if (cli_screen_requested && !dflash_binding && !raw_recording && !prefill_digest &&
+            !bitcalc.enabled() && !strix::mtp_step_logits_digest_enabled() &&
+            (!options.known_prefix_window || device_greedy_requested || options.gpu_greedy_token)) {
+            original_work_device->require_original();
+            screen = strix::HipScreenedGreedyOutput::create(compiled, model, catalog_config, resources,
+                nullptr, false, strix::core::screened_head_plan::qwen_cli_q8_plane_bits(),
+                strix::envcfg::flag("STRIX_QWEN_CLI_SCREENED_LM_HEAD_STATS", false));
+        }
+        if (!screen && (options.gpu_greedy_token || known_prefix_device_greedy)) {
             if (model.vocab_size > std::numeric_limits<std::uint32_t>::max())
                 throw std::invalid_argument("GPU greedy vocabulary exceeds uint32");
             greedy_output = std::make_unique<strix::HipGreedyOutput>(
@@ -6821,6 +6866,21 @@ static int run_decode_entry(
                     static_cast<unsigned long long>(hash),static_cast<unsigned long long>(position));
             }
         };
+        JoinedGreedyStep joined_step;
+        if (greedy_output && deferred_moe && strix::single_drain_greedy()) {
+            joined_step = [&](std::uint32_t input, std::uint64_t position) {
+                std::optional<std::uint32_t> result;
+                execute_native(input, [&] {
+                    strix::ExecutionPhaseScope selection(strix::ExecutionPhase::selection);
+                    const auto logits = strix::resolve_execution_buffer(compiled.execution_identity,
+                        compiled.arena, memory.scratch(), lm_io.writes[0]);
+                    const auto& producer = deferred_moe->scope();
+                    result = greedy_output->select_after(logits, static_cast<std::uint32_t>(model.vocab_size),
+                        position, session.committed_tokens + 1U, producer.stream, producer.deferred_moe_status.arena_base);
+                });
+                return result.value();
+            };
+        }
         HipSerialGreedyStepBackend backend(
             compiled,
             session,
@@ -6830,7 +6890,9 @@ static int run_decode_entry(
             lm_io,
             model.vocab_size,
             std::move(greedy_recording), raw_require_identity, raw_drain_or_fail,
-            execute_native_token, false, options.deferred_moe_status, greedy_output.get(), output_dispatcher.get());
+            execute_native_token, false, options.deferred_moe_status, greedy_output.get(),
+            screen || strix::decode_cli::needs_generation_output_dispatcher(options) || coop_rank
+                ? output_dispatcher.get() : nullptr, screen.get(), std::move(joined_step));
 
         strix::SerialStepLogitsDiagnostic serial_step_ledger(options.tokens.size()-1U,model.vocab_size);
         if(strix::mtp_step_logits_digest_enabled()) backend.set_logits_observer(
@@ -7920,7 +7982,7 @@ static int run_decode_entry(
                 return run_session_suffix(std::span<const std::uint32_t>(options.tokens).subspan(
                     static_cast<std::size_t>(restored)));
             }
-            if (!known_prefix_backend) return options.gpu_greedy_token && !plain_sampler
+            if (!known_prefix_backend) return (screen || options.gpu_greedy_token) && !plain_sampler
                 ? strix::execute_serial_greedy_token_request(request, *generation_backend)
                 : strix::execute_serial_greedy_request(request, *generation_backend);
             return run_known_prompt(options.tokens);
@@ -8397,7 +8459,11 @@ static int run_decode_entry(
                       << strix::decode_receipt::escape_json_string(
                              (std::filesystem::path(options.validation_final_state_path) / "manifest.json").string())
                       << "\",\n";
-        if (greedy_output) {
+        if (cli_screen_requested)
+            std::cout << "  \"cli_screened_lm_head\":" << (screen ? "true" : "false") << ",\n";
+        if (screen) {
+            std::cout << "  \"generation_output_mode\":\"q8-screened-dense16-v1\",\n";
+        } else if (greedy_output) {
             const auto stats = greedy_output->stats();
             double prefix_state_total = 0.0;
             for (const auto duration : backend.prefix_state_elapsed_ms()) prefix_state_total += duration;
@@ -8491,11 +8557,11 @@ static int run_decode_entry(
             << (lookup_runtime ? "  \"prompt_lookup_timing_scope\":\"generation_request_elapsed_ms_only\"\n" : "");
         if (!lookup_runtime) std::cout
             << (known_prefix_backend ? "  \"known_prefix_serial_tail_and_generation_elapsed_ms_total\": " :
-                greedy_output ? "  \"generation_step_elapsed_ms_total\": " : "  \"decode_elapsed_ms_total\": ")
+                (screen || greedy_output) ? "  \"generation_step_elapsed_ms_total\": " : "  \"decode_elapsed_ms_total\": ")
             << elapsed_total
             << ",\n"
             << (known_prefix_backend ? "  \"known_prefix_serial_tail_and_generation_elapsed_ms_per_step\": " :
-                greedy_output ? "  \"generation_step_elapsed_ms_per_step\": " : "  \"decode_elapsed_ms_per_step\": ")
+                (screen || greedy_output) ? "  \"generation_step_elapsed_ms_per_step\": " : "  \"decode_elapsed_ms_per_step\": ")
             << (backend.elapsed_ms().empty()
                     ? 0.0
                     : elapsed_total /

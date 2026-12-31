@@ -422,18 +422,23 @@ HipMtpTargetHiddenTicket HipMtpTargetHidden::execute_serial_unselected(
         HipLaunchScope scope(context);
         (void)execute_serial_token(lane,session,launch_resources,token,tap,[&] {
             if(!tap.captured) throw std::runtime_error("MTP target hidden producer was not executed");
-            DeferredMoeFirstError status{};
-            if(i.deferred_status.arena_base)
-                hip_check(hipMemcpyAsync(&status,reinterpret_cast<const void*>(i.deferred_status.arena_base),sizeof(status),
-                    hipMemcpyDeviceToHost,i.stream),"MTP target D1 readback");
-            // The copy and D1 readback precede this completion on the same stream.
-            hip_check(hipStreamSynchronize(i.stream),"MTP target execution completion");
-            i.guard->require_original();
-            if(i.deferred_status.arena_base)check_deferred_moe_status(status);
-            // Host policy validation belongs after the model execution commits.
-            // Its nonfinite-row refusal must not poison this execution transaction.
-            if(!host_selection)lease->predicted=i.selector->select(i.logits,static_cast<std::uint32_t>(i.model->vocab_size),
-                lease->position,++i.epoch);
+            if(!host_selection && !i.sampler && single_drain_greedy()) {
+                lease->predicted=i.selector->select_after(i.logits,static_cast<std::uint32_t>(i.model->vocab_size),
+                    lease->position,++i.epoch,i.stream,i.deferred_status.arena_base);
+            } else {
+                DeferredMoeFirstError status{};
+                if(i.deferred_status.arena_base)
+                    hip_check(hipMemcpyAsync(&status,reinterpret_cast<const void*>(i.deferred_status.arena_base),sizeof(status),
+                        hipMemcpyDeviceToHost,i.stream),"MTP target D1 readback");
+                // The copy and D1 readback precede this completion on the same stream.
+                hip_check(hipStreamSynchronize(i.stream),"MTP target execution completion");
+                i.guard->require_original();
+                if(i.deferred_status.arena_base)check_deferred_moe_status(status);
+                // Host policy validation belongs after the model execution commits.
+                // Its nonfinite-row refusal must not poison this execution transaction.
+                if(!host_selection)lease->predicted=i.selector->select(i.logits,static_cast<std::uint32_t>(i.model->vocab_size),
+                    lease->position,++i.epoch);
+            }
             if(i.sampler) {
                 const auto t0=std::chrono::steady_clock::now();
                 const auto vocabulary=static_cast<std::uint32_t>(i.model->vocab_size);

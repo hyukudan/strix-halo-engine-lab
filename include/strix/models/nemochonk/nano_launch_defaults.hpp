@@ -64,6 +64,16 @@ constexpr bool hip_single_dedup128(unsigned rows, unsigned top_k, unsigned exper
     return slots <= router_slots && slots <= unique_ids && 2U * slots <= mask_words;
 }
 
+constexpr unsigned dedup256_rows = 16U;
+constexpr bool hip_single_dedup256(unsigned rows, unsigned top_k, unsigned experts, bool wave32,
+                                   std::size_t row_capacity, std::size_t router_slots,
+                                   std::size_t unique_ids, std::size_t mask_words) {
+    if (!wave32 || rows <= dedup128_rows || rows > dedup256_rows || rows > row_capacity ||
+        !top_k || top_k > experts || top_k > 16U) return false;
+    const unsigned slots = rows * top_k;
+    return slots <= router_slots && slots <= unique_ids && 4U * slots <= mask_words;
+}
+
 // Six has its own tile. Five and seven use compact X/Y with masked BM8.
 constexpr bool hip_dense_bm8(unsigned remaining) {
     return remaining >= 8U || remaining == 5U || remaining == 7U;
@@ -141,13 +151,18 @@ inline void validate_exact(std::string_view profile, std::string_view dense = "b
         throw std::invalid_argument("--head-fmt must be bf16 under --profile exact");
 
     // Reject explicit requests even if the current backend or row count would mask them.
-    for (const char* name : {"STRIX_NANO_MOE_Q8_1", "STRIX_NANO_T8_Q8_1", "STRIX_NANO_T16_Q8_1",
+    for (const char* name : {"STRIX_NANO_MOE_Q8_1", "STRIX_NANO_MOE_DEDUP256_T16",
+                             "STRIX_NANO_T8_Q8_1", "STRIX_NANO_T16_Q8_1",
                              "STRIX_NANO_MULTI_Q8_1", "STRIX_NANO_Q8_FAST", "STRIX_NANO_T16_FP8",
                              "STRIX_NANO_DENSE_IU4A4", "STRIX_NANO_FP8_FAST_ACCUM"}) {
         const char* raw = envcfg::lookup_unrecorded(name);
         if (strict_flag(name, raw, false))
             throw std::invalid_argument(std::string(name) + "=" + raw + " is disallowed under --profile exact");
     }
+}
+
+constexpr bool prefer_verify_split_kv(bool enabled, bool verify, unsigned rows, unsigned capacity) {
+    return enabled && verify && rows >= 9U && rows <= 16U && rows <= capacity;
 }
 
 inline bool split_kv(std::string_view profile, const char* raw, bool wmma_decode) {
@@ -280,9 +295,11 @@ constexpr bool w2_pair_sparse_eligible(bool decode_is_solo, unsigned concurrency
 constexpr bool rot_head_auto_enable(bool device_supported, bool rot_shape, bool full_width_solo,
                                     bool decode_is_solo, std::string_view profile,
                                     unsigned concurrency, bool head_is_iu4, bool use_external,
-                                    unsigned mtp_draft, unsigned rot_max_drafts) noexcept {
+                                    unsigned mtp_draft, unsigned rot_max_drafts,
+                                    bool batch_opt_in = false) noexcept {
+    const bool batch = batch_opt_in && concurrency >= 2U && concurrency <= 8U && mtp_draft == 0U;
     return device_supported && rot_shape && full_width_solo && decode_is_solo &&
-           profile == "turbo" && concurrency == 1U && head_is_iu4 && !use_external &&
+           profile == "turbo" && (concurrency == 1U || batch) && head_is_iu4 && !use_external &&
            mtp_draft <= rot_max_drafts;
 }
 
@@ -301,6 +318,7 @@ struct RingIdentityInput {
     bool dsa_selected_64 = false;
     bool moe_regw = false;
     bool moe_regw_fast_up16 = false;
+    bool moe_dedup256_t16 = false;
     bool use_mtp = false;
     unsigned window = 0U;
     std::uint64_t seq = 0U;
@@ -338,6 +356,7 @@ inline std::uint64_t compute_ring_identity(const RingIdentityInput& in,
         "|dsa_sel64=" + std::to_string(in.dsa_selected_64 ? 1 : 0) +
         "|moe_regw=" + std::to_string(in.moe_regw ? 1 : 0) +
         "|moe_regw_f16=" + std::to_string(in.moe_regw_fast_up16 ? 1 : 0) +
+        "|moe_dedup256_t16=" + std::to_string(in.moe_dedup256_t16 ? 1 : 0) +
         "|mtp=" + std::to_string(in.use_mtp ? 1 : 0) +
         "|W=" + std::to_string(in.window) +
         "|P=" + std::to_string(prompt.size()) +

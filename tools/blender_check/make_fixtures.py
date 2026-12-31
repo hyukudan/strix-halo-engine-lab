@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Pure Python + numpy generator for synthetic face+eyelid+eyeball GLB fixtures.
+"""GLB-only fixtures. OBJ, USD and FBX require separate loss and round-trip tests.
+
+The default generator uses Python and NumPy. The optional cube pair uses
+Blender's own exporter independently of the synthetic GLB writer.
 
 Contains ZERO external or Face Lab assets. Produces:
   - clean.glb              (0 violations)
@@ -19,7 +22,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import struct
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -277,7 +282,9 @@ def build_clean_parts(blink_penetration_m: float = 0.0) -> list[MeshPart]:
         (-0.032, 0.028, 0.082), 0.013, margin=0.0025, penetration_depth_m=0.0
     )
 
-    # Slight clean nose offset so head is visibly front-oriented (+Z)
+    # The generators build V-up charts. Store glTF V-down UVs in every MeshPart.
+    for uv in (huv, el_uv, er_uv, ll_uv, lr_uv):
+        uv[:, 1] = 1.0 - uv[:, 1]
     return [
         MeshPart("head", "head", hv, hf, hn, huv, {}, closed=True, allowed_open_edges=0, allowed_non_manifold_edges=0),
         MeshPart("eyeball_L", "eyeball_L", el_v, el_f, el_n, el_uv, {}, closed=True, allowed_open_edges=0),
@@ -385,6 +392,42 @@ def build_job_spec(asset_path: str = "clean.glb") -> dict[str, Any]:
             "trade_tol": 0.05,
         },
     }
+
+
+def build_cube_job(asset_path: str) -> dict[str, Any]:
+    """Check Blender's two-meter cube without prescribing UV parity."""
+    base = build_job_spec(asset_path)
+    return {
+        **{key: base[key] for key in ("schema_version", "asset", "limits", "budgets")},
+        "name": "exported_cube",
+        "frame": {"source_up": "Y", "units": "m", "expected_height_m": [1.99, 2.01]},
+        "cameras": [{**base["cameras"][0], "position": [0, 0, 6], "ortho_scale": 3.0}],
+        "regions": [{"name": "Cube", "object_names": ["Cube"], "closed": True}],
+        "uv": {"require_uv": True},
+    }
+
+
+def export_cube_fixtures(blender: str, out_dir: Path) -> dict[str, Path]:
+    """Export the factory cube twice, retaining the negative X node scale."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = {key: out_dir.resolve() / f"{key}.glb" for key in ("cube", "mirrored_cube")}
+    script = """
+import bpy, sys
+cube = bpy.context.scene.objects["Cube"]
+for path, scale in zip(sys.argv[-2:], (1.0, -1.0)):
+    cube.scale.x = scale
+    bpy.context.view_layer.update()
+    result = bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", use_selection=True)
+    if result != {"FINISHED"}:
+        raise RuntimeError(f"Cube export failed: {result}")
+"""
+    subprocess.run(
+        [blender, "--background", "--factory-startup", "--disable-autoexec", "--offline-mode",
+         "--python-exit-code", "1", "--python-expr", script, "--", *map(str, paths.values())],
+        env=dict(os.environ, CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="", ROCR_VISIBLE_DEVICES=""),
+        check=True, timeout=60,
+    )
+    return paths
 
 
 def write_glb(parts: list[MeshPart], out_path: str | Path) -> Path:

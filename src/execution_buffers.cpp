@@ -4,6 +4,7 @@
 
 #include "strix/indexed_attention_workspace.hpp"
 #include "strix/moe_q4k_a8_runtime.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 
 #include "strix/ple_workspace.hpp"
 
@@ -66,11 +67,15 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
         throw std::invalid_argument("Q5_1 slot-parallel down requires grouped Q5_1 workspace");
     if (request.q5k_a8g32_gate_up && (!request.a8_down_q51 || !request.a8_down_q80))
         throw std::invalid_argument("Q5K A8 gate/up requires both A8 down formats");
+    namespace q4 = model_data::qwen4_35b_a3b;
+    const bool q4_down = !request.a8_down_q80 && model.name == q4::name &&
+        model.hidden_size == q4::dims::hidden && model.moe_intermediate_size == q4::moe::intermediate &&
+        model.num_experts == q4::moe::experts && model.num_experts_per_token == q4::moe::top_k;
     if ((request.a8_down_q51 || request.a8_down_q80) &&
         (!request.a8_down_q51 || !request.q4k_a8g32_gate_up || !request.q51_slot_parallel_down ||
          request.logical_rows != 1 || request.activation_element_bytes != 2 ||
-         model.hidden_size != 2560 || model.moe_intermediate_size != 640 ||
-         model.num_experts != 512 || model.num_experts_per_token != 10))
+         (!q4_down && (model.hidden_size != 2560 || model.moe_intermediate_size != 640 ||
+                       model.num_experts != 512 || model.num_experts_per_token != 10))))
         throw std::invalid_argument("A8 down workspace requires canonical one-row Q4K A8 topology");
 
     if ((request.stream_element_bytes != 0U && request.stream_element_bytes != 2U && request.stream_element_bytes != 4U) ||

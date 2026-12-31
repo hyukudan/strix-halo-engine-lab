@@ -9,6 +9,8 @@
 #include "core/screened_head.hpp"
 #include "core/screened_head_candidates.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/weight/formats/ggml_exact.hpp"
+#include "strix/token_sampling.hpp"
 
 #include <algorithm>
 #include <array>
@@ -55,6 +57,7 @@ struct HeadSpec {
     // Q8_0 incumbent binding: when non-null, pass-2 uses mapped_rows<q8_0> with this data.
     const std::uint8_t* q8_data = nullptr;
     std::size_t q8_row_bytes = 0;
+    const std::uint8_t* q6k_data = nullptr; // tight GGUF rows, HIP single-row greedy only
 };
 
 struct Grids {
@@ -132,6 +135,10 @@ inline LaunchFault launch_args_fault(const PlaneView& plane, const screened_head
     const bool packed = head.candidates.format != screened_head_candidates::Format::none;
     const void* weights = head.q8_data ? static_cast<const void*>(head.q8_data)
                                        : static_cast<const void*>(head.weights);
+    if (head.q6k_data) {
+        if (packed || weights || head.width % 256U || head.softcap != 0.0F) return LaunchFault::candidates;
+        weights = head.q6k_data;
+    }
     if (packed) {
         if (!screened_head_candidates::valid(head.candidates, head.width)) return LaunchFault::candidates;
         weights = head.candidates.data;
@@ -187,6 +194,15 @@ inline ResidentPlan plan_resident(std::span<const std::uint16_t> host_weights, u
 // Default 4-bit plane (8-bit is the same bandwidth as Q8_0 itself, so pass-1 would save nothing).
 inline constexpr unsigned kQ8PlaneBits = 4U;
 
+inline unsigned qwen_cli_q8_plane_bits() {
+    const char* raw = envcfg::text("STRIX_QWEN_CLI_SCREENED_LM_HEAD_BITS");
+    if (!raw || !*raw) return kQ8PlaneBits;
+    const std::string_view value{raw};
+    if (value == "4") return 4U;
+    if (value == "6") return 6U;
+    throw std::invalid_argument("STRIX_QWEN_CLI_SCREENED_LM_HEAD_BITS must be 4 or 6");
+}
+
 inline ResidentPlan plan_resident_q8(const std::uint8_t* host_q8, std::size_t q8_row_bytes,
                                      unsigned rows, unsigned width, unsigned bits) {
     ResidentPlan plan;
@@ -213,6 +229,26 @@ inline ResidentPlan plan_resident_q8(const std::uint8_t* host_q8, std::size_t q8
                 for (unsigned k = 0; k < 32U; ++k)
                     output[g * 32U + k] = scale * static_cast<float>(codes[k]);
             }
+        });
+    if (!plan.plane.usable) return plan;
+    plan.layout = scratch_layout(rows, kCapacity);
+    plan.bound = screened_head::make_bound(width);
+    plan.usable = true;
+    return plan;
+}
+
+inline ResidentPlan plan_resident_q6k(const std::uint8_t* host, std::size_t stride,
+                                      unsigned rows, unsigned width, unsigned bits) {
+    ResidentPlan plan;
+    if (!head_shape_supported(host, rows, width, bits) || !width || width % 256U ||
+        stride < width / 256U * 210U || stride > std::numeric_limits<std::size_t>::max() / rows) return plan;
+    const unsigned threads = std::min(16U, std::max(1U, std::thread::hardware_concurrency()));
+    plan.plane = screened_head::build_plane_rows(width, rows, bits, threads,
+        [host, stride, width](unsigned row, std::span<float> output) {
+            const auto* base = host + std::size_t{row} * stride;
+            for (unsigned g = 0; g < width / 256U; ++g)
+                for (unsigned i = 0; i < 256U; ++i)
+                    output[g * 256U + i] = weight::ggml_exact::q6_k_value(base + g * 210U, i);
         });
     if (!plan.plane.usable) return plan;
     plan.layout = scratch_layout(rows, kCapacity);
@@ -443,6 +479,8 @@ constexpr bool pass1_lanes_valid(unsigned per_group, unsigned lanes) noexcept {
 }
 
 inline LaunchFault launch_fault(const Launch& a) noexcept {
+    // Q6_K is bound only by the direct HIP greedy enqueue, never the portable lanes API.
+    if (a.head.q6k_data) return LaunchFault::candidates;
     if (a.lanes == 0U || a.lanes > kMaxLanes) return LaunchFault::lanes;
     if (!pass1_lanes_valid(a.pass1_lanes, a.lanes)) return LaunchFault::pass1_lanes;
     if (a.lanes > 1U && (a.x_stride < a.head.width || a.x_stride % 4U != 0U)) return LaunchFault::x_stride;
@@ -460,6 +498,41 @@ inline LaneOutcome outcome(const State& s, unsigned rows, unsigned capacity) noe
     const bool fallback = s.flag != 0U || s.count > capacity;
     return {fallback ? rows : s.count, fallback};
 }
+
+// Unlike OutcomeLog, retain real overflow counts. A guard forces kAllRows
+// without producing a candidate count, so it contributes only to steps and fallbacks.
+struct CandidateStats {
+    std::uint64_t steps = 0, fallbacks = 0, overflows = 0, samples = 0, sum = 0;
+    std::uint64_t in_cap_samples = 0, in_cap_sum = 0;
+    unsigned minimum = 0, maximum = 0;
+
+    void add(const State& state, unsigned capacity) noexcept {
+        ++steps;
+        if (state.flag || state.count == kAllRows) {
+            ++fallbacks;
+            return;
+        }
+        if (state.count > capacity) {
+            ++overflows;
+            ++fallbacks;
+        } else {
+            ++in_cap_samples;
+            in_cap_sum += state.count;
+        }
+        if (!samples || state.count < minimum) minimum = state.count;
+        maximum = std::max(maximum, state.count);
+        ++samples;
+        sum += state.count;
+    }
+
+    [[nodiscard]] double average() const noexcept {
+        return samples ? static_cast<double>(sum) / static_cast<double>(samples) : 0.0;
+    }
+
+    [[nodiscard]] double in_cap_average() const noexcept {
+        return in_cap_samples ? static_cast<double>(in_cap_sum) / static_cast<double>(in_cap_samples) : 0.0;
+    }
+};
 
 // Host log of outcomes (diagnostics of a run: how many rows pass 2 recomputed per pick).
 class OutcomeLog {
@@ -562,6 +635,53 @@ constexpr RescoreLayout rescore_layout(unsigned rows, unsigned capacity, unsigne
             static_cast<std::size_t>(ids_bytes / 4U), static_cast<std::size_t>(y_bytes / 4U),
             static_cast<std::size_t>(done)};
 }
+
+// Sampling is a separate launch contract. Greedy scratch and graph geometry stay unchanged.
+enum class Mode { Argmax, TopK, TopP };
+inline Mode mode(const TokenSamplingPolicy& policy) noexcept {
+    if (policy.temperature == 0.0F) return Mode::Argmax;
+    return policy.top_p < 1.0F ? Mode::TopP : Mode::TopK;
+}
+
+inline bool sampled_enabled() {
+    return envcfg::flag("STRIX_HEAD_SCREENED_SAMPLED", false, EnvFlagMatch::exact);
+}
+
+// A BF16-rounded endpoint has sixteen trailing zero bits. The two radix digits
+// retain every significant bit, including for negative keys (complemented).
+STRIX_SHP_HD constexpr unsigned sampled_lower_bits(unsigned prefix) noexcept {
+    return (prefix & 0x80000000U ? prefix ^ 0x80000000U : ~prefix) & 0xffff0000U;
+}
+
+// Same opposite-endpoint normalization as sampled_candidates. Top-p after
+// top-k needs the whole eligible top-k support, regardless of p.
+struct SampleFloor {
+    float max_lower;
+    double temperature, floor;
+    STRIX_SHP_HD bool keeps(float upper) const noexcept {
+        return upper >= max_lower || (static_cast<double>(upper) - max_lower) / temperature >= floor;
+    }
+};
+STRIX_SHP_HD inline SampleFloor sample_floor(float max_lower, float max_upper, float kth_lower,
+                                            double temperature, double cutoff, bool ranked) noexcept {
+    const double rank = (static_cast<double>(kth_lower) - max_upper) / temperature;
+    return {max_lower, temperature, ranked && rank > cutoff ? rank : cutoff};
+}
+
+struct SampleLayout {
+    RescoreLayout radix;
+    std::size_t state, upper, bytes;
+};
+// ids and y must also hold the full fallback. y doubles as lower until pass 2.
+constexpr SampleLayout sample_layout(unsigned rows) noexcept {
+    const auto r = rescore_layout(rows, rows, 1U);
+    return {r, r.bytes, r.bytes + 256U, r.bytes + 256U + r.y_stride * sizeof(float)};
+}
+struct SampleCandidates {
+    const std::uint32_t* ids;
+    const float* logits;
+    const unsigned* count;
+};
 
 // Blocks per lane of the histogram and compaction passes (each thread visits 8 rows of a 256-thread block).
 constexpr unsigned rescore_blocks(unsigned rows) noexcept {

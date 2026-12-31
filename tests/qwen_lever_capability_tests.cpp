@@ -2,7 +2,8 @@
 // (apps/hip_decode_options.hpp resolve_capability_profile): a lever is set iff its own startup admission accepts the
 // file; the qualified Flash Next path is unchanged by the switch; CLI and HTTP resolve the same lever set; the A8
 // routed identity is only taken by the explicit fast mode; slot-parallel Q5_1 admission follows the contract envelope.
-#include "../apps/hip_decode_options.hpp"
+#include "../apps/qwen_prompt_organization.hpp"
+#include "strix/moe_slot_merge.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -85,6 +86,7 @@ ModelManifest qwen_manifest(const ModelContract& m, const PackTypes& p) {
         const std::string stem = final ? std::string("output_hc_") :
             "blk." + std::to_string(*step.layer) + (step.op == SerialOp::attn_hyper_mix ? ".hc_attn_" : ".hc_ffn_");
         const auto layer = final ? std::optional<std::uint32_t>{} : std::optional<std::uint32_t>{*step.layer};
+        add(stem + "norm.weight", {width}, 0U, TensorRole::normalization, layer, width * 4U);
         add(stem + "up.weight", {m.hc_lowrank, width}, 8U, TensorRole::dense_projection, layer,
             q_bytes(8U, m.hc_lowrank, width));
         add(stem + "down.weight", {width, m.hc_lowrank}, p.hc_down, TensorRole::dense_projection, layer,
@@ -107,6 +109,36 @@ ModelManifest qwen_manifest(const ModelContract& m, const PackTypes& p) {
     }
     manifest.layout_identity = model_manifest_layout_identity(manifest);
     return manifest;
+}
+
+void check_splitk_contract(const Options& options, const ModelContract& model, ModelManifest manifest) {
+    CompiledSerialExecution compiled;
+    compiled.execution = build_serial_decode_execution_plan(model);
+    auto requirements = build_serial_execution_tensor_requirements(compiled.execution);
+    std::erase_if(requirements, [](const auto& r) {
+        return r.op != SerialOp::attn_hyper_mix && r.op != SerialOp::mlp_hyper_mix &&
+            r.op != SerialOp::final_hyper_mix;
+    });
+    const auto access = compile_execution_tensor_access_plan(compiled.execution, manifest,
+        build_model_tensor_index(manifest), requirements);
+    const auto accepts = [&] {
+        try { validate_prompt_tensor_contract(options, model, manifest, compiled, access); }
+        catch (const std::invalid_argument&) { return false; }
+        return true;
+    };
+    expect(accepts(), "canonical split-K tensors admitted");
+    auto& inject = manifest.tensors.at(access.accesses.at(3).tensor_indices.at(0));
+    const auto original = inject;
+    inject.ggml_type = original.ggml_type == 8U ? 0U : 8U;
+    inject.byte_size = q_bytes(inject.ggml_type, inject.dimensions.at(0), model.hc_count);
+    expect(!accepts(), "other model's injection format refused even with matching extent");
+    inject = original;
+    --inject.byte_size;
+    expect(!accepts(), "truncated injection refused");
+    inject = original;
+    auto& up = manifest.tensors.at(access.accesses.back().tensor_indices.at(0));
+    std::swap(up.dimensions.at(0), up.dimensions.at(1));
+    expect(!accepts(), "transposed final HC projection refused");
 }
 
 struct Levers {
@@ -159,6 +191,9 @@ int main() try {
         expect(c.hyper_lane_chain && c.router_wave, "qwen4 UD: hyper + router admitted");
         expect(!c.lm_head_q8 && !c.lm_head_wave8, "qwen4 UD: Q6_K head refused");
         expect(!c.a8_gate_up && !c.a8_q51_down, "qwen4 UD: Q6_K down refused by the A8 runtime");
+        expect(qwen_lever::receipt(qwen_lever::Mode::fast, c).find(
+            "12/12/13=0 12/12/14=40 13/13/14=0") != std::string::npos,
+            "uniform Q6_K down inventory survives the earlier head miss");
     }
     {
         PackTypes bad; bad.hc_down = 14U;
@@ -305,6 +340,72 @@ int main() try {
     // 2b. FAST takes the gate v2 column on a file that admits it whole (allin58 decision, k-gatev2 receipt);
     // a file whose A8 admission fails keeps the EXACT set under FAST.
     set_mode(nullptr);
+    for (const auto* tier : {"fast", "turbo"}) {
+        const auto resolve = [&](Options o, const ModelManifest& pack, bool runtime) {
+            o.tokens.assign(8, 1);
+            o.generate_tokens = 16;
+            auto r = resolve_optimization_profile(o, q4, info, pack, "qwen4-content", runtime);
+            apply_numerical_profile(o, q4, pack, "qwen4-content", runtime, r);
+            return o;
+        };
+        const auto base = resolve(parse({"decoder", "m", "1", "--profile", tier}), q4k, true);
+        const auto request = parse({"decoder", "m", "1", "--profile", tier, "--allow-pending",
+            "--numerical-profile", "hc-splitk-f32+q51-a8-down-v1"});
+        PackTypes q8;
+        q8.hc_inject = 8U;
+        const auto pack_q8 = qwen_manifest(q4, q8);
+        const auto arm = resolve(request, pack_q8, true);
+        check_splitk_contract(arm, q4, pack_q8);
+        check_splitk_contract(arm, fn, qwen_manifest(fn, PackTypes{}));
+        expect(base.numerical_profile == DecodeNumericalProfile::exact_v5 && base.hc_splitk_capability &&
+            arm.hc_splitk_capability && numerical_profile_q51_a8_down(arm.numerical_profile) &&
+            !numerical_profile_q80_a8_down(arm.numerical_profile), "only Q5_1 down changes");
+        const auto refuses = [&](Options o, const ModelManifest& pack, bool runtime) {
+            try { (void)resolve(o, pack, runtime); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        auto denied = request;
+        denied.product_profile_inputs.allow_pending = false;
+        expect(refuses(denied, q4k, true) && refuses(request, ud, true) && refuses(request, q4k, false),
+            "A8 down needs pending permission, Q5_1 and runtime");
+        const auto layers = moe_q4k_a8::classify_runtime_manifest(q4, q4k).q4k_with_q51_down_layers.size();
+        const auto tails = [&](const Options& o, bool fold) {
+            moe_slot_merge::SerialGlueInputs in;
+            in.integer_down = numerical_profile_q51_a8_down(o.numerical_profile);
+            in.float_slot_rawdots = !in.integer_down && o.q51_slot_parallel_down;
+            in.deferred_status = o.deferred_moe_status;
+            const auto layout = moe_q4k_a8::build_runtime_workspace(q4.hidden_size, q4.moe_intermediate_size,
+                q4.num_experts, q4.num_experts_per_token, o.q51_slot_parallel_down, in.integer_down);
+            in.status_follows_accumulation = layout.status_offset == layout.accumulation_offset + layout.accumulation_bytes;
+            in.accumulation_words = layout.accumulation_bytes % 4U == 0U;
+            in.tickets_follow_status = layout.ticket_offset == layout.status_offset + 4U;
+            in.ticket_bytes_match = layout.ticket_bytes ==
+                4ULL * moe_slot_merge::ticket_words(static_cast<std::uint32_t>(q4.hidden_size));
+            in.top_k = static_cast<std::uint32_t>(q4.num_experts_per_token);
+            in.fold_enabled = fold;
+            const auto plan = moe_slot_merge::serial_glue_plan(in);
+            expect(plan.glue_fuse, "serial glue admitted");
+            return plan.tail_fold ? 0U : layers;
+        };
+        expect(layers == q4.hidden_layers && tails(base, true) == layers && tails(arm, false) == layers &&
+            tails(arm, true) == 0U, "fold removes one standalone tail per eligible layer");
+    }
+    {
+        ModelContentIdentity file{};
+        file.bytes[0] = 1U;
+        const moe_q4k_a8::UniformQ51Binding binding{file, static_cast<std::uint32_t>(q4.hidden_layers)};
+        binding.validate_layer(file, binding.layers - 1U);
+        const auto rejected = [&](ModelContentIdentity content, std::uint32_t layer) {
+            try { binding.validate_layer(content, layer); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        expect(rejected(file, binding.layers) && rejected({}, 0U), "uniform down pins content and layer range");
+    }
+    try {
+        (void)parse({"decoder", "m", "1", "--profile", "exact", "--allow-pending",
+            "--numerical-profile", "hc-splitk-f32+q51-a8-down-v1"});
+        expect(false, "EXACT refuses Qwen4 A8 down even with pending permission");
+    } catch (const std::invalid_argument&) {}
     {
         auto o = parse({"decoder", "m", "1", "--profile", "fast"});
         expect(!o.lever_capability, "unset switch: tier decides");

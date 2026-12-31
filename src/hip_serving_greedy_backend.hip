@@ -17,6 +17,8 @@
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
+#include <cstdio>
+#include <cinttypes>
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
@@ -158,6 +160,154 @@ __global__ __launch_bounds__(256) void screened_bf16_to_fp32_kernel(
         dst[i] = strix::numeric::bf16_bits::bf16_to_float(src[i]);
 }
 
+namespace {
+struct ScreenedOutput : HipScreenedGreedyOutput {
+    hipStream_t stream;
+    unsigned hw;
+    std::unique_ptr<core::hip_screened_head::ResidentScreen> screened_head;
+    ExecutionBufferAddress screened_hidden{};
+    float* screened_fp32=nullptr;
+    HipGreedyRowsReply* screened_reply_device=nullptr;
+    HipGreedyRowsReply* screened_reply_host=nullptr;
+
+    ~ScreenedOutput() override {
+        if(screened_fp32){(void)hipFree(screened_fp32);screened_fp32=nullptr;}
+        if(screened_reply_host){(void)hipHostFree(screened_reply_host);screened_reply_host=nullptr;}
+    }
+
+    std::uint32_t select() override {
+        enqueue();
+        return finish();
+    }
+
+    void enqueue() {
+        const unsigned grid = (hw + 255U) / 256U;
+        hipLaunchKernelGGL(screened_bf16_to_fp32_kernel, dim3(grid), dim3(256), 0, stream,
+            reinterpret_cast<const std::uint16_t*>(screened_hidden.address),
+            screened_fp32, hw);
+        const auto rc = screened_head->enqueue(
+            screened_fp32, screened_reply_device, stream);
+        if (rc != hipSuccess) {
+            (void)hipStreamSynchronize(stream);
+            throw std::runtime_error(std::string("screened head enqueue: ") + hipGetErrorString(rc));
+        }
+    }
+
+    std::uint32_t finish() {
+        serving_check(hipStreamSynchronize(stream), "complete screened head");
+        serving_require(!screened_reply_host->status,
+            screened_head->tiered() ? "tiered head found non-finite logits"
+                                   : "screened head found non-finite logits");
+        return screened_reply_host->token;
+    }
+};
+
+// Choose once at creation. The ordinary selector has no per-step diagnostic branch.
+struct TracedScreenedOutput final : ScreenedOutput {
+    core::screened_head_plan::State* state = nullptr;
+    core::screened_head_plan::CandidateStats stats;
+
+    TracedScreenedOutput() {
+        serving_check(hipHostMalloc(reinterpret_cast<void**>(&state), sizeof(*state), hipHostMallocDefault),
+                      "allocate screened head diagnostic state");
+    }
+
+    std::uint32_t select() override {
+        enqueue();
+        const auto rc = screened_head->copy_state_async(state, stream);
+        const auto token = finish();  // existing stream wait also completes the state copy
+        serving_check(rc, "copy screened head diagnostic state");
+        stats.add(*state, screened_head->kCapacity);
+        return token;
+    }
+
+    ~TracedScreenedOutput() override {
+        if (screened_head) {
+            std::fprintf(stderr, "cli_screened_lm_head_stats bits=%u cap=%u steps=%" PRIu64
+                         " overflows=%" PRIu64 " fallbacks=%" PRIu64 " samples=%" PRIu64
+                         " count_min=%u count_avg=%.2f in_cap_samples=%" PRIu64
+                         " in_cap_avg=%.2f count_max=%u\n",
+                         screened_head->plane_bits(), screened_head->kCapacity, stats.steps,
+                         stats.overflows, stats.fallbacks, stats.samples,
+                         stats.minimum, stats.average(), stats.in_cap_samples,
+                         stats.in_cap_average(), stats.maximum);
+        }
+        (void)hipHostFree(state);
+    }
+};
+} // namespace
+
+std::unique_ptr<HipScreenedGreedyOutput> HipScreenedGreedyOutput::create(
+    const CompiledSerialExecution& serial, const ModelContract& model, const HipLauncherCatalogConfig& config,
+    const ExecutionRuntimeResources& resources, hipStream_t stream, bool tiered, unsigned plane_bits, bool candidate_stats) {
+    // ResidentScreen also resolves the tiered policy internally. Never label
+    // a tiered run as a dense16 CLI experiment.
+    if (!tiered && core::tiered_head::resolve().enabled) return {};
+    // Q8_0 dense16 changes reduction order. Q6_K uses the generic block tree.
+    const bool allow_q6k = !tiered && (plane_bits == 4U || plane_bits == 6U) &&
+        envcfg::flag("STRIX_QWEN_CLI_SCREENED_Q6K_HEAD", false) &&
+        envcfg::flag("STRIX_QWEN_CLI_SCREENED_LM_HEAD", false);
+    if (!config.prefetch_q8_lm_head && !allow_q6k) return {};
+    if ((!tiered && (!config.product_tier_fast || !core::screened_head_plan::enabled())) ||
+        !model.vocab_size || config.activation != HipActivationStorage::bf16 ||
+        serial.io.steps.empty() || serial.io.steps.back().reads.empty() ||
+        !resources.model_manifest || !resources.model_weights || !resources.scratch) return {};
+    std::unique_ptr<ScreenedOutput> out;
+    if (candidate_stats && !tiered) {
+        try {
+            out = std::make_unique<TracedScreenedOutput>();
+        } catch (const std::exception&) {
+            return {};
+        }
+    } else {
+        out = std::make_unique<ScreenedOutput>();
+    }
+    out->stream = stream;
+    out->hw = static_cast<unsigned>(model.hidden_size);
+    out->screened_hidden=resolve_execution_buffer(serial.execution_identity,serial.arena,
+        *resources.scratch,serial.io.steps.back().reads.front());
+    for(std::size_t ti=0;ti<resources.model_manifest->tensors.size();++ti) {
+        const auto& mt=resources.model_manifest->tensors[ti];
+        if (mt.role != TensorRole::output_head) continue;
+        const bool q6k = mt.ggml_type == 14;
+        if (q6k) {
+            if (!allow_q6k || mt.byte_size % model.vocab_size != 0U) return {};
+        } else if (mt.ggml_type != 8 || !config.prefetch_q8_lm_head) continue;
+        if(ti>=resources.model_weights->tensors.size()) break;
+        const auto& rt=resources.model_weights->tensors[ti];
+        if(!runtime_tensor_gpu_visible(rt.storage) || rt.address==0) continue;
+        const auto row_stride=mt.byte_size/model.vocab_size;
+        if (tiered && !core::hip_screened_head::tiered_prefetch_supported(
+                reinterpret_cast<const void*>(rt.address), mt.byte_size,
+                static_cast<unsigned>(model.hidden_size), static_cast<unsigned>(model.vocab_size))) break;
+        try {
+            const auto order = (tiered || !config.product_tier_fast)
+                ? core::tiered_head::Order::q8_prefetch8
+                : core::tiered_head::Order::dense16;
+            auto scr=std::make_unique<core::hip_screened_head::ResidentScreen>(
+                reinterpret_cast<const std::uint8_t*>(rt.address),row_stride,
+                static_cast<unsigned>(model.vocab_size),
+                static_cast<unsigned>(model.hidden_size),
+                0.0F,stream,plane_bits,1U,
+                order, q6k);
+            if(scr && scr->usable()) {
+                serving_check(hipMalloc(reinterpret_cast<void**>(&out->screened_fp32),
+                    model.hidden_size*sizeof(float)),"allocate screened head FP32 scratch");
+                serving_check(hipHostMalloc(reinterpret_cast<void**>(&out->screened_reply_host),
+                    sizeof(HipGreedyRowsReply),hipHostMallocMapped),"allocate screened head reply");
+                serving_check(hipHostGetDevicePointer(reinterpret_cast<void**>(&out->screened_reply_device),
+                    out->screened_reply_host,0),"map screened head reply");
+                out->screened_head=std::move(scr);
+                return out;
+            }
+        } catch(...) {
+            (void)hipGetLastError();
+        }
+        break;
+    }
+    return {};
+}
+
 struct HipServingGreedyBackend::Impl {
     // Retained owners and original-device proof outlive all borrowed userdata.
     std::shared_ptr<const void> owner;
@@ -189,11 +339,7 @@ struct HipServingGreedyBackend::Impl {
     bool prefix_started=false,capture_enabled=false,capture_attempted=false,selected_valid=false;
     std::uint32_t selected_token=0;
     std::uint64_t selected_position=0;
-    std::unique_ptr<core::hip_screened_head::ResidentScreen> screened_head;
-    ExecutionBufferAddress screened_hidden{};
-    float* screened_fp32=nullptr;
-    HipGreedyRowsReply* screened_reply_device=nullptr;
-    HipGreedyRowsReply* screened_reply_host=nullptr;
+    std::unique_ptr<HipScreenedGreedyOutput> screened_head;
 
     Impl(CompiledSerialExecution compiled, ModelContract contract, HipLauncherCatalogConfig cfg,
         const ExecutionRuntimeResources& original, SerialSessionContext& live_session,
@@ -250,57 +396,10 @@ struct HipServingGreedyBackend::Impl {
             "serving backend logits must be the exact FP32 vocabulary view");
         output = std::make_unique<HipGreedyOutput>(static_cast<std::uint32_t>(model.vocab_size),
             *resources.scratch, owner, guard);
-        {
-            // Tiered head (Order::q8_prefetch8) matches the incumbent q8_prefetch8 reduction order (EXACT).
-            // Non-tiered screened pass-2 uses Order::dense16, so gate it on product_tier_fast so EXACT never
-            // switches reduction/tie-break order (STRIX_QWEN_SCREENED_LM_HEAD=0 or STRIX_SCREENED_HEAD=0 disables).
-            const bool screen_on = core::screened_head_plan::enabled() &&
-                strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD", true);
-            const bool tiered = core::tiered_head::resolve().enabled;
-            if ((tiered || (screen_on && config.product_tier_fast)) && config.prefetch_q8_lm_head &&
-                config.activation==HipActivationStorage::bf16 &&
-                serial.io.steps.back().reads.size()>=1) {
-                screened_hidden=resolve_execution_buffer(serial.execution_identity,serial.arena,
-                    *resources.scratch,serial.io.steps.back().reads.front());
-                for(std::size_t ti=0;ti<resources.model_manifest->tensors.size();++ti) {
-                    const auto& mt=resources.model_manifest->tensors[ti];
-                    if(mt.role!=TensorRole::output_head || mt.ggml_type!=8) continue;
-                    if(ti>=resources.model_weights->tensors.size()) break;
-                    const auto& rt=resources.model_weights->tensors[ti];
-                    if(!runtime_tensor_gpu_visible(rt.storage) || rt.address==0) continue;
-                    const auto q8_stride=mt.byte_size/model.vocab_size;
-                    if (tiered && !core::hip_screened_head::tiered_prefetch_supported(
-                            reinterpret_cast<const void*>(rt.address), mt.byte_size,
-                            static_cast<unsigned>(model.hidden_size), static_cast<unsigned>(model.vocab_size))) break;
-                    try {
-                        const auto order = (tiered || !config.product_tier_fast)
-                            ? core::tiered_head::Order::q8_prefetch8
-                            : core::tiered_head::Order::dense16;
-                        auto scr=std::make_unique<core::hip_screened_head::ResidentScreen>(
-                            reinterpret_cast<const std::uint8_t*>(rt.address),q8_stride,
-                            static_cast<unsigned>(model.vocab_size),
-                            static_cast<unsigned>(model.hidden_size),
-                            0.0F,scope.stream,core::screened_head_plan::kQ8PlaneBits,1U,
-                            order);
-                        if(scr && scr->usable()) {
-                            serving_check(hipMalloc(reinterpret_cast<void**>(&screened_fp32),
-                                model.hidden_size*sizeof(float)),"allocate screened head FP32 scratch");
-                            serving_check(hipHostMalloc(reinterpret_cast<void**>(&screened_reply_host),
-                                sizeof(HipGreedyRowsReply),hipHostMallocMapped),"allocate screened head reply");
-                            serving_check(hipHostGetDevicePointer(reinterpret_cast<void**>(&screened_reply_device),
-                                screened_reply_host,0),"map screened head reply");
-                            screened_head=std::move(scr);
-                        }
-                    } catch(...) {
-                        (void)hipGetLastError();
-                        if(screened_fp32){(void)hipFree(screened_fp32);screened_fp32=nullptr;}
-                        if(screened_reply_host){(void)hipHostFree(screened_reply_host);screened_reply_host=nullptr;}
-                        screened_reply_device=nullptr;
-                    }
-                    break;
-                }
-            }
-        }
+        const bool tiered = core::tiered_head::resolve().enabled;
+        if (tiered || strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD", true))
+            screened_head = HipScreenedGreedyOutput::create(serial, model, config, resources, scope.stream, tiered,
+                core::screened_head_plan::kQ8PlaneBits);
         complete(); // Check a pre-zeroed record; never silently clear it.
         if(prefill_plan) prefill=std::make_unique<ServingPrefillRuntime>(std::move(prefill_plan),serial,model,config,
             resources,scope,owner,guard);
@@ -317,9 +416,6 @@ struct HipServingGreedyBackend::Impl {
                 serving_check(hipStreamSynchronize(scope.stream), "drain serving stream");
             } catch (...) { guard->recover_or_fail_stop(); }
         }
-        if(screened_fp32){(void)hipFree(screened_fp32);screened_fp32=nullptr;}
-        if(screened_reply_host){(void)hipHostFree(screened_reply_host);screened_reply_host=nullptr;}
-        screened_reply_device=nullptr;
     }
 
     void enter_worker() const {
@@ -328,7 +424,7 @@ struct HipServingGreedyBackend::Impl {
         guard->require_original();
     }
 
-    void validate_scope() const {
+    void validate_scope(bool check_weights = true) const {
         serving_require(scope.stream && scope.stream != hipStreamLegacy && scope.stream != hipStreamPerThread &&
             !scope.graph_capture && scope.arguments == GraphDynamicArguments{} && empty_binding(scope.status) &&
             empty_binding(scope.ngram_input) && empty_binding(scope.ngram_output) && !scope.context_tokens && !scope.vocabulary_size,
@@ -354,15 +450,19 @@ struct HipServingGreedyBackend::Impl {
         disjoint(resources.scratch->arena_base, resources.scratch->arena_bytes);
         disjoint(resources.session_state_memory->device_base, resources.session_state_memory->device_bytes);
         disjoint(resources.session_state_memory->host_base, resources.session_state_memory->host_bytes);
+        // Binding proves disjointness against the const status record. Token
+        // admission compares every address, extent and storage kind against
+        // that same prepared snapshot. Standalone scope checks still scan.
+        if (!check_weights) return;
         for (const auto& tensor : resources.model_weights->tensors)
             if (tensor.storage != RuntimeTensorStorage::remote) disjoint(tensor.address, tensor.bytes);
     }
 
-    void admit(std::uint32_t token, std::uint64_t position) const {
+    void admit_session(std::uint32_t token, std::uint64_t position) const {
         if (broken) throw std::logic_error("serving backend is permanently failed");
         serving_require(!cohort_pending,"serving backend already has a cohort target in flight");
         enter_worker();
-        validate_scope();
+        validate_scope(false);
         serving_require(position == session.next_position && session.health == SerialSessionHealth::ready &&
             !session.arithmetic_lineage.tainted && session.execution_identity == serial.execution_identity &&
             session.runtime_compatibility_identity == identities.compatibility_identity &&
@@ -375,6 +475,10 @@ struct HipServingGreedyBackend::Impl {
         if(prefix_started && position<request_prefix.size())
             serving_require(request_prefix[static_cast<std::size_t>(position)]==token,
                 "serving prefix input differs from the immutable cache request witness");
+    }
+
+    void admit(std::uint32_t token, std::uint64_t position) const {
+        admit_session(token, position);
         EagerExecutionRequest request;
         request.input_token_id = token;
         request.position = position;
@@ -396,31 +500,43 @@ struct HipServingGreedyBackend::Impl {
     }
 
     template<class Delivery>
-    void run(std::uint32_t token, std::uint64_t position, bool state_only, Delivery&& delivery) {
-        admit(token, position); // Pure rejection leaves the session untouched.
+    void run(std::uint32_t token, std::uint64_t position, bool state_only, Delivery&& delivery,
+             std::uint32_t* joined_result = nullptr) {
+        // Prepared submission performs dynamic admission before PLE or dispatch.
+        if (use_prepared) admit_session(token, position);
+        else admit(token, position);
         bool attempted = false;
+        const bool previous_selection = selected_valid;
         selected_valid=false;
         try {
             serving_check(hipPeekAtLastError(), "serving preexisting HIP error");
             const HipLaunchScope active(scope);
             const auto before_commit = [&] {
-                complete();
-                delivery();
+                if (joined_result) {
+                    *joined_result = output->select_after(logits, static_cast<std::uint32_t>(model.vocab_size),
+                        position, ++epoch, scope.stream,
+                        config.deferred_moe_status ? scope.deferred_moe_status.arena_base : 0U);
+                } else {
+                    complete();
+                    delivery();
+                }
             };
             const auto dispatch = [&] {
-                attempted = true;
-                if (use_prepared)
+                if (use_prepared) {
                     (void)execute_prepared_serial_token(*prepared, session, resources, token,
-                        *output_dispatcher, before_commit);
-                else
+                        *output_dispatcher, before_commit, &attempted);
+                } else {
+                    attempted = true;
                     (void)execute_serial_token(serial, session, resources, token, *output_dispatcher, before_commit);
+                }
             };
             if (state_only) {
                 const GenerationOutputDispatcher::StateOnlyScope omit(*output_dispatcher);
                 dispatch();
             } else dispatch();
         } catch (...) {
-            if (attempted) {
+            if (!attempted) selected_valid = previous_selection;
+            else {
                 broken = true;
                 guard->recover_or_fail_stop();
                 session.health = SerialSessionHealth::poisoned;
@@ -533,24 +649,13 @@ std::uint32_t HipServingGreedyBackend::execute_greedy(std::uint32_t token, std::
     if (impl_->epoch == std::numeric_limits<std::uint64_t>::max())
         throw std::overflow_error("serving greedy output epoch exhausted");
     std::uint32_t result = 0;
-    if (impl_->screened_head && impl_->screened_head->usable()) {
+    if (impl_->screened_head) {
         impl_->run(token, position, true, [&] {
-            const auto hw = static_cast<unsigned>(impl_->model.hidden_size);
-            const unsigned grid = (hw + 255U) / 256U;
-            hipLaunchKernelGGL(screened_bf16_to_fp32_kernel, dim3(grid), dim3(256), 0, impl_->scope.stream,
-                reinterpret_cast<const std::uint16_t*>(impl_->screened_hidden.address),
-                impl_->screened_fp32, hw);
-            const auto rc = impl_->screened_head->enqueue(
-                impl_->screened_fp32, impl_->screened_reply_device, impl_->scope.stream);
-            if (rc != hipSuccess)
-                throw std::runtime_error(std::string("screened head enqueue: ") + hipGetErrorString(rc));
-            serving_check(hipStreamSynchronize(impl_->scope.stream), "complete screened head");
-            serving_require(!impl_->screened_reply_host->status,
-                impl_->screened_head->tiered() ? "tiered head found non-finite logits"
-                                               : "screened head found non-finite logits");
-            result = impl_->screened_reply_host->token;
+            result = impl_->screened_head->select();
             ++impl_->epoch;
         });
+    } else if (single_drain_greedy()) {
+        impl_->run(token, position, false, [] {}, &result);
     } else {
         impl_->run(token, position, false, [&] {
             result = impl_->output->select(impl_->logits, static_cast<std::uint32_t>(vocabulary), position, ++impl_->epoch);

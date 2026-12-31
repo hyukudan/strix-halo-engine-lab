@@ -42,6 +42,10 @@ int main() {
         {12U, 7U, 2048U, 512U, 32U, 12U, true, false, 8U},
         {12U, 12U, 2048U, 512U, 32U, 12U, true, false, 48U},
         {8U, 8U, 2048U, 512U, 32U, 16U, true, false, 128U},
+        // Odd chunk counts exercise a final single gate chunk and pairs spanning down slots.
+        {8U, 8U, 1280U, 768U, 12U, 3U, false},
+        {20U, 20U, 1280U, 768U, 12U, 3U, true},
+        {13U, 13U, 1280U, 768U, 12U, 3U, false},
     };
     int failures = 0;
     std::uint64_t seed = 0x5741564552535052ULL;

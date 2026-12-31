@@ -30,7 +30,8 @@ template<class Verify, class Restore, class Draft>
 [[nodiscard]] NanoCopyRound nano_uncoupled_copy_round(
     lookup::UncoupledCopy& copy, std::uint32_t pending, std::uint32_t& pos,
     std::uint32_t context_end, std::uint32_t remaining, std::span<const std::uint32_t> stops,
-    Verify&& verify, Restore&& restore_gdp_snap, Draft&& draft) {
+    Verify&& verify, Restore&& restore_gdp_snap, Draft&& draft,
+    const lookup::CopyViews* views = nullptr) {
     constexpr auto rows = nano_copy_verify_rows;
     const auto stopped = [&](std::uint32_t id) {
         return std::find(stops.begin(), stops.end(), id) != stops.end();
@@ -39,7 +40,7 @@ template<class Verify, class Restore, class Draft>
         return {true, 0, 0, 0, std::nullopt};
 
     const auto room = std::min({rows - 1, context_end - pos - 1, remaining});
-    const auto hit = copy.propose(pending, room, stops);
+    const auto hit = copy.propose(pending, room, stops, views);
     if (!hit.skip_drafter) {
         draft(room);
         return {};

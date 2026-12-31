@@ -1310,8 +1310,8 @@ int main(int argc, char **argv) try {
             });
             fast_model.set_bf16_exchange(
                 [&](std::span<const unsigned> r_ids, const std::uint16_t *tx_bf16,
-                    std::uint16_t *rx_bf16, std::size_t n_elems) {
-                    if (plink) plink->exchange_bf16_raw(r_ids, tx_bf16, rx_bf16, n_elems);
+                    std::uint16_t *rx_bf16, std::size_t n_elems, const unsigned* route_tag) {
+                    if (plink) plink->exchange_bf16_raw(r_ids, tx_bf16, rx_bf16, n_elems, route_tag);
                 });
             std::cerr << "TP2+EP2 fast rank " << rank << " of 2 over " << opened.host->name();
             if (opened.direct)

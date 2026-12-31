@@ -284,6 +284,7 @@ HipHyperMixLauncherConfig with_ext(HipHyperMixLauncherConfig hyper, const HipLau
     return hyper;
 }
 HipMoeExpertsLauncherConfig with_ext(HipMoeExpertsLauncherConfig experts, const HipLauncherCatalogConfig& catalog) {
+    experts.uniform_q51 = catalog.uniform_q51;
     experts.expansion = catalog.moe_expansion;
     experts.top_k = checked_u32(moe::execution_top_k(experts.expansion, experts.top_k, experts.expert_count),
                                 "executed MoE top-k");
@@ -402,6 +403,10 @@ void validate_numerical_catalog_config(const ModelContract& model, const HipLaun
         throw std::invalid_argument("MoE expansion needs eager BF16 target rows and reference routed arithmetic");
     if (numerical_profile_name(config.numerical_profile).empty())
         throw std::invalid_argument("HIP catalog numerical profile is invalid");
+    if (config.uniform_q51.layers && (!config.uniform_q51.content.valid() ||
+        config.uniform_q51.layers != model.hidden_layers || model.is_qwen38_flash_next() ||
+        !config.a8_down_q51 || config.a8_down_q80))
+        throw std::invalid_argument("invalid uniform Q5_1 A8 down binding");
     if (config.a8_down_q51 != numerical_profile_q51_a8_down(config.numerical_profile) ||
         config.a8_down_q80 != numerical_profile_q80_a8_down(config.numerical_profile))
         throw std::invalid_argument("HIP catalog A8 down recipe differs from typed numerical profile");

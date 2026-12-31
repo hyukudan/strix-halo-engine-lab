@@ -86,6 +86,12 @@ struct B17LaneReader {
         std::uint8_t scale;
         std::uint32_t w0, w1, w2, w3;
     };
+    struct RawBlock {
+        const std::uint8_t *blk;
+        std::uint32_t a0, a1, a2, a3, a4;
+        unsigned mis;
+        bool safe;
+    };
 
     const std::uint8_t *row;
     unsigned count;
@@ -95,11 +101,81 @@ struct B17LaneReader {
     Block pending{};
 #endif
 
+    static STRIX_B17_INLINE B17LaneReader expert_row(
+        const std::uint8_t *base, unsigned eid, unsigned r, unsigned rows,
+        unsigned blocks, unsigned experts) {
+        const std::size_t idx = std::size_t(eid) * rows + r;
+        const bool following = experts ? idx + 1U < std::size_t(experts) * rows : r + 1U < rows;
+        return {base + idx * blocks * 17U, blocks, following,
+                (reinterpret_cast<std::uintptr_t>(base) & 3U) == 0U};
+    }
+
     STRIX_B17_INLINE Block read(unsigned b) const {
         Block v;
         // An unaligned allocation cannot supply bytes before its first block.
         const bool safe = (aligned_origin || b != 0U) && (following_row || b + 1U < count);
         load_b17_e8m0_u32x4(row + std::size_t(b) * 17U, safe, v.scale, v.w0, v.w1, v.w2, v.w3);
+        return v;
+    }
+
+    STRIX_B17_INLINE RawBlock read_raw(unsigned b) const {
+        RawBlock r{};
+        r.blk = row + std::size_t(b) * 17U;
+        r.safe = (aligned_origin || b != 0U) && (following_row || b + 1U < count);
+#if defined(__CUDACC__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+        if (r.safe) {
+            r.mis = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(r.blk) & 3U);
+            const auto *ap = reinterpret_cast<const std::uint32_t *>(r.blk - r.mis);
+            r.a0 = __ldg(ap + 0);
+            r.a1 = __ldg(ap + 1);
+            r.a2 = __ldg(ap + 2);
+            r.a3 = __ldg(ap + 3);
+            r.a4 = __ldg(ap + 4);
+            return r;
+        }
+#endif
+        return r;
+    }
+
+    static STRIX_B17_INLINE Block decode_raw(const RawBlock &r) {
+        Block v{};
+#if defined(__CUDACC__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+        if (r.safe) {
+            v.scale = static_cast<std::uint8_t>(r.a0 >> (r.mis << 3U));
+#if defined(__CUDACC__)
+            const unsigned sh = (r.mis + 1U) << 3U;
+            v.w0 = __funnelshift_rc(r.a0, r.a1, sh);
+            v.w1 = __funnelshift_rc(r.a1, r.a2, sh);
+            v.w2 = __funnelshift_rc(r.a2, r.a3, sh);
+            v.w3 = __funnelshift_rc(r.a3, r.a4, sh);
+#elif defined(__gfx1151__) && defined(STRIX_MOE_B17_PERMUTE) && STRIX_MOE_B17_PERMUTE
+            const unsigned sel = 0x04030201U + r.mis * 0x01010101U;
+            v.w0 = __builtin_amdgcn_perm(r.a1, r.a0, sel);
+            v.w1 = __builtin_amdgcn_perm(r.a2, r.a1, sel);
+            v.w2 = __builtin_amdgcn_perm(r.a3, r.a2, sel);
+            v.w3 = __builtin_amdgcn_perm(r.a4, r.a3, sel);
+#else
+            if (r.mis == 3U) {
+                v.w0 = r.a1;
+                v.w1 = r.a2;
+                v.w2 = r.a3;
+                v.w3 = r.a4;
+            } else {
+                const unsigned sh = r.mis + 1U;
+                v.w0 = __builtin_amdgcn_alignbyte(r.a1, r.a0, sh);
+                v.w1 = __builtin_amdgcn_alignbyte(r.a2, r.a1, sh);
+                v.w2 = __builtin_amdgcn_alignbyte(r.a3, r.a2, sh);
+                v.w3 = __builtin_amdgcn_alignbyte(r.a4, r.a3, sh);
+            }
+#endif
+            return v;
+        }
+#endif
+        load_b17_e8m0_u32x4(r.blk, false, v.scale, v.w0, v.w1, v.w2, v.w3);
         return v;
     }
 

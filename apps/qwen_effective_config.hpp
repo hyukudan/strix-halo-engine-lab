@@ -260,7 +260,7 @@ inline Environment requested_prefill_environment(Get get, moe::Expansion expansi
         if (const char* value = get(name)) env.emplace(name, value);
     for (const char* name : {"STRIX_TURBO_ONFLY_GROUPS", "STRIX_TURBO_ONFLY_KEEP_LAYERS", "STRIX_TURBO_ONFLY_SCALE",
             "STRIX_IU4_ROW_REDUCTION", "STRIX_IU4_R8_SINGLE_DECODE",
-            "STRIX_QWEN_DECODE_IU4_PACK", "STRIX_IU4R_A8", "STRIX_IU4R_A8_EXPERTS"})
+            "STRIX_QWEN_DECODE_IU4_PACK", "STRIX_IU4R_A8", "STRIX_IU4R_A8_EXPERTS", "STRIX_QWEN_DECODE_Q4_TAP_DIR"})
         if (const char* value = get(name)) env.emplace(name, value);
     for (const char* name : {"STRIX_BITCALC_LOGITS_OUT", "STRIX_BITCALC_FORCE_TOKENS"})
         if (get(name)) env.emplace(name, "1");

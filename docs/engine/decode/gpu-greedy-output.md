@@ -13,9 +13,17 @@ The reply contains execution identity, input position, epoch, token and status.
 The consumer rejects stale metadata or nonfinite values before returning a token.
 The owner retains the source arena, checks its allocation generation and view,
 and drains its original device before freeing any pool resources, including on
-partial submission failure. The source producer must already be completed.
+partial submission failure. By default the source producer must already be completed.
 
-The application uses the existing deferred completion where selected, or waits
+`STRIX_SINGLE_DRAIN_GREEDY=1` (default `0`, read once) opts into an experimental
+EXACT schedule for deferred CLI, serving and serial MTP target scalar GPU
+selection. The producer queues any deferred status readback into eight extra
+pinned bytes per owner and records an event. The reduction stream waits on
+that event, then completes the reply with one host wait. Status and reply
+validation precede commit and publication. Screened heads, sampling and host
+selection retain their existing schedules. Device identity and timing are pending.
+
+By default the application uses the existing deferred completion where selected, or waits
 for the eager producer. Output selection occurs after that producer's state
 commit. If selection fails, the consumed position is not rolled back: the session
 and arithmetic lineage are poisoned and no generated result is returned. The

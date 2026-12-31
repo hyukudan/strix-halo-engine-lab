@@ -655,6 +655,8 @@ struct Engine::Impl {
     // embed_rows' pinned token staging (async H2D on the null stream); tok_free guards its rewrite like tab_free.
     std::uint32_t* tok_h = nullptr;
     hipEvent_t tok_free = nullptr;
+    bool step_event = ::strix::envcfg::strict_flag("STRIX_MM_STEP_EVENT", false);
+    hipEvent_t warm_done = nullptr;
     std::uint32_t* ticket = nullptr;
     msa::RopeRow* step_rope = nullptr;  // per step: the rows' RoPE rows and positions (contiguous)
     std::uint64_t* step_pos = nullptr;
@@ -901,7 +903,7 @@ struct Engine::Impl {
             for (hipEvent_t ev : *events)
                 if (ev != nullptr) (void)hipEventDestroy(ev);
         if (routes_ready != nullptr) (void)hipEventDestroy(routes_ready);
-        for (hipEvent_t ev : {tab_free, tok_free}) if (ev != nullptr) (void)hipEventDestroy(ev);
+        for (hipEvent_t ev : {tab_free, tok_free, warm_done}) if (ev != nullptr) (void)hipEventDestroy(ev);
         if (idx_side != nullptr) (void)hipStreamDestroy(idx_side);
         if (route_stream != nullptr) (void)hipStreamDestroy(route_stream);
         if (xb_warm_stream != nullptr) (void)hipStreamDestroy(xb_warm_stream);  // decode: warm side stream and its sink

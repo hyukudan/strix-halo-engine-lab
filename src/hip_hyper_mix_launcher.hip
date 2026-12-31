@@ -2286,7 +2286,7 @@ struct InjectNormRows {
 constexpr std::uint32_t kInjectNormHidden = kHcHidden, kInjectNormStreams = kHcStreams;
 // Without the combine, block (stream, row) does one stream (the normalisation kernel's grid). Hidden: the HC
 // geometry's width (the window folds use the fixed kInjectNormHidden image; the one-row pair any Fast geometry).
-template <typename Storage, bool Combine, std::uint32_t Hidden = kInjectNormHidden>
+template <typename Storage, bool Combine, std::uint32_t Hidden, bool Ahead>
 __global__ __launch_bounds__(kThreads * kInjectNormStreams) void rows_inject_hyper_norm_kernel(HyperRows rows, InjectNormRows in,
     const void* norm, std::uint32_t norm_type, std::uint32_t hidden_size, float epsilon) {
     constexpr std::uint32_t hidden = Hidden;
@@ -2312,13 +2312,40 @@ __global__ __launch_bounds__(kThreads * kInjectNormStreams) void rows_inject_hyp
         __syncthreads();
     }
     float sum = 0.0F;
-    for (std::uint32_t feature = lane; feature < hidden; feature += kThreads) {
-        const float h = Combine ? combined[Combine ? feature : 0U] : load_activation(static_cast<const Storage*>(in.hidden[row]), feature);
-        Storage stored;
-        store_activation(&stored, qpf2k_fmac(load_activation(hyper, base + feature), gate, h));
-        streams[base + feature] = stored;
-        const float value = load_activation(&stored, 0U);
-        sum = qpf2k_fmac(sum, value, value);
+    HyperNormAhead<Storage> leaves;
+    if constexpr (Ahead) {
+        // Stage independent operands before the serial sum. Reuse the rounded
+        // stream values across the reduction, never the unrounded inject FMA.
+        leaves.load(hyper, base, norm, norm_type, stream * hidden, hidden, lane);
+        float inputs[kHyperNormAhead];
+#pragma unroll
+        for (std::uint32_t k = 0; k < kHyperNormAhead; ++k) {
+            const auto feature = HyperNormGeometry::feature(lane, k);
+            if (feature < hidden) {
+                if constexpr (Combine) inputs[k] = combined[feature];
+                else inputs[k] = load_activation(static_cast<const Storage*>(in.hidden[row]), feature);
+            }
+        }
+#pragma unroll
+        for (std::uint32_t k = 0; k < kHyperNormAhead; ++k) {
+            const auto feature = HyperNormGeometry::feature(lane, k);
+            if (feature < hidden) {
+                Storage stored;
+                store_activation(&stored, qpf2k_fmac(leaves.value[k], gate, inputs[k]));
+                streams[base + feature] = stored;
+                leaves.value[k] = load_activation(&stored, 0U);
+            }
+        }
+        sum = leaves.sum(hidden, lane);
+    } else {
+        for (std::uint32_t feature = lane; feature < hidden; feature += kThreads) {
+            const float h = Combine ? combined[Combine ? feature : 0U] : load_activation(static_cast<const Storage*>(in.hidden[row]), feature);
+            Storage stored;
+            store_activation(&stored, qpf2k_fmac(load_activation(hyper, base + feature), gate, h));
+            streams[base + feature] = stored;
+            const float value = load_activation(&stored, 0U);
+            sum = qpf2k_fmac(sum, value, value);
+        }
     }
     reduction[slot][lane] = sum;
     __syncthreads();
@@ -2328,11 +2355,35 @@ __global__ __launch_bounds__(kThreads * kInjectNormStreams) void rows_inject_hyp
     }
     if (lane == 0) inverse[slot] = rsqrtf(reduction[slot][0] / static_cast<float>(hidden_size) + epsilon);
     __syncthreads();
-    for (std::uint32_t feature = lane; feature < hidden; feature += kThreads) {
-        const float value = load_activation(streams, base + feature);
-        normalized[base + feature] = qpf2k_mul(qpf2k_scale<Storage>(inverse[slot], value),
-            load_norm_weight(norm, norm_type, stream * hidden + feature));
+    if constexpr (Ahead) {
+#pragma unroll
+        for (std::uint32_t k = 0; k < kHyperNormAhead; ++k) {
+            const auto feature = HyperNormGeometry::feature(lane, k);
+            if (feature < hidden)
+                normalized[base + feature] = qpf2k_mul(qpf2k_scale<Storage>(inverse[slot], leaves.value[k]), leaves.weight[k]);
+        }
+    } else {
+        for (std::uint32_t feature = lane; feature < hidden; feature += kThreads) {
+            const float value = load_activation(streams, base + feature);
+            normalized[base + feature] = qpf2k_mul(qpf2k_scale<Storage>(inverse[slot], value),
+                load_norm_weight(norm, norm_type, stream * hidden + feature));
+        }
     }
+}
+
+template <typename Storage, bool Combine, std::uint32_t Hidden = kInjectNormHidden>
+void launch_inject_hyper_norm(dim3 grid, dim3 block, const HyperRows& rows, const InjectNormRows& in,
+    const void* norm, std::uint32_t norm_type, std::uint32_t hidden_size, float epsilon) {
+    // Separate images keep the incumbent free of the staged operands' register cost.
+    static const bool ahead = strix::envcfg::flag("STRIX_HC_INJECT_NORM_AHEAD", false);
+    const auto launch = [&]<bool Ahead>() {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_inject_hyper_norm_kernel<Storage, Combine, Hidden, Ahead>),
+            grid, block, 0, hip_execution_stream(), rows, in, norm, norm_type, hidden_size, epsilon);
+    };
+    if constexpr (HyperNormGeometry::admits(Hidden)) {
+        if (ahead) return launch.template operator()<true>();
+    }
+    launch.template operator()<false>();
 }
 
 template <class Rows> constexpr unsigned hyper_staged_rows =
@@ -6470,12 +6521,12 @@ bool hyper_mix_known_window_rows_launch_folded(const ElementwiseRowsViews* combi
     const auto& p = prepared.first;
     const auto launch = [&]<typename Storage>() {
         if (combine)
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_inject_hyper_norm_kernel<Storage, true>), dim3(count), dim3(kThreads * kInjectNormStreams), 0,
-                hip_execution_stream(), used, in, reinterpret_cast<const void*>(p.norm_runtime->address), p.norm_manifest->ggml_type,
+            launch_inject_hyper_norm<Storage, true>(dim3(count), dim3(kThreads * kInjectNormStreams),
+                used, in, reinterpret_cast<const void*>(p.norm_runtime->address), p.norm_manifest->ggml_type,
                 config.hidden_size, config.rms_epsilon);
         else
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_inject_hyper_norm_kernel<Storage, false>), dim3(kInjectNormStreams, count), dim3(kThreads), 0,
-                hip_execution_stream(), used, in, reinterpret_cast<const void*>(p.norm_runtime->address), p.norm_manifest->ggml_type,
+            launch_inject_hyper_norm<Storage, false>(dim3(kInjectNormStreams, count), dim3(kThreads),
+                used, in, reinterpret_cast<const void*>(p.norm_runtime->address), p.norm_manifest->ggml_type,
                 config.hidden_size, config.rms_epsilon);
         check_hip(hipGetLastError(), "known-window folded inject + HC normalisation launch");
     };
@@ -6542,8 +6593,8 @@ bool launch_inject_hyper_mix_c1(const ExecutionDispatchContext& inject_context, 
     in.gates[0] = inject.weights;
     const auto launch = [&]<typename Storage>() {
         ::strix::core::hc::with_geometry(HcFastGeometries{}, config.hidden_size, config.hc_count, config.lowrank, [&]<class G>() {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_inject_hyper_norm_kernel<Storage, false, G::hidden>),
-                dim3(kInjectNormStreams, 1U), dim3(kThreads), 0, hip_execution_stream(), rows, in,
+            launch_inject_hyper_norm<Storage, false, G::hidden>(dim3(kInjectNormStreams, 1U), dim3(kThreads),
+                rows, in,
                 reinterpret_cast<const void*>(prepared.norm_runtime->address), prepared.norm_manifest->ggml_type,
                 config.hidden_size, config.rms_epsilon);
         });

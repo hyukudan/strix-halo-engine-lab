@@ -345,10 +345,33 @@ one activation pack and one GEMM followed by six strided copies. The image
 and contiguous output scratch cost extra memory. Ineligible calls retain
 the existing dispatch. The switch defaults off and has no device qualification.
 
+`STRIX_NANO_ROUTE_DEDUP128=1` combines HIP wave32 routing and two-word
+slot masks for single-rank Nano target batches of 5–8 rows with at most
+512 experts and 128 slots. Expert order follows first occurrence.
+
+`STRIX_NANO_GDP_QK_GATES=1` combines HIP wave32 Q/K normalization and
+gate preparation for 2–8 rows when the separate Q/K pass is active.
+Convolution completes first. Both experiments target bitwise identity
+and await device qualification. Each defaults to `0` (separate launches).
+
 `STRIX_NANO_B17_FULLHIT16=1` opts into packed HIP Q8_1 B17 projections for
 16-token decode when an expert occurs exactly once per token. Other experts
 retain the mask path. Default off pending device identity and timing checks.
 Set to `0` and restart to restore the incumbent.
+
+`STRIX_MOE_B17_UP_READAHEAD=1` lets the shared B17 Q8_1 dedup128 W1 kernel
+load the next expert's block before the current FP32 reduction and store.
+Applies to rows of at most 32 blocks. Combines with eligible W1 transpose.
+The reduction order is unchanged. Default off pending device identity and timing
+checks. Set to `0` and restart to restore the incumbent schedule.
+
+`STRIX_MOE_B17_W1_TRANSPOSE=1` opts into the transposed B17 W1 epilogue in
+`src/moe_core/moe_q8_1.cuh` (bit-exact FP32 reduction order, one lane per
+row-slot). Single-hit tiles write directly without workgroup barriers.
+Dedup128 uses the direct path for latent widths above 1024. The transpose
+is disabled on 16-token batches when `STRIX_NANO_B17_FULLHIT16=1`.
+Default off pending gfx1151 spill/timing checks on ROCm core-10.2. Set to `0`
+and restart to restore the incumbent.
 
 Both experimental HIP prefill switches below default to off. Set to `0`
 and restart to restore the incumbent. Neither path is qualified for EXACT.
@@ -366,6 +389,10 @@ and restart to restore the incumbent. Neither path is qualified for EXACT.
   execution and extra scratch. Stderr reports FNV-1a hashes and the first
   differing byte (-1 for equality) in sorted Up and Down outputs. A Down
   difference isolates Down only when Up matches. Exclude these runs from timing.
+- `STRIX_NANO_MOE_DEDUP256_T16=1` opts single-slot HIP B17 batches of 9–16
+  rows into Q8_1 dedup256 when MoE Q8_1 is enabled. This experimental
+  arithmetic differs from grouped regw. Unset or set to `0` before startup
+  to restore grouped dispatch. Device qualification is pending.
 - `STRIX_NANO_MOE_REGW=1` selects register-weight B17 up and down ahead
   of VAR16 on single-rank gfx1151 wave32 prefill with both widths divisible
   by 256 and at most 65535 routed slots. Other layouts keep their dispatch.
@@ -382,6 +409,13 @@ identity and timing checks. Set to `0` and restart to restore prior selection.
 decode projections with six-word masks (257–384 routed slots). Four- and
 ten-word masks are unchanged. The default stays at eight hits pending
 register, spill, identity and timing checks. Set to `0` and restart to restore it.
+
+`STRIX_NANO_SCREEN_HEAD_ROT_BATCH=1` opts into statistical rotated screening
+for full-width solo Nano TURBO IU4 greedy decode with 2–8 concurrent slots
+and drafting disabled. Leave `STRIX_NANO_SCREEN_HEAD_ROT` unset for automatic
+admission. The batch shares post-scan launches and rescores candidates in
+vocabulary order. Unset the batch switch or set it to `0` and restart to
+restore the incumbent. Device timing and TURBO quality remain unqualified.
 
 `STRIX_NANO_ROUTE_COMBINE_FAST=1` selects experimental multiwave routing and
 register-resident RMSNorm combine for single-row Nano target execution on
@@ -428,8 +462,31 @@ into a separate policy (default off). It supersedes the n-gram and adaptive
 depth settings outside profiling and speculative timing. Matches of 16 tokens
 allow up to 15 candidates, matches of 3–15 allow up to three. Hits run target
 verification only. The next miss repairs skipped drafter KV and drafts one token.
+Within COPY15, `STRIX_NANO_COPY_VIEWS=1` requires the matching `tekken.json`
+in the model directory (first shard directory for explicit shards). It probes
+four-token chains in the original, de-numbered and JSON-escaped prompt blocks
+for up to seven candidates before short matches. Long matches retain priority.
+Control IDs separate blocks. Set `STRIX_NANO_COPY_VIEWS=0` (default) to disable.
+Within COPY15, `STRIX_NANO_COPY15_GRAPH=1` captures target verification and
+argmax per row count unless `--no-graph` is set. `STRIX_NANO_COPY15_POOL=1`
+retains hidden buffers per sequence up to the peak number of outstanding gaps.
+Each slot grows to its largest committed width and is reused only after repair
+and the next verification fence. Both default off. Set either to `0` to disable it.
 Decode graphs default on (`--no-graph`), including eligible EP2 batches through
 eight rows (`STRIX_NANO_EP2_GRAPH_T8=0` restores the four-row limit).
+Nano single-sequence verification can prioritize split KV for 9–16 rows with
+`STRIX_NANO_VERIFY_SPLIT_KV=1` (experimental, default 0). Rows 9–15 already
+use split KV when available. At 16 rows this changes the reduction order.
+The master split KV switch and scratch requirements still apply.
+
+Nano HIP `STRIX_NANO_W1_ROW_PACK=1` (experimental, default `0`) enables a
+row-interleaved W1 copy for FP32-input B17 dedup128 launches on single-device
+gfx1151 wave32. Use `STRIX_NANO_MOE_Q8_1=0` and leave `STRIX_NANO_MOE_SOA`
+unset. Startup checks full 768 by 4096 experts and requires room for all
+target and drafter copies (17 bytes per block) plus 1 GiB free. Other
+launches retain the original weights. Set `0` to disable and restart.
+Device identity and performance remain unqualified.
+
 Split KV defaults on in fast and turbo (`STRIX_NANO_SPLIT_KV=0`). Exact mode
 forbids it because it changes reduction order. Single-request CUDA turbo enables
 fused GDP verification (`STRIX_NANO_GDP_FUSE_VERIFY=0`). The token-changing
@@ -809,6 +866,12 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_HY4_TP_VERIFY_SPLIT_HEAD` | hy4 (HIP TP2) | on (`1`) | Split TP2 greedy verify LM head with exact 8 B/row finite argmax join (`−3.1 ms` constant @ `R=1..8` TP2 loopback, `vocab=120,832`); both ranks must agree (`src/hy4/hip/hy4_hip_rows.hpp`). |
 | `STRIX_PAIR_SEAM_BF16` | shared pair (`pair::layers`) | off (`0`) | Shared exact BF16 layer-pipeline seam lever declaration (`include/strix/pair/layer_pipeline.hpp`). |
 | `STRIX_TIERSTREAM_*` | shared TierStream | TOML `[tierstream.policy]` | Runtime `TierPolicy` env overrides (`EVICT`, `SEED`, `LANDINGS_PER_LOOKAHEAD`, `LANDING_TTL`, `DISK_QUEUE`, `CLEAN_COPIES`, `BANK_KEEP`, `WB_DEFER`, `WB_STREAM`, `WINPF_ENABLE`, `WINPF_PRIOR`, `WINPF_PRIOR_LAYERS`, `WINPF_PRIOR_PMIN`); precedence `default < TOML < env < CLI` ([tierstream-residency.md](engine/memory/tierstream-residency.md#runtime-policy-tierstreampolicy)). |
+| `STRIX_QWEN_CLI_SCREENED_LM_HEAD` | qwen (HIP CLI) | off | Set to 1 to try screened Q8_0 greedy selection for eager FAST/TURBO AR, including serial continuation after known prompts. Requires BF16 hidden rows and Q8 prefetch. Sampling and full-logit observers retain full output. Check `cli_screened_lm_head` for admission. Pending device and quality gates. |
+| `STRIX_QWEN_CLI_SCREENED_Q6K_HEAD` | qwen (HIP CLI) | 0 | Experimental type 14 head for FAST/TURBO plain greedy with BF16 activations. Requires `STRIX_QWEN_CLI_SCREENED_LM_HEAD=1` and `STRIX_QWEN_CLI_SCREENED_LM_HEAD_BITS=6`. Pass 2 reads original Q6_K rows with the generic 256-thread tree, including all rows on overflow. Device parity and performance pending. |
+| `STRIX_QWEN_CLI_SCREENED_LM_HEAD_BITS` | qwen (HIP CLI) | 4 | Select `4` or experimental `6` for the screened CLI Q8_0 plane. Q6_K requires `6`. Other values are rejected when constructing the CLI screen. Serving and prefix windows keep their own settings. |
+| `STRIX_QWEN_CLI_SCREENED_LM_HEAD_STATS` | qwen (HIP CLI) | off | Set to 1 with the admitted screened CLI head for one stderr summary at teardown. Steps count completed selections. Fallbacks include capacity overflows and safety guards. Candidate min/avg/max include overflow counts and exclude guards (zeros if samples=0). Adds a state copy per step. Disable for timing. |
+| `STRIX_QWEN_PREFIX_SCREENED_LM_HEAD` | qwen (HIP windows) | off | Set to 1 for eligible FAST/TURBO greedy Q8 prefetch windows, including MTP verification. Independent of CLI AR. Pending device and quality gates. |
+| `STRIX_QWEN_SCREENED_LM_HEAD` | qwen (HIP serving) | on | Controls the FAST/TURBO serving screen. `STRIX_SCREENED_HEAD=0` disables non-tiered screening across all three routes. |
 | `STRIX_QRTX_SCREENED_HEAD`, `STRIX_QRTX_SCREENED_HEAD_BITS` | qwen (CUDA) | `0` (off), `8` (`2` / `4` / `8`) | Opt-in CUDA Qwen screened LM head and screening bit width (`src/cuda/models/qwen/qwen_prefill_driver.cu`); 8-bit fixes the 2/4-bit `-10%` regression but is ~wash vs `=0` (`+548.5 MiB` VRAM). |
 | `STRIX_SERVE_BURST_PREFIX` | shared serve cohort | on (`1`, strict flag) | Auto-enables `burst_prefix_rows` on lane-state-capable cohort backends (`src/serve/cohort_decode.cpp`); `0` disables. |
 | `STRIX_SERVE_DISK_ROOT_CACHE` | shared serve cohort | off (`0`, strict flag) | Opt-in disk persistence for `stable_prefix` root checkpoints (`src/serve/cohort_lane_store.cpp`). |
@@ -916,3 +979,11 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_MOE_ROUTES_IN` | qwen-rtx (shared MoE route tap) | off | FAST gate: replay recorded ids and weights call by call (layer, rows, top-k must match); [route tap](../include/strix/moe/route_file.hpp) |
 | `STRIX_MOE_ROUTE_NULL` | qwen-rtx (shared MoE route tap) | off | FAST gate null control `LAYER[:SEED]`: layer's selected weights move by one FP32 ulp; [route tap](../include/strix/moe/route_file.hpp) |
 | `STRIX_MOE_ROUTE_HIST` | shared MoE route tap | off | Calibration: per (layer, expert) routed rows, sum and sum of squares of the selected weights, written to FILE as `strix-route-hist/v1` JSON when the segment closes; never changes a route; [route tap](../include/strix/moe/route_file.hpp) |
+| `STRIX_HIP_W2_PAIR_DEDUP` | Nano (HIP) | off | Experimental routed pair-sparse W2. Pair equal expert IDs for 2–160 slots, sharing live packed words. Requires existing pair admission. Set 0 for independent slots. Device parity and speed pending. |
+| `STRIX_F422_DEVICE_ROUTE_TAG` | nemochonk-flash (HIP) | off | Compute FNV-1a route tag on device and publish checksum only to coherent staging |
+| `STRIX_NANO_DEVICE_WINNERS` | nemochonk-nano (HIP EP2) | off | Exchange packed `(score, id, error)` winners on device in split-vocab multislot decode |
+| `STRIX_MM_STEP_EVENT` | minimax (HIP) | off | Use stream completion event instead of device-wide fence on run-ahead xfer |
+| `STRIX_GLM_CHAIN_WINNER` | glm5 (HIP) | off | Chain single-row greedy winner into next embedding token buffer |
+| `STRIX_HY4_TRACE_MTP_READS` | hy4 (HIP) | off | Diagnostic counter for completed synchronous MTP feed reads |
+| `STRIX_FLASH_W2_PAIR_VERIFY34` | nemochonk-flash (HIP) | off | Experimental 3–4 row W2 pair verification; requires `STRIX_FLASH_W2_PAIR_SPARSE=1` (non-exact vs grouped kernel) |
+| `STRIX_GLM_MOE_TRIM_ROWS` | glm5 (HIP) | off | Trim non-pipe SG2 trellis launches to 5/6/7 rows; requires `STRIX_GLM_MOE_SG=2` or `STRIX_MOE_EXL3_SPLITK1=0` (default auto picks SG32) |

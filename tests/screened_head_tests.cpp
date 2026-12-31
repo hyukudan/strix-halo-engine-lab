@@ -498,6 +498,64 @@ void pass1_schedule_tests() {
     std::printf("screened-head pass1 schedule: lanes 1..%u, tiles 1/2/4, one-wave grids, folded groups ok\n", plan::kMaxLanes);
 }
 
+void bounded_sample_tests() {
+    namespace plan = strix::core::screened_head_plan;
+    constexpr unsigned rows = 257U;
+    const auto layout = plan::sample_layout(rows);
+    expect(layout.radix.ids_stride >= rows && layout.radix.y_stride >= rows &&
+           layout.upper >= layout.state + sizeof(plan::State) + sizeof(unsigned) &&
+           layout.bytes >= layout.upper + rows * sizeof(float), "sample scratch fits dense fallback");
+    expect(plan::mode({}) == plan::Mode::Argmax, "greedy mode");
+    const strix::TokenSamplerOptions options{.acceptance = strix::SampledAcceptance::coupled};
+    std::mt19937 rng(1701U);
+    for (unsigned trial = 0; trial < 64U; ++trial) {
+        std::vector<float> logits(rows), lower(rows);
+        std::vector<sh::LogitInterval> limits(rows);
+        float max_lo = -INFINITY, max_hi = -INFINITY;
+        for (unsigned i = 0; i < rows; ++i) {
+            const float v = trial == 0U ? 0.0F : i == 7U || i == 31U ? 4.0F :
+                -static_cast<float>(rng() % 1000U) / 32.0F;
+            const float e = trial < 2U ? 0.0F : static_cast<float>(rng() % 128U) / 64.0F;
+            lower[i] = strix::weight::scalar_float::bf16_round(v - e);
+            logits[i] = sh::softcap_g(v, kCap);
+            limits[i] = {sh::softcap_g(v - e, kCap), sh::softcap_g(v + e, kCap)};
+            max_lo = std::max(max_lo, limits[i].lower);
+            max_hi = std::max(max_hi, limits[i].upper);
+        }
+        for (unsigned k : {0U, 1U, 20U, rows, rows + 1U}) {
+            const strix::TokenSamplingPolicy policy{
+                .temperature = trial % 3U ? 0.7F : 0.05F, .top_k = k,
+                .top_p = !k || trial % 2U ? 0.95F : 1.0F, .min_p = trial % 5U ? 0.0F : 0.1F,
+                .seed = 42U, .identity = strix::SamplingPolicyIdentity::keyed_race_v3};
+            expect(plan::mode(policy) == (policy.top_p < 1 ? plan::Mode::TopP : plan::Mode::TopK), "sample mode");
+            const bool ranked = k && k < rows;
+            const float kth = ranked ? std::bit_cast<float>(plan::sampled_lower_bits(plan::rescore_threshold(lower, k))) : 0;
+            const auto floor = plan::sample_floor(max_lo, max_hi, sh::softcap_g(kth, kCap),
+                                                  policy.temperature, strix::token_sampling_logit_cutoff(policy), ranked);
+            std::vector<unsigned> ids;
+            for (unsigned i = 0; i < rows; ++i)
+                if (floor.keeps(limits[i].upper)) ids.push_back(i);
+            expect(ids == sh::sampled_candidates(limits, policy, trial), "radix support matches host", trial, k);
+            const unsigned capacity = trial == 2U ? 1U : 64U;
+            const auto outcome = plan::outcome({0, 0, static_cast<unsigned>(ids.size()), 0}, rows, capacity);
+            if (!trial || trial == 2U) expect(outcome.fallback, "flat or forced overflow", trial, k);
+            if (outcome.fallback) {
+                ids.clear();
+                for (unsigned i = 0; i < rows; ++i) ids.push_back(i);
+            } else {
+                std::reverse(ids.begin(), ids.end());  // wave compaction order is unspecified
+            }
+            std::vector<float> scores;
+            for (unsigned id : ids) scores.push_back(logits[id]);
+            strix::TokenSampler full(policy, options), sampled(policy, options);
+            const auto reference = full.decide(logits, trial, nullptr);
+            const auto result = sampled.decide_keyed_candidates(scores, ids, trial, nullptr);
+            expect(result.token == reference.token, "bounded draw equals dense", trial, k);
+            if (k == 1U) expect(result.token == (trial ? 7U : 0U), "k=1 first argmax", trial);
+        }
+    }
+}
+
 void sampled_head_tests() {
     constexpr unsigned width = 64U, rows = 128U;
     std::vector<float> x(width, 0.0F), logits(rows);
@@ -716,6 +774,7 @@ int main() {
     static_assert(packed_head_screen_capacity(0U, 1U) == 0U);
     shared_memory_grants_tests();
     test_packed_candidates();
+    bounded_sample_tests();
     sampled_head_tests();
     unimodal_hinge_tests();
     builder_tests();

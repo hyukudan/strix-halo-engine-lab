@@ -721,8 +721,9 @@ __device__ __forceinline__ bool map_slot(const Dispatch* dp, unsigned y, unsigne
 // Engine-resolved default on; raw-library unset off. Only Depth-4 narrow K3 launches enable this reader.
 template <int Depth>
 __device__ __forceinline__ bool single_stream_for(const Args& a, const Dispatch* dp, unsigned slot) {
+    // The host sets single_stream only after checking the requested mode against a.rows.
     return Depth == 4 && a.single_stream && route::moe_single_slot(dp->rows, dp->count, dp->single_count,
-                                                        slot == kSharedSlot, dp->nrows[slot]);
+                                                        slot == kSharedSlot, dp->nrows[slot], 2U);
 }
 
 // K3 singleton stream: each wave coalesces a complete 96-byte tile with one dword/lane, then shuffles the two
@@ -1325,11 +1326,12 @@ int moe_wide() {
 }
 bool wide_for(unsigned rows) { return route::wide_for(rows, moe_wide()); }
 // Default 1 via mm_defaults (STRIX_MM_BASELINE=1 or =0 switches it off). Read on every call for in-process A/B.
-bool moe_single() {
+unsigned moe_single() {
     const char* value = ::strix::levers::raw("STRIX_MMX_MOE_SINGLE");
-    if (value == nullptr || std::string(value) == "0") return false;
-    if (std::string(value) == "1") return true;
-    throw std::invalid_argument("STRIX_MMX_MOE_SINGLE must be 0 or 1");
+    if (value == nullptr || std::string(value) == "0") return 0U;
+    if (std::string(value) == "1") return 1U;
+    if (std::string(value) == "2") return 2U;
+    throw std::invalid_argument("STRIX_MMX_MOE_SINGLE must be 0, 1 or 2");
 }
 template <int MaxR, int Depth, int W, int DepthBig, bool SkipShared, bool Wide, bool Single = false>
 void launch_experts4_grid(const Args& input, hipStream_t stream, hipEvent_t* marks) {
@@ -1473,14 +1475,14 @@ void launch_experts4_grid(const Args& input, hipStream_t stream, hipEvent_t* mar
 
 template <int MaxR, int Depth, int W, int DepthBig, bool SkipShared = false>
 void launch_experts4w(const Args& a, hipStream_t stream, hipEvent_t* marks) {
-    [[maybe_unused]] const bool single = moe_single();  // validate even when this shape uses the unchanged reader
+    [[maybe_unused]] const unsigned single = moe_single();  // validate even when this shape uses the unchanged reader
     if constexpr (W == 4) {
         if (wide_for(a.rows)) {
             launch_experts4_grid<MaxR, Depth, W, DepthBig, SkipShared, true>(a, stream, marks);
             return;
         }
         if constexpr (MaxR == 8 && Depth == 4) {
-            if (single && a.rows == 8) {
+            if (route::moe_single_rows(a.rows, single)) {
                 launch_experts4_grid<MaxR, Depth, W, DepthBig, SkipShared, false, true>(a, stream, marks);
                 return;
             }

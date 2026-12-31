@@ -171,6 +171,28 @@ using Query = QueryFor<Config<>>;
 
 inline constexpr unsigned max_batch = 8;
 
+// Each lane owns a contiguous range of bitmap words, in vocabulary order.
+template<class C>
+struct OrderedLayout {
+    static constexpr unsigned words = (C::size + 31U) / 32U;
+    static constexpr unsigned span = (words + tile - 1U) / tile;
+    STRIX_ROT_HD static constexpr unsigned begin(unsigned lane) {
+        return lane * span < words ? lane * span : words;
+    }
+
+    STRIX_ROT_HD static unsigned emit(unsigned word, unsigned mask, unsigned *ids, unsigned pos) {
+        for (; mask; mask &= mask - 1U) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+            const unsigned bit = static_cast<unsigned>(__ffs(static_cast<int>(mask)) - 1);
+#else
+            const unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
+#endif
+            ids[pos++] = word * 32U + bit;
+        }
+        return pos;
+    }
+};
+
 // All accumulators consume the same tiled sign word before advancing.
 template<unsigned Bits, unsigned N, class C>
 STRIX_ROT_HD inline void prefix_upper(const unsigned *bits, unsigned r, float scale,

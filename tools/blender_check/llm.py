@@ -23,6 +23,9 @@ Pure Python stdlib only. No Blender or GPU required.
 from __future__ import annotations
 
 import json
+import os
+import sys
+import urllib.parse
 import re
 import time
 import urllib.error
@@ -384,11 +387,42 @@ def _scrub_indices(value: Any) -> Any:
     return value
 
 
+def checker_category(item: Dict[str, Any]) -> str:
+    code = str(item.get("code", ""))
+    if code in ("boundary_edges", "non_manifold_edges", "degenerate_tri"):
+        return "topology"
+    if code in ("inverted_shell", "winding_conflict", "normal_mismatch"):
+        return "normals"
+    if code in ("axis_up_mismatch", "axis_forward_mismatch", "scale_out_of_range"):
+        return "frame"
+    for prefix in ("contact", "uv", "morph", "outline", "landmark"):
+        if code.startswith(prefix):
+            return "landmarks" if prefix == "landmark" else prefix
+    return item.get("check") or code
+
+
 def _failure_severity(item: Dict[str, Any]) -> float:
-    for key in ("severity", "excess", "depth_mm", "error_px", "count"):
-        val = item.get(key)
-        if isinstance(val, (int, float)):
-            return float(val)
+    """Relative distance beyond the allowed interval, in units of one for zero limits."""
+    def number(x: Any) -> bool:
+        return type(x) in (float, int) and abs(x) <= sys.float_info.max
+
+    measured = item.get("measured", item.get("depth_mm", item.get("error_px")))
+    limit = item.get("limit", item.get("limit_mm", item.get("limit_px")))
+    if number(measured):
+        if isinstance(limit, list) and len(limit) == 2 and all(map(number, limit)):
+            bound = min(max(measured, limit[0]), limit[1])
+            return abs(measured - bound) / (abs(bound) or 1)
+        if number(limit):
+            delta = measured - limit
+            # Frame and silhouette checks emit minimums without a direction tag.
+            if item.get("direction") == "min" or item.get("code") in (
+                "inverted_shell", "silhouette_iou", "axis_up_mismatch", "axis_forward_mismatch", "axis_dot",
+            ):
+                delta = -delta
+            return max(0, delta) / (abs(limit) or 1)
+    for key in ("normalized_excess", "excess", "severity", "depth_mm", "error_px", "count"):
+        if number(item.get(key)):
+            return float(item[key])
     return 0.0
 
 
@@ -406,6 +440,9 @@ def format_feedback(
     sensitivity: Optional[Dict[str, Any]] = None,
     turns_left: int = 0,
     max_bytes: int = MAX_FEEDBACK_BYTES,
+    retained: Optional[float] = None,
+    edits: Optional[List[Dict[str, Any]]] = None,
+    rejection_codes: Sequence[str] = (),
 ) -> str:
     """Format compact feedback JSON strictly under ``max_bytes`` (default < 1.5 KB).
 
@@ -420,6 +457,12 @@ def format_feedback(
         scrubbed = [_scrub_indices(dict(f)) for f in failures if isinstance(f, dict)]
         scrubbed.sort(key=_failure_severity, reverse=True)
         why_clean = scrubbed[:3]
+        for failure in why_clean:
+            failure["check"] = checker_category(failure)
+            if failure["check"] == "contact" and failure.get("region"):
+                failure["pair"] = failure["region"]
+            if isinstance(failure.get("msg"), str):
+                failure["msg"] = failure["msg"][:96]
 
     sens_compact: Dict[str, str] = {}
     if isinstance(sensitivity, dict):
@@ -440,6 +483,7 @@ def format_feedback(
         for k, info in list(controls.items())[:12]:
             if isinstance(info, dict):
                 controls_compact[str(k)] = {
+                    "step": info.get("step"),
                     "now": round(float(info.get("now", 0.0)), 4),
                     "min": round(float(info.get("min", 0.0)), 4),
                     "max": round(float(info.get("max", 0.0)), 4),
@@ -450,9 +494,12 @@ def format_feedback(
         "decision": str(decision),
         "state": str(state_label)[:80],
         "why": why_clean,
+        "edits": _scrub_indices(edits or []),
+        "rejection_codes": list(rejection_codes),
         "score": {
-            "best": round(float(score_best), 4) if score_best is not None else None,
-            "candidate": round(float(score_candidate), 4) if score_candidate is not None else None,
+            "retained": score_best if retained is None else retained,
+            "best": float(score_best) if score_best is not None else None,
+            "candidate": float(score_candidate) if score_candidate is not None else None,
             "min_gain": round(float(min_gain), 4),
         },
         "terms": terms_compact,
@@ -466,7 +513,7 @@ def format_feedback(
         return encoded
 
     # Progressive trimming to guarantee < max_bytes
-    for key in ("controls", "why", "terms", "sensitivity"):
+    for key in ("controls", "why", "sensitivity", "terms", "edits", "rejection_codes"):
         while len(encoded.encode("utf-8")) >= max_bytes and isinstance(doc.get(key), dict) and doc[key]:
             last_k = next(reversed(doc[key]))
             doc[key].pop(last_k, None)
@@ -501,7 +548,7 @@ def build_stateless_prompt(
     attempts_slice = list(recent_attempts)[-3:]
     lines = [
         "You are a 3D mesh repair controller. Return EXACTLY ONE JSON operation.",
-        "Rules: terms are [best, candidate]; lower score is better; no free-form Python.",
+        "Rules: terms are [pre-edit best, candidate]; lower score is better; no free-form Python.",
         f"Controls: {json.dumps(list(controls))}",
         f"Goals: {json.dumps(list(goals))}",
         f"Step enum: {json.dumps(list(step_enum))}",
@@ -535,7 +582,7 @@ def _extract_json_object(text: str) -> Tuple[Optional[Dict[str, Any]], Optional[
         if isinstance(parsed, dict):
             return parsed, None
         return None, "Response JSON is not an object"
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         return None, f"Invalid JSON: {exc}"
 
 
@@ -555,6 +602,10 @@ class LLMDecision:
     ignored_tool_calls: List[Dict[str, Any]] = field(default_factory=list)
 
 
+class _OriginError(ValueError):
+    """Endpoint or credential configuration cannot be repaired by the model."""
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse HTTP 3xx redirects so Authorization headers cannot be forwarded."""
 
@@ -570,17 +621,48 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_NO_REDIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+MAX_RESPONSE_BYTES = 1024 * 1024
+
+
+def _origin(url: str) -> tuple:
+    parts = urllib.parse.urlsplit(url)
+    if (parts.scheme not in ("http", "https") or not parts.hostname
+            or parts.username is not None or parts.query or parts.fragment
+            or any(c in url for c in ("?", "#", chr(92))) or "%" in parts.netloc
+            or not parts.netloc.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in url)):
+        raise _OriginError("Invalid inference endpoint")
+    port = parts.port
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    if parts.netloc.lower() != host + (f":{port}" if port is not None else ""):
+        raise _OriginError("Ambiguous inference authority")
+    return parts.scheme, parts.hostname, port if port is not None else (443 if parts.scheme == "https" else 80)
+
+
+def _endpoint(base: str, resource: str) -> str:
+    _origin(base)
+    parts = urllib.parse.urlsplit(base)
+    url = parts.path.rstrip("/").removesuffix("/chat/completions")
+    while url.endswith("/v1"):
+        url = url[:-3]
+    return f"{parts.scheme}://{parts.netloc}{url}/v1/{resource}"
+
+
+def _read_response(resp: Any) -> Any:
+    data = resp.read(MAX_RESPONSE_BYTES + 1)
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise ValueError("Inference response too large")
+    return json.loads(data.decode("utf-8"))
 
 
 def probe_capabilities(base_url: str, timeout_s: float = 5.0) -> Dict[str, Any]:
     """Query ``GET /v1/capabilities`` on an inference server (best-effort)."""
-    url = base_url.rstrip("/") + "/v1/capabilities"
-    req = urllib.request.Request(url, method="GET")
     try:
+        req = urllib.request.Request(_endpoint(base_url, "capabilities"), method="GET")
         with _NO_REDIRECT_OPENER.open(req, timeout=timeout_s) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+            result = _read_response(resp)
+            return result if isinstance(result, dict) else {"error": "Invalid capabilities"}
+    except (ValueError, RecursionError, OSError) as exc:
         return {"error": str(exc)}
 
 
@@ -603,6 +685,8 @@ class LLMClient:
     effort_enum: Sequence[str] = DEFAULT_EFFORT_ENUM
     finish_reasons: Sequence[str] = DEFAULT_FINISH_REASONS
     max_edits: int = 8
+    approved_origin: Optional[str] = None
+    before_request: Optional[Callable[[], float]] = None
 
     def __post_init__(self) -> None:
         if self.mode not in TRANSPORTS:
@@ -649,40 +733,75 @@ class LLMClient:
         # json_text sends exactly one user string message with no tools/response_format.
         return payload
 
-    def _call_backend(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _call_backend(self, payload: Dict[str, Any], *, timeout: Optional[float] = None) -> Dict[str, Any]:
+        timeout = self.timeout_s if timeout is None else timeout
+        if self.before_request:
+            timeout = min(timeout, self.before_request())
         if self.transport_fn is not None:
             return self.transport_fn(payload)
         assert self.base_url is not None
-        url = self.base_url.rstrip("/") + "/v1/chat/completions"
+        url = _endpoint(self.base_url, "chat/completions")
         data = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self.api_key:
+            approved = self.approved_origin or os.environ.get("STRIX_BLENDER_API_KEY_ORIGIN")
+            if (not approved or _origin(approved) != _origin(url)
+                    or urllib.parse.urlsplit(approved).path not in ("", "/")):
+                raise _OriginError("Bearer token requires an exact approved origin")
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-        with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout_s) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
+            return _read_response(resp)
 
     def _parse_response(
         self,
         resp: Dict[str, Any],
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], str, Dict[str, int], List[Dict[str, Any]], bool]:
         """Parse one chat completion reply into ``(candidate_op, err, raw, tokens, ignored, truncated)``."""
-        usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
-        tokens = {
-            "prompt": int(usage.get("prompt_tokens", 0)),
-            "completion": int(usage.get("completion_tokens", 0)),
-            "total": int(usage.get("total_tokens", 0)),
-        }
+        tokens = {"prompt": 0, "completion": 0, "total": 0}
+
+        def malformed(path: str):
+            return None, {"code": "invalid_envelope", "path": path}, "", tokens, [], False
+
+        if not isinstance(resp, dict) or resp.get("error") is not None:
+            return malformed("$")
+        usage = resp.get("usage")
+        if usage is not None and not isinstance(usage, dict):
+            return malformed("$.usage")
+        for key in tokens:
+            count = (usage or {}).get(key + "_tokens")
+            if count is not None:
+                if type(count) is not int or not 0 <= count < 2**63:
+                    return malformed("$.usage." + key + "_tokens")
+                tokens[key] = count
         choices = resp.get("choices")
         if not isinstance(choices, list) or not choices:
             return None, {"code": "empty_choices", "path": "$.choices", "msg": "No choices in response"}, "", tokens, [], False
+        if len(choices) != 1:
+            return malformed("$.choices")
         choice = choices[0]
+        if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
+            return malformed("$.choices[0]")
         finish_reason = choice.get("finish_reason")
-        message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
-        content = message.get("content") or ""
-        tool_calls = message.get("tool_calls") or []
+        if finish_reason not in (None, "stop", "length", "tool_calls"):
+            return malformed("$.choices[0].finish_reason")
+        message = choice["message"]
+        if message.get("role", "assistant") != "assistant" or message.get("refusal"):
+            return malformed("$.message")
+        content = message.get("content")
+        tool_calls = message.get("tool_calls")
+        if content is not None and not isinstance(content, str):
+            return malformed("$.message.content")
+        if tool_calls is not None and (not isinstance(tool_calls, list)
+                                       or any(not isinstance(call, dict) for call in tool_calls)):
+            return malformed("$.message.tool_calls")
+        content = content or ""
         raw_reply = json.dumps(tool_calls) if (self.mode == "tools" and tool_calls) else str(content)
 
+        if finish_reason == "tool_calls" and not tool_calls:
+            return malformed("$.message.tool_calls")
+        if tool_calls and self.mode != "tools":
+            return malformed("$.message.tool_calls")
         if finish_reason == "length":
             return (
                 None,
@@ -718,6 +837,8 @@ class LLMClient:
                 args_obj = dict(raw_args)
             else:
                 return None, {"code": "bad_tool_args", "path": "$.tool_calls[0].arguments", "msg": "Arguments must be object or JSON string"}, raw_reply, tokens, ignored, False
+            if "op" in args_obj:
+                return None, {"code": "op_override", "path": "$.tool_calls[0].arguments.op"}, raw_reply, tokens, ignored, False
             candidate = {"op": fn["name"], **args_obj}
             return candidate, None, raw_reply, tokens, ignored, False
 
@@ -746,104 +867,37 @@ class LLMClient:
     def decide(self, prompt: str) -> LLMDecision:
         """Send one stateless turn, validate strictly, and allow at most 1 repair attempt."""
         t0 = time.perf_counter()
-        payload = self._build_payload(prompt)
-        resp = self._call_backend(payload)
-        cand, parse_err, raw, tokens, ignored, truncated = self._parse_response(resp)
-
-        if truncated:
-            return LLMDecision(
-                ok=False,
-                op=None,
-                error=parse_err,
-                mode=self.mode,
-                model=self.model,
-                raw_reply=raw,
-                tokens=tokens,
-                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                repaired=False,
-                ignored_tool_calls=ignored,
-            )
-
-        if parse_err is None and cand is not None:
-            valid, norm_op, val_err = self._validate(cand)
-            if valid:
-                return LLMDecision(
-                    ok=True,
-                    op=norm_op,
-                    error=None,
-                    mode=self.mode,
-                    model=self.model,
-                    raw_reply=raw,
-                    tokens=tokens,
-                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                    repaired=False,
-                    ignored_tool_calls=ignored,
-                )
-            first_err = val_err
-        else:
-            first_err = parse_err
-
-        # Exactly 1 repair attempt with ONLY error code, path, and allowed values.
-        repair_info = {
-            "code": (first_err or {}).get("code", "invalid"),
-            "path": (first_err or {}).get("path", "$"),
-            "allowed": (first_err or {}).get("allowed"),
-        }
-        repair_prompt = (
-            f"{prompt}\n\n"
-            f"Previous reply was rejected. Fix ONLY this error and return one valid operation:\n"
-            f"{json.dumps(repair_info, separators=(',', ':'))}"
-        )
-        r_payload = self._build_payload(repair_prompt)
-        r_resp = self._call_backend(r_payload)
-        r_cand, r_parse_err, r_raw, r_tokens, r_ignored, r_truncated = self._parse_response(r_resp)
-        total_tokens = {
-            k: tokens.get(k, 0) + r_tokens.get(k, 0)
-            for k in ("prompt", "completion", "total")
-        }
-
-        if r_truncated:
-            return LLMDecision(
-                ok=False,
-                op=None,
-                error=r_parse_err,
-                mode=self.mode,
-                model=self.model,
-                raw_reply=r_raw,
-                tokens=total_tokens,
-                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                repaired=True,
-                ignored_tool_calls=r_ignored,
-            )
-
-        if r_parse_err is None and r_cand is not None:
-            valid, norm_op, val_err = self._validate(r_cand)
-            if valid:
-                return LLMDecision(
-                    ok=True,
-                    op=norm_op,
-                    error=None,
-                    mode=self.mode,
-                    model=self.model,
-                    raw_reply=r_raw,
-                    tokens=total_tokens,
-                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-                    repaired=True,
-                    ignored_tool_calls=r_ignored,
-                )
-            final_err = val_err
-        else:
-            final_err = r_parse_err
-
+        deadline = time.monotonic() + self.timeout_s
+        total = {"prompt": 0, "completion": 0, "total": 0}
+        for repair in (False, True):
+            try:
+                payload = self._build_payload(prompt)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Inference deadline expired")
+                resp = self._call_backend(payload, timeout=remaining)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Inference deadline expired")
+                candidate, error, raw, tokens, ignored, truncated = self._parse_response(resp)
+                for key in total:
+                    total[key] += tokens[key]
+                if candidate is not None:
+                    _, candidate, error = self._validate(candidate)
+            except _OriginError as exc:
+                candidate, raw, ignored = None, "", []
+                error = {"code": "unapproved_origin", "path": "$", "msg": str(exc)}
+                break
+            except (ValueError, TypeError, RecursionError, OverflowError):
+                candidate, raw, ignored, truncated = None, "", [], False
+                error = {"code": "invalid_response", "path": "$"}
+            if error is None or repair or truncated:
+                break
+            info = {key: error.get(key) for key in ("code", "path", "allowed")}
+            prompt += ("\n\nPrevious reply was rejected. Fix ONLY this error and return one valid operation:\n"
+                       + json.dumps(info, separators=(",", ":")))
         return LLMDecision(
-            ok=False,
-            op=None,
-            error=final_err,
-            mode=self.mode,
-            model=self.model,
-            raw_reply=r_raw,
-            tokens=total_tokens,
-            latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-            repaired=True,
-            ignored_tool_calls=r_ignored,
+            ok=error is None and candidate is not None, op=candidate, error=error,
+            mode=self.mode, model=self.model, raw_reply=raw, tokens=total,
+            latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+            repaired=repair, ignored_tool_calls=ignored,
         )

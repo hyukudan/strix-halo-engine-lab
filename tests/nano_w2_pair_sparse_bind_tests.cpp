@@ -68,6 +68,52 @@ struct Runner {
     } pf;
 };
 
+void test_wide() {
+    constexpr Route ar{8, 1, true, false, false, false, false};
+    constexpr Route verify{8, 1, true, false, false, true, false};
+    constexpr Route copy{1, 1, true, false, false, true, false};
+    static_assert(nano::wide_target_rows(ar, false, false, 0, false, false, false) == 8);
+    static_assert(nano::wide_target_rows(verify, false, false, 1, true, false, true) == 16);
+    static_assert(nano::wide_target_rows(copy, false, false, 1, true, true, true) == 16);
+    static_assert(!nano::wide_target_rows(copy, false, false, 1, true, true, false));
+    static_assert(!nano::wide_target_rows(verify, true, false, 1, true, false, true));
+    static_assert(!nano::wide_target_rows(verify, false, true, 1, true, false, true));
+    static_assert(!nano::wide_target_rows(verify, false, false, 1, false, false, true));
+    static_assert(!nano::wide_target_rows(verify, false, false, 2, true, false, true));
+    for (unsigned c = 1; c <= 9; ++c) {
+        const bool admitted = nano::distinct_batch(true, true, c, c);
+        check(admitted == (c >= 2 && c <= 8));
+        check(!nano::distinct_batch(false, true, c, c));
+        check(!nano::distinct_batch(true, false, c, c));
+        check(!nano::distinct_batch(true, true, c, c - 1));
+        const Route batch{c, 1, admitted, false, false, false, false};
+        check(nano::wide_target_rows(batch, false, false, 0, false, false, true) == (admitted ? c : 0U));
+        for (unsigned active = 1; admitted && active <= c; ++active) {
+            check(nano::verify_shape(active, 10, 512, 768, false, c));
+            check(nano::routed_slots(active, active * 10, true, true));
+        }
+    }
+    auto invalid = ar;
+    invalid.concurrency = 9;
+    check(!nano::wide_target_rows(invalid, false, false, 0, false, false, true));
+    for (unsigned rows = 1; rows <= 17; ++rows) {
+        check(nano::verify_shape(rows, 10, 512, 768, true, 16) == (rows <= 16));
+        check(nano::routed_slots(rows, rows * 10, true, true) == (rows <= 16));
+        check(!nano::routed_slots(rows, rows * 10 - 1, true, true));
+    }
+    Buffer ids{160}, masks{640}, count{1}, act{160*4096}, slots{160*768};
+    struct {
+        unsigned cap;
+        Buffer *moe_ids, *d_uniq_eid, *d_uniq_mask, *d_uniq_count, *moe_act, *moe_slots;
+    } pf{16, &ids, &ids, &masks, &count, &act, &slots};
+    check(nano::wide_capacity(pf, 16));
+    for (auto* buf : {&ids, &masks, &count, &act, &slots}) {
+        --buf->n;
+        check(!nano::wide_capacity(pf, 16));
+        ++buf->n;
+    }
+}
+
 void test_mtp(bool requested) {
     using Mtp = nano::MtpReplacementRoute;
     constexpr Route base{1, 1, true, false, false, true, false};
@@ -245,6 +291,72 @@ struct FourRows {
     }
 };
 
+static void check_grouped(const std::uint8_t* planes, std::size_t count) {
+    namespace detail = moe::w2_pair_detail;
+    static_assert(!detail::admits_pairs(1) && detail::admits_pairs(2));
+    static_assert(detail::admits_pairs(160) && !detail::admits_pairs(161));
+    for (unsigned n : {0U, 1U, 2U, 3U, 40U, 64U, 80U, 128U, 160U}) {
+        for (unsigned distinct = 1; distinct <= 161; ++distinct) {
+            unsigned ids[160]{}, mates[160]{};
+            std::uint64_t masks[161][4]{};
+            for (unsigned j = 0; j < n; ++j) {
+                ids[j] = j % distinct;
+                masks[ids[j]][j / 64] |= 1ULL << (j % 64);
+                mates[j] = 999;
+            }
+            const unsigned words = n <= 64 ? 1U : n <= 128 ? 2U : 4U;
+            for (unsigned u = distinct; u; --u)
+                detail::emit_pair_mates(masks[u - 1], words, n, mates);
+            for (unsigned j = 0; j < n; ++j)
+                check(mates[j] == detail::pair_mate(ids, n, j));
+        }
+    }
+    for (unsigned distinct : {1U, 54U, 65U, 80U}) {
+        unsigned ids[80]{}, writes[80]{}, groups = 0;
+        for (unsigned j = 0; j < 80; ++j) ids[j] = j % distinct;
+        for (unsigned j = 0; j < 80; ++j) {
+            const unsigned mate = detail::pair_mate(ids, 80, j);
+            if (mate == j) continue;
+            ++groups;
+            ++writes[j];
+            if (mate == 80) continue;
+            check(mate > j && mate < 80 && ids[mate] == ids[j]);
+            ++writes[mate];
+        }
+        check(groups == (distinct == 1 ? 40 : distinct));
+        for (auto n : writes) check(n == 1);
+    }
+
+    // Compare every partial bit before the unchanged XOR tree. Include
+    // disjoint halves of the same byte, overlapping masks and empty blocks.
+    float ref[2][4][32]{}, got[2][4][32]{};
+    for (unsigned b = 0; b < nano::H/32; ++b) {
+        const unsigned masks[] = {b%3 ? 0x8000000fU : 0U, b%5 ? 0x400f0001U : 0U};
+        float x[2][32]{};
+        for (unsigned j = 0; j < 2; ++j)
+            for (unsigned t = 0; t < 32; ++t)
+                if (masks[j] & (1U << t)) x[j][t] = float(b+t+1)/(j ? -73.f : 19.f);
+        const auto idx = (nano::H/32+b)*nano::D;
+        const auto* row = planes + idx*16;
+        FourRows<false> dots[] = {{x[0]}, {x[1]}};
+        detail::PairDots<FourRows<false>> pair{dots[0], dots[1], masks[0], masks[1]};
+        detail::visit_four<false>(row, nano::D, masks[0] | masks[1], pair);
+        for (unsigned j = 0; j < 2; ++j) {
+            check(dots[j].visited == masks[j]);
+            if (!masks[j]) continue;
+            FourRows<false> single{x[j]};
+            detail::visit_four<false>(row, nano::D, masks[j], single);
+            for (unsigned i = 0; i < 4; ++i) {
+                const float scale = moe::e8m0_to_fp32(planes[count*16+idx+i]);
+                ref[j][i][b%32] += single.result(i)*scale;
+                got[j][i][b%32] += dots[j].result(i)*scale;
+                check(std::bit_cast<unsigned>(ref[j][i][b%32]) ==
+                      std::bit_cast<unsigned>(got[j][i][b%32]));
+            }
+        }
+    }
+}
+
 // Exercise the GGUF down orientation, including the final block of expert 1.
 static void check_routed(const std::vector<std::uint8_t>& raw) {
     constexpr auto blocks = nano::H / 32;
@@ -256,6 +368,7 @@ static void check_routed(const std::vector<std::uint8_t>& raw) {
         moe::w2_pair_detail::pack_block(raw.data(), planes.data(), count, blocks, nano::D, i);
 
     namespace detail = moe::w2_pair_detail;
+    check_grouped(planes.data(), count);
     check(detail::aligned_tile(planes.data(), planes.data()+count*16, nano::D));
     check(!detail::aligned_tile(planes.data()+1, planes.data(), nano::D));
     check(!detail::aligned_tile(planes.data(), planes.data()+1, nano::D));
@@ -317,8 +430,11 @@ static void check_routed(const std::vector<std::uint8_t>& raw) {
 
 int main(int argc, char** argv) {
     const bool mtp = argc > 1 && std::string_view(argv[1]) == "mtp";
-    fixture::test_mtp(mtp);
-    if (argc > 1 && !mtp) {
+    const bool wide = argc > 1 && std::string_view(argv[1]) == "wide";
+    fixture::test_wide();
+    check(nano::wide_requested() == wide);
+    fixture::test_mtp(argc == 1 || mtp);
+    if (argc > 1 && !mtp && !wide) {
         check(!nano::enabled());
         const auto empty = nano::pack_layer_w2_pair_sparse({});
         check(empty.codes.empty() && empty.exponents.empty());

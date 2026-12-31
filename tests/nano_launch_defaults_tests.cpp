@@ -8,6 +8,21 @@
 using namespace strix::nemochonk::nano_launch;
 
 static_assert([] {
+    for (unsigned t = 8; t <= 17; ++t) {
+        const unsigned slots = t * 16U;
+        if (hip_single_dedup256(t, 16, 256, true, t, slots, slots, 4 * slots) !=
+            (t >= 9 && t <= 16)) return false;
+    }
+    return hip_single_dedup256(9, 10, 512, true, 9, 90, 90, 360) &&
+           !hip_single_dedup256(9, 17, 512, true, 9, 640, 640, 6400) &&
+           !hip_single_dedup256(16, 16, 256, false, 16, 256, 256, 1024) &&
+           !hip_single_dedup256(16, 16, 256, true, 15, 256, 256, 1024) &&
+           !hip_single_dedup256(16, 16, 256, true, 16, 255, 256, 1024) &&
+           !hip_single_dedup256(16, 16, 256, true, 16, 256, 255, 1024) &&
+           !hip_single_dedup256(16, 16, 256, true, 16, 256, 256, 1023);
+}());
+
+static_assert([] {
     for (unsigned t = 4; t <= 8; ++t) {
         const unsigned slots = t * 16U;
         if (hip_dense_bm8(t) != (t == 5 || t == 7 || t == 8)) return false;
@@ -135,7 +150,8 @@ int main() {
         }
     }
     constexpr const char* quantized[] = {
-        "STRIX_NANO_MOE_Q8_1", "STRIX_NANO_T8_Q8_1", "STRIX_NANO_T16_Q8_1",
+        "STRIX_NANO_MOE_Q8_1", "STRIX_NANO_MOE_DEDUP256_T16",
+        "STRIX_NANO_T8_Q8_1", "STRIX_NANO_T16_Q8_1",
         "STRIX_NANO_MULTI_Q8_1", "STRIX_NANO_Q8_FAST", "STRIX_NANO_T16_FP8",
         "STRIX_NANO_DENSE_IU4A4", "STRIX_NANO_FP8_FAST_ACCUM"};
     rejects([] { validate_mtp_path("turbo", 1, 1, false); }, "sidecar");
@@ -292,6 +308,17 @@ int main() {
     rejects([] { validate_drafts("fast", 2, 2); });
     rejects([] { validate_drafts("turbo", 1, 6); });
 
+    for (auto value : {"", "0", "1"}) {
+        set_switch("STRIX_NANO_VERIFY_SPLIT_KV", value);
+        assert(strix::envcfg::nano_verify_split_kv() == (*value == '1'));
+    }
+    set_switch("STRIX_NANO_VERIFY_SPLIT_KV", "");
+    for (unsigned rows = 1; rows <= 64; ++rows) {
+        assert(prefer_verify_split_kv(true, true, rows, 16) == (rows >= 9 && rows <= 16));
+        assert(!prefer_verify_split_kv(false, true, rows, 64));
+        assert(!prefer_verify_split_kv(true, false, rows, 64));
+        assert(!prefer_verify_split_kv(true, true, rows, rows - 1));
+    }
     assert(split_kv("fast", nullptr, false));
     assert(split_kv("turbo", "", true));
     constexpr auto automatic = AdaptiveSplits::automatic;
@@ -324,6 +351,12 @@ int main() {
     static_assert(!w2_pair_sparse_eligible(true, 2, true, false));
     static_assert(!w2_pair_sparse_eligible(true, 1, false, false));
     static_assert(!w2_pair_sparse_eligible(true, 1, true, true));
+    for (unsigned c = 2; c <= 9; ++c) {
+        assert(!rot_head_auto_enable(true, true, true, true, "turbo", c, true, false, 0, 7));
+        assert(rot_head_auto_enable(true, true, true, true, "turbo", c, true, false, 0, 7, true) == (c <= 8));
+        assert(!rot_head_auto_enable(true, true, true, true, "fast", c, true, false, 0, 7, true));
+        assert(!rot_head_auto_enable(true, true, true, true, "turbo", c, true, false, 1, 7, true));
+    }
     static_assert(rot_head_auto_enable(true, true, true, true, "turbo", 1, true, false, 1, 7));
     static_assert(!rot_head_auto_enable(true, true, true, false, "turbo", 1, true, false, 1, 7));
     static_assert(!rot_head_auto_enable(true, true, false, true, "turbo", 1, true, false, 1, 7));
