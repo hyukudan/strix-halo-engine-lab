@@ -893,15 +893,35 @@ __global__ void up(ExpertRowPack layout, const std::uint8_t* images, const unsig
     for (unsigned u = blockIdx.y; u < *count; u += gridDim.y) {
         const auto row = layout.row(images + size_t(ids[u]) * stride, r);
         const auto* mask = masks + 2 * u;
-        const bool shared = __popcll(mask[0]) + __popcll(mask[1]) > 1;
-        for (unsigned word = 0; word < 2; ++word) {
-            for (auto bits = mask[word]; bits; bits &= bits - 1) {
+        static_assert(stride % 16 == 0);
+        unsigned remaining = __popcll(mask[0]) + __popcll(mask[1]);
+        const bool shared = remaining > 1;
+        // Match compact dedup's eight-token tile. Drain both mask words
+        // across tile boundaries, retaining shared rounding even for a tail of one.
+        constexpr unsigned tile = 8;
+        unsigned word = 0;
+        auto bits = mask[0];
+        while (remaining) {
+            unsigned slots[tile];
+            moe::ExpertRowDot<true, tile> dot{row, {}, 0};
+            const unsigned n = remaining < tile ? remaining : tile;
+            for (unsigned t = 0; t < n; ++t) {
+                if (!bits) bits = mask[++word];
                 const unsigned slot = 64 * word + unsigned(__ffsll(static_cast<long long>(bits)) - 1);
-                const auto* x = z + size_t(slot / top_k) * latent;
-                const float sum = shared ? layout.sum(moe::ExpertRowDot<true>{row, x})
-                                         : layout.sum(moe::ExpertRowDot<false>{row, x});
-                out[size_t(slot) * rows + r] = moe::expert_row_activation(sum, clamp);
+                bits &= bits - 1;
+                slots[t] = slot;
+                dot.input[t] = z + size_t(slot / top_k) * latent;
             }
+            if (shared) {
+                dot.count = n;
+                const auto sums = layout.sum<moe::ExpertRowSums<tile>>(dot);
+                for (unsigned t = 0; t < n; ++t)
+                    out[size_t(slots[t]) * rows + r] = moe::expert_row_activation(sums.value[t], clamp);
+            } else {
+                const float sum = layout.sum(moe::ExpertRowDot<false>{row, {dot.input[0]}});
+                out[size_t(slots[0]) * rows + r] = moe::expert_row_activation(sum, clamp);
+            }
+            remaining -= n;
         }
     }
 }
