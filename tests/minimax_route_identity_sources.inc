@@ -1,3 +1,5 @@
+// Copy views adds a CPU test only. Fused narrow rows use the shared HIP experts launcher,
+// and cached routing serves Nano. Neither adds a MiniMax rank or serve selector.
 // TURBO selects the existing MiniMax profile rows. The queue probe is diagnostic,
 // The cohort n-gram adapter and B17, GFOLD-2 and Q8_1 helpers add no MiniMax selectors.
 // and transport affinity changes scheduling. No identity gate promoted.
@@ -42,7 +44,7 @@
 // Refreshed CMakeLists.txt (added standalone strix-f16-dense-tall-smallm-plan-tests) and src/moe_core/decode_schedule.hpp (unconditional #include <cstdint>), and added src/moe_core/grouped_mxfp4_dispatch.hpp (nemochonk HIP MXFP4 dispatch, not selected by MiniMax); no MiniMax selector changed.
 // Refreshed 6 receipts after shared-expert-partition test target (CMakeLists.txt), packed decode join split-row overlap (engine_decode.hip, pair_exchange_adapter{,_hip}.hpp), and opt-in lockstep int8_g256/16-row support (hip_moe_lockstep{,_a8}.inc); no MiniMax route selection identity changed.
 // Refreshed CMakeLists.txt receipt after adding include directory to strix-host-lane-tests (byte_budget.hpp includes strix/env_flags.hpp); no MiniMax selector changed.
-{"CMakeLists.txt", 0x2657b6234ed76e80ULL},
+{"CMakeLists.txt", 0x078c996cc2e30f9dULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x4584ce6cc0db9ee4ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -421,7 +423,8 @@
 {"src/moe_core/hip_moe_prefill_p1da16.inc", 0x091be5b8b77cbcb5ULL},
 {"src/moe_core/hip_moe_rot_lut_f16_prefill.inc", 0xfcc91b9f7dca9cc5ULL},
 {"src/moe_core/hip_moe_rot_lut_rows.inc", 0xf040250e6652d365ULL},
-{"src/moe_core/hip_moe_narrow.inc", 0x6f47d55fbfee3d92ULL},
+{"src/moe_core/hip_moe_narrow.inc", 0x01ab165ad9998d79ULL},
+{"src/moe_core/route_cached.cuh", 0xb078b194168a007bULL},
 {"src/moe_core/hip_moe_wave_rows.inc", 0xd16ca60927f69879ULL},
 {"src/moe_core/hip_prefill_wide_tile.hpp", 0xe73a5c4cfe08b98eULL},
 {"src/moe_core/hip_router_bf16_hilo_wmma.hpp", 0xcb7921c3448df0d0ULL},
