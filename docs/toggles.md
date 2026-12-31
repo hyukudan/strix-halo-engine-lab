@@ -399,6 +399,13 @@ decode projections with six-word masks (257–384 routed slots). Four- and
 ten-word masks are unchanged. The default stays at eight hits pending
 register, spill, identity and timing checks. Set to `0` and restart to restore it.
 
+`STRIX_NANO_SCREEN_HEAD_ROT_BATCH=1` opts into statistical rotated screening
+for full-width solo Nano TURBO IU4 greedy decode with 2–8 concurrent slots
+and drafting disabled. Leave `STRIX_NANO_SCREEN_HEAD_ROT` unset for automatic
+admission. The batch shares post-scan launches and rescores candidates in
+vocabulary order. Unset the batch switch or set it to `0` and restart to
+restore the incumbent. Device timing and TURBO quality remain unqualified.
+
 `STRIX_NANO_ROUTE_COMBINE_FAST=1` selects experimental multiwave routing and
 register-resident RMSNorm combine for single-row Nano target execution on
 gfx1151 wave32 under TURBO (512 experts, top 10, latent width 768).

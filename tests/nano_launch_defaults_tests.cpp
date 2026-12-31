@@ -351,6 +351,12 @@ int main() {
     static_assert(!w2_pair_sparse_eligible(true, 2, true, false));
     static_assert(!w2_pair_sparse_eligible(true, 1, false, false));
     static_assert(!w2_pair_sparse_eligible(true, 1, true, true));
+    for (unsigned c = 2; c <= 9; ++c) {
+        assert(!rot_head_auto_enable(true, true, true, true, "turbo", c, true, false, 0, 7));
+        assert(rot_head_auto_enable(true, true, true, true, "turbo", c, true, false, 0, 7, true) == (c <= 8));
+        assert(!rot_head_auto_enable(true, true, true, true, "fast", c, true, false, 0, 7, true));
+        assert(!rot_head_auto_enable(true, true, true, true, "turbo", c, true, false, 1, 7, true));
+    }
     static_assert(rot_head_auto_enable(true, true, true, true, "turbo", 1, true, false, 1, 7));
     static_assert(!rot_head_auto_enable(true, true, true, false, "turbo", 1, true, false, 1, 7));
     static_assert(!rot_head_auto_enable(true, true, false, true, "turbo", 1, true, false, 1, 7));

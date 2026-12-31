@@ -368,6 +368,15 @@ static bool check_tiled_iu4() {
 }
 
 int main() {
+    using Odd = OrderedLayout<Config<64, 8209, 32>>;
+    std::array<unsigned, 5> ordered{};
+    unsigned pos = Odd::emit(0, 0x80000001U, ordered.data(), 0);
+    pos = Odd::emit(1, 0, ordered.data(), pos);
+    pos = Odd::emit(2, 0x80000002U, ordered.data(), pos);
+    pos = Odd::emit(256, 1U << 16, ordered.data(), pos);
+    if (pos != ordered.size() || ordered != std::array<unsigned, 5>{0, 31, 65, 95, 8208}) return 1;
+    static_assert(Odd::words == 257 && Odd::begin(128) == 256 && Odd::begin(129) == 257);
+    static_assert(OrderedLayout<Config<>>::begin(tile) == rows / 32);
     static_assert(Config<>::words == 96 && Config<>::probes == shards);
     static_assert(Config<4096, 248320>::probes == 243);
     static_assert(Config<5120, 248320, 2048>::words == 160 && Config<5120, 248320, 2048>::blocks == 970 &&

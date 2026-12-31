@@ -1811,6 +1811,7 @@
 {"STRIX_NANO_ROUTE_COMBINE_FAST", "flag", "on", "turbo", "docs/toggles.md"},
 {"STRIX_NANO_SCREEN_HEAD_IU4", "flag", "off", "unclassified", ""},
 {"STRIX_NANO_SCREEN_HEAD_ROT", "flag", "site", "turbo", ""},
+{"STRIX_NANO_SCREEN_HEAD_ROT_BATCH", "flag", "off", "turbo", "docs/toggles.md"},
 {"STRIX_NANO_SCREEN_HEAD_ROT_PREFIX", "number", "site", "unclassified", ""},
 {"STRIX_NANO_SCREEN_HEAD_ROT_SIGMA", "number", "site", "unclassified", ""},
 {"STRIX_NANO_SHARED_DOWN_COL", "flag", "off", "unclassified", ""},

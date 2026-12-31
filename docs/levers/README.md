@@ -2137,6 +2137,7 @@ Removal candidates, not proven dead.
 | `STRIX_NANO_ROUTE_COMBINE_FAST` | flag | off | turbo | `docs/toggles.md` |
 | `STRIX_NANO_SCREEN_HEAD_IU4` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_SCREEN_HEAD_ROT` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_NANO_SCREEN_HEAD_ROT_BATCH` | flag | off | turbo | `docs/toggles.md` |
 | `STRIX_NANO_SCREEN_HEAD_ROT_PREFIX` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_SCREEN_HEAD_ROT_SIGMA` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_NANO_SHARED_DOWN_COL` | flag | off | unclassified | **UNDOCUMENTED** |
