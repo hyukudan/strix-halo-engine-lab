@@ -16,6 +16,40 @@ num_languages = 4
 languages_total = 75
 packs_total = 38
 
+[weights.role]
+# FP32 reference tensors. The standalone INT4 pack has its own loader.
+embedding = "f32"
+attention = "f32"
+dense = "f32"
+head = "f32"
+
+[drafter]
+# No auxiliary model. Transducer decoding does not use token lookup.
+kind = "lookup"
+lookup = false
+
+[presets]
+default = "fast"
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+[presets.turbo]
+levers = "turbo"
+
+[multi_device.partition]
+# Host geometry only. Sum the six stacks and bound residuals by the widest stack.
+# Only common head and feed-forward divisors apply across all stacks.
+layers = 15
+width = 512
+mixer_units = 4
+dense_units = 256
+vocab_units = 4128
+drafter = false
+
 [frontend]
 sample_rate = 16000
 n_mels = 80
