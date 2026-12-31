@@ -1267,6 +1267,7 @@
 {"STRIX_HY4_CUDA_PREWARM_VERIFY_GRAPHS", "flag", "on", "unclassified", ""},
 {"STRIX_HY4_CUDA_R1_DP4A", "flag", "off", "unclassified", ""},
 {"STRIX_HY4_CUDA_SHORT_MLA_BUCKETS", "flag", "off", "unclassified", "docs/models/hy4-flash/README.md"},
+{"STRIX_HY4_CUDA_TURBO_MAX_ROWS", "number", "site", "turbo", "docs/optimizations.md"},
 {"STRIX_HY4_CUDA_WHOLE_GRAPHS", "flag", "on", "unclassified", ""},
 {"STRIX_HY4_DECODE_IU4", "text", "site", "unclassified", "models/hy4.1-flash-int4.toml"},
 {"STRIX_HY4_DECODE_Q6", "text", "site", "unclassified", ""},

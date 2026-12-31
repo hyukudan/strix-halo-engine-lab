@@ -1342,6 +1342,11 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
 #ifdef STRIX_HY4_CUDA_CORE
         if (!cc::nvfp4_supported())
             throw std::runtime_error("Hy4 NVFP4 dense requires a native CUDA image and matching device");
+        static_assert(cc::kNvfp4MaxRows >= 16U);
+        sum.nvfp4_cohort_max_rows = ::strix::envcfg::number<std::uint32_t>(
+            "STRIX_HY4_CUDA_TURBO_MAX_ROWS", 8U, 8U, 16U);
+        if (sum.nvfp4_cohort_max_rows != 8U && sum.nvfp4_cohort_max_rows != 16U)
+            throw std::invalid_argument("STRIX_HY4_CUDA_TURBO_MAX_ROWS must be 8 or 16");
         std::size_t workspace_bytes = 0;
         std::vector<DeviceTensor*> compact;
         std::vector<std::uint64_t> tile_sizes;
@@ -1367,10 +1372,10 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
                 if (q8) scratch_bytes = std::max(scratch_bytes, n * 2);
                 compact.push_back(&t);
                 tile_sizes.push_back(cc::nvfp4_bytes(rows, in));
-                // Four simultaneous split-K jobs, eight activation rows each.
+                // Reserve four simultaneous split-K jobs at the cohort limit before graph capture.
                 t.nvfp4_splits = ::strix::split_k::Plan{}.splits(rows, in);
                 workspace_bytes = std::max(workspace_bytes,
-                    4 * sizeof(float) * 8 * rows * t.nvfp4_splits);
+                    4 * sizeof(float) * sum.nvfp4_cohort_max_rows * rows * t.nvfp4_splits);
             }
         }
         if (compact.empty()) throw std::runtime_error("Hy4 NVFP4 dense found no eligible weights");

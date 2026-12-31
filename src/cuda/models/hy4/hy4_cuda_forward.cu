@@ -554,6 +554,7 @@ struct Hy4CudaForward::Impl {
         std::uint32_t R = 0U;
         bool use_mma = false;
         bool fuse_head_hc = false;
+        bool use_nvfp4 = false;  // A chunk and a cohort of the same size can use different projections.
         bool operator==(const TrunkGraphKey&) const = default;
     };
     SegmentedGraphPool<TrunkGraphKey> trunk_graphs;
@@ -4511,7 +4512,7 @@ struct Hy4CudaForward::Impl {
                    "token ids H2D");
         // Segmented / eager fallback path (prefill R > 8, timing, slot > 0, straddling 2048, sparse DFly2, image override, or STRIX_HY4_CUDA_WHOLE_GRAPHS=0).
         const bool use_graphs = graphs_enabled && !timing && (R <= i4::kMaxUnionRows) && !has_image_override;
-        auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{R, chunk_mma, fuse_head_hc}) : nullptr;
+        auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{R, chunk_mma, fuse_head_hc, nvfp4_decode}) : nullptr;
 
         // 1. Embedding + optional image splice + 4-stream broadcast (and fused with layer 0 pre_rope when graphed and L0 has no Engram).
         const auto t_emb0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -4751,7 +4752,8 @@ struct Hy4CudaForward::Impl {
 
         // 0. Kick async Engram NVMe/CLOCK prefetch for all N active slots.
         // Decode cohorts strictly never admit BM=64 prefill IMMA (enforced by shared PrefillOperandPolicy).
-        nvfp4_decode = N <= 8U && scaffold->summary().nvfp4_dense_bytes != 0;
+        const auto& summary = scaffold->summary();
+        nvfp4_decode = N <= summary.nvfp4_cohort_max_rows && summary.nvfp4_dense_bytes != 0;
         active_prefill_decision = ::strix::exec::admit_prefill_operands(
             prefill_policy, ::strix::exec::PrefillPassContext{N, /*speculative=*/false, /*cohort=*/true});
         active_tm = timing ? &tm : nullptr;
@@ -4792,7 +4794,7 @@ struct Hy4CudaForward::Impl {
         const bool fuse_hc = fused_hc_expand_enabled;
         const bool fuse_head_hc = fuse_hc;
         const bool use_graphs = graphs_enabled && !timing && (N <= max_head_rows) && !any_image_override;
-        auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{N, cohort_mma, fuse_head_hc}) : nullptr;
+        auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{N, cohort_mma, fuse_head_hc, nvfp4_decode}) : nullptr;
         const auto& layers = scaffold->layers();
 
         const auto emb_w = make_dense_weight(scaffold->globals().token_embd, cfg.hidden, cfg.vocab);

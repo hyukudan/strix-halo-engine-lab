@@ -290,6 +290,7 @@ struct LoadSummary {
 
     // Arena accounting.
     std::size_t nvfp4_workspace_bytes = 0;
+    std::uint32_t nvfp4_cohort_max_rows = 8U;
     std::uint64_t nvfp4_dense_bytes = 0;
     std::uint64_t trunk_requested_bytes = 0;
     std::uint64_t trunk_allocated_bytes = 0;

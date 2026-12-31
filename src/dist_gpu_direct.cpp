@@ -82,6 +82,7 @@ struct ProgressPolicy {
     bool prepost = envcfg::flag("STRIX_DIST_GPU_PREPOST", true);
     bool gap = envcfg::number<unsigned>("STRIX_DIST_GPU_GAP_PREPOST", 0, 0, 1) != 0;
     bool lazy_tx = envcfg::flag("STRIX_DIST_GPU_LAZY_TX", true);
+    bool sliding_window = envcfg::flag("STRIX_DIST_GPU_SLIDING_WINDOW", false);
     // STRIX_DIST_GPU_BATCH_STEP (default on; 0 disables): coalesce per-link RETIRE / PREPARE_SLOT / SUBMIT
     // transitions into one SGU_IOC_STEP syscall when the kernel driver advertises SGU_CAP_BATCH_STEP.
     bool batch_step = envcfg::flag("STRIX_DIST_GPU_BATCH_STEP", true);

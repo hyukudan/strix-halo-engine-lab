@@ -350,6 +350,12 @@ back to `cudaMemGetInfo`. It checks space for the converted weights plus the lar
 the reserve and conversion scratch space. If memory is insufficient, the TURBO default
 skips conversion. An explicit `=1` fails the load.
 
+With converted weights, `STRIX_HY4_CUDA_TURBO_MAX_ROWS` sets the active decode
+cohort limit at load time. The default `8` keeps the existing split-K workspace.
+Experimental `16` doubles that reservation and extends NVFP4 to 9-16 active
+requests. Larger cohorts use the original projections. This setting leaves slot
+capacity and the eight-row chunk cutoff unchanged. Device qualification is pending.
+
 <a id="hy4-engram-request-staging-reuse"></a>
 ### Hy4 Engram request staging reuse
 
