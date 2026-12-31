@@ -24,7 +24,14 @@ class LoopTests(unittest.TestCase):
         self.asset = self.root / "source.glb"
         self.asset.write_bytes(b"input")
         self.job = self.root / "job.json"
-        self.job.write_text("{}")
+        self.job.write_text(json.dumps({
+            "schema_version": "1.0", "asset": {"path": self.asset.name, "format": "glb"},
+            "frame": {"source_up": "Y", "units": "m", "expected_height_m": [1, 2]},
+            "cameras": [{"id": "front", "position": [0, 0, 2], "target": [0, 0, 0],
+                         "up": [0, 1, 0], "width": 64, "height": 64}],
+            "regions": [{"name": "body", "object_names": ["Mesh"]}],
+            "limits": {}, "budgets": {},
+        }))
         self.out = self.root / "result.json"
         self.args = [
             "--glb",
@@ -75,7 +82,9 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(log.read_text(), '{"secret":1}\n')
 
     def test_declared_hash(self):
-        self.job.write_text('{"asset":{"sha256":"wrong"}}')
+        job = json.loads(self.job.read_text())
+        job["asset"]["sha256"] = "0" * 64
+        self.job.write_text(json.dumps(job))
         with mock.patch.object(cli.preflight, "check_glb") as check:
             self.assertEqual(cli.main(self.args), 2)
             check.assert_not_called()
@@ -116,7 +125,20 @@ class LoopTests(unittest.TestCase):
             "summary": {"violation_count": 0, "preflight_ok": True},
             "violations": [],
         }
-        self.assertEqual(cli._validate_report(0, report, sha), 0)
+
+        def spawn(cmd, *args, **kwargs):
+            Path(cmd[-1]).write_text(json.dumps(report))
+            return mock.Mock(**{"wait.return_value": 0})
+
+        with (
+            mock.patch.object(cli, "find_blender", return_value="blender"),
+            mock.patch.object(worker, "_WindowsJobObject"),
+            mock.patch.object(worker, "spawn_owned", side_effect=spawn),
+            mock.patch.object(worker, "kill_process_tree"),
+        ):
+            rc, loaded, _ = cli._run_fresh_check_glb("blender", path, self.job)
+        self.assertEqual(loaded, report)
+        self.assertEqual(cli._validate_report(rc, loaded, sha), 0)
         for changes in (
             {"complete": 1},
             {"valid": False},

@@ -282,7 +282,9 @@ def build_clean_parts(blink_penetration_m: float = 0.0) -> list[MeshPart]:
         (-0.032, 0.028, 0.082), 0.013, margin=0.0025, penetration_depth_m=0.0
     )
 
-    # Slight clean nose offset so head is visibly front-oriented (+Z)
+    # The generators build V-up charts. Store glTF V-down UVs in every MeshPart.
+    for uv in (huv, el_uv, er_uv, ll_uv, lr_uv):
+        uv[:, 1] = 1.0 - uv[:, 1]
     return [
         MeshPart("head", "head", hv, hf, hn, huv, {}, closed=True, allowed_open_edges=0, allowed_non_manifold_edges=0),
         MeshPart("eyeball_L", "eyeball_L", el_v, el_f, el_n, el_uv, {}, closed=True, allowed_open_edges=0),

@@ -280,7 +280,7 @@ def _evaluate(parts, job):
         record(f"view/{ref['id']}", False)
         outcomes["silhouettes_landmarks"] = "unavailable"
 
-    pairs = sorted(set(map(tuple, spec.get("key_pairs", []))))
+    pairs = sorted({tuple(sorted(pair)) for pair in spec.get("key_pairs", [])})
     for a, b in pairs:
         record(f"keys/{a}/{b}", False)
     # evaluate_asset already samples each single key at the requested values and 1.

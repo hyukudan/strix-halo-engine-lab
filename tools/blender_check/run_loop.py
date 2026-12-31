@@ -20,7 +20,7 @@ import ctypes
 import hashlib
 import itertools
 import stat
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import math
 import ntpath
@@ -270,7 +270,7 @@ def _apply_policy(evaluation, cfg):
     weights = budgets.get("weights", {})
     if not weights and "trade_tol" not in budgets:
         return evaluation
-    # The loop compares scalar observations. Estimated terms are advisory only.
+    # Score observed values only. Keep the original evidence for gate.decide.
     terms = {}
     for name, term in evaluation.get("terms", {}).items():
         if isinstance(term, dict):
@@ -284,7 +284,7 @@ def _apply_policy(evaluation, cfg):
         raise ValueError("Missing weighted observation")
     if "trade_tol" in budgets:
         cfg.term_tolerances.update(dict.fromkeys(terms, budgets["trade_tol"]))
-    result = {**evaluation, "terms": terms}
+    result = evaluation.copy()
     if weights:
         result["score"] = sum(weights.get(k, 1.0) * terms[k] for k in sorted(terms))
     return result
@@ -412,7 +412,7 @@ def _run_fresh_check_glb(
             worker.kill_process_tree(proc, job)
         if rc not in (0, 1) or not tmp_report.is_file() or tmp_report.is_symlink():
             raise RuntimeError(f"Fresh check failed (exit {rc})")
-        return rc, _load_job(tmp_report), ""
+        return rc, job_validation._read(tmp_report, 16 * 1024 * 1024), ""
 
 
 def _validate_report(rc, report, digest):
@@ -733,15 +733,16 @@ def _run(args, work, cert_report_path, exported_glb_path):
             viol_count = _validate_report(rc, cert_report, digest)
             certified = rc == 0
             if certified:
-                if time.monotonic() >= deadline:
-                    raise loop._Exhausted("deadline")
-                if not controls_unchanged:
-                    with _atomic_output(exported_glb_path, deadline) as dest:
-                        if _copy_bounded(cert_glb, dest, preflight.DEFAULT_LIMITS["max_file_bytes"]) != digest:
-                            raise ValueError("Candidate changed after reimport")
                 cert_report["preflight"]["path"] = args.glb if controls_unchanged else str(exported_glb_path)
                 cert_report["controls"] = best_controls
-                write_json_atomic(cert_report_path, cert_report, deadline=deadline)
+                # Stage both files and check time once before the first rename.
+                candidate = nullcontext() if controls_unchanged else _atomic_output(exported_glb_path)
+                with candidate as dest:
+                    if dest is not None:
+                        if _copy_bounded(cert_glb, dest, preflight.DEFAULT_LIMITS["max_file_bytes"]) != digest:
+                            raise ValueError("Candidate changed after reimport")
+                        dest.flush()
+                    write_json_atomic(cert_report_path, cert_report, deadline=deadline)
             return {
                 "certified": certified,
                 "exit_code": rc,

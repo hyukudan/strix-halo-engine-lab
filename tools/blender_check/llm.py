@@ -393,7 +393,7 @@ def checker_category(item: Dict[str, Any]) -> str:
         return "topology"
     if code in ("inverted_shell", "winding_conflict", "normal_mismatch"):
         return "normals"
-    if code in ("axis_up_mismatch", "scale_out_of_range"):
+    if code in ("axis_up_mismatch", "axis_forward_mismatch", "scale_out_of_range"):
         return "frame"
     for prefix in ("contact", "uv", "morph", "outline", "landmark"):
         if code.startswith(prefix):

@@ -10,6 +10,9 @@ from tools.blender_check import llm  # noqa: E402
 
 
 class FeedbackSeverityTests(unittest.TestCase):
+    def test_forward_axis_category(self):
+        self.assertEqual(llm.checker_category({"code": "axis_forward_mismatch"}), "frame")
+
     def test_top_three_rank_relative_shortfalls_with_excesses(self):
         failures = [
             {"code": "boundary_edges", "measured": 11, "limit": 10},

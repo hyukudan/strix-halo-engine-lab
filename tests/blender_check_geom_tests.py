@@ -71,7 +71,7 @@ class Geometry(unittest.TestCase):
         self.assertIn("normal_mismatch", codes(c.evaluate_asset([p], job)["violations"]))
 
     def test_uv_policy_and_conversion(self):
-        p = mesh(np.eye(3), uvs=np.array([[0, 0], [0, 1], [1, 0]]))
+        p = mesh(np.eye(3), uvs=np.array([[0, 0], [1, 0], [0, 1]]))
         strict = {"allow_flipped_islands": False}
         self.assertEqual(c.check_uvs(p, {})[1], [])
         self.assertIn("uv_flipped", codes(c.check_uvs(p, strict)[1]))

@@ -88,10 +88,9 @@ objective values, gain, minimum gain and trades.
    Every report must include all baseline checks and policy `required_checks`
    (a list or tuple of nonblank names, empty by default).
 
-The controller uses a separate `loop.evaluate_gate`. It checks candidate
-status and finite score, defect regressions against both references, gain
-when the best score is finite and configured tolerances for shared terms.
-It does not enforce the full three-report evidence contract above.
+The controller requires complete T2 evaluations. `loop.evaluate_gate`
+delegates the three-report evidence checks to `gate.decide` and applies
+configured per-term tolerances.
 
 ## Usage
 
@@ -123,11 +122,12 @@ From the repository root with NumPy installed, run
 python -B -m unittest discover -s tests -p "blender_check*tests.py"
 ```
 
-Discovery covers nine modules under `tests/`.
+Discovery covers ten modules under `tests/`.
 
 - `blender_check_gate_search_tests.py`
 - `blender_check_geom_tests.py`
 - `blender_check_glb_tests.py`
+- `blender_check_llm_severity_tests.py`
 - `blender_check_loop_llm_tests.py`
 - `blender_check_mcp_tests.py`
 - `blender_check_p1_tests.py`
@@ -214,9 +214,8 @@ names, network paths and alternate streams are refused.
 The explicit `glb_path` selects the asset. MCP also requires
 `asset.path` to resolve safely inside the job root under the same path rules.
 Optional `asset.sha256` contains 64 hexadecimal digits. The schema accepts
-uppercase and lowercase. Preflight and MCP normalize to lowercase for comparison.
-Supply lowercase for compatibility with `run_loop.py`, which currently compares
-the supplied string directly with the lowercase digest.
+uppercase and lowercase. Preflight, MCP and `run_loop.py` normalize SHA-256
+digests to lowercase for comparison.
 
 [Job schema](job.schema.json) limits include eight controls with distinct names,
 positive steps and in-range `init` (defaults to zero), and 3–6 turns when specified.

@@ -121,7 +121,8 @@ class LoopCliTests(unittest.TestCase):
             patch.object(loop, "run_loop", wraps=loop.run_loop) as run,
         ):
             worker.return_value.call.return_value = {"ok": True, "result": {
-                "eval_available": True, "ok": True, "score": 3, "violations": [],
+                "tier": "T2", "valid": True, "complete": True, "topology_id": "mesh",
+                "checks_run": {"fit": "ok"}, "eval_available": True, "ok": True, "score": 3, "violations": [],
                 "terms": {"fit": {"value": 3, "basis": "observed"}}}}
             rc = cli.main(["--job", str(self.path), "--glb", str(self.glb), "--out", str(self.out)])
             self.assertEqual(rc, cli.EXIT_FAIL)
@@ -258,10 +259,13 @@ class LoopTests(unittest.TestCase):
 
         def observe(vec, tier):
             self.evals.append((tier, vec["x"]))
-            if evaluate:
-                return evaluate(vec, tier)
-            score = abs(1 - vec["x"])
-            return {"ok": True, "score": score, "terms": {"fit": score}, "violations": []}
+            result = evaluate(vec, tier) if evaluate else {"score": abs(1 - vec["x"])}
+            return {
+                "tier": tier, "valid": True, "complete": True, "topology_id": "mesh",
+                "checks_run": {"fit": "ok"}, "ok": True, "violations": [],
+                "terms": {"fit": {"value": result["score"], "basis": "observed"}},
+                **result,
+            }
 
         return loop.run_loop(
             specs=[search.ControlSpec("x", -5, 5, step=1)],
@@ -313,8 +317,9 @@ class LoopTests(unittest.TestCase):
         self.assertLessEqual(len(self.evals), 7)
 
     def test_incomplete_promotion(self):
-        result = self.run_ops(STEP, max_evals_per_turn=3)
-        self.assertEqual(result.stop_reason, "evaluation_limit")
+        result = self.run_ops(STEP, FINISH, max_evals_per_turn=3)
+        self.assertEqual(result.history[0]["rejection_codes"], ["evaluation_limit"])
+        self.assertEqual(result.stop_reason, "finish:target_met")
         self.assertEqual(len(self.evals), 3)
         self.assertEqual(result.accepted_turns, 0)
 
@@ -382,7 +387,7 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(
             rejected["edits"][0], {"control": "x", "step": 1, "steps": 1, "pre": 1, "trial": 2, "retained": 1}
         )
-        self.assertEqual(rejected["rejection_codes"], ["insufficient_gain"])
+        self.assertEqual(rejected["rejection_codes"], ["insufficient_gain", "trade_exceeded"])
         self.assertEqual(result.best_controls, {"x": 1})
 
     def test_real_pair_inspection(self):

@@ -1174,7 +1174,8 @@ def check_uvs(
     e2 = tri_uv[:, 2, :] - tri_uv[:, 0, :]
     signed_area = 0.5 * (e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0])
     zero_count = int(np.sum(np.abs(signed_area) <= zero_area_tol))
-    flipped_count = int(np.sum(signed_area < -zero_area_tol))
+    # In glTF V-down coordinates an upright CCW triangle has negative area.
+    flipped_count = int(np.sum(signed_area > zero_area_tol))
     out_of_unit = int(np.sum((uv < -1e-6) | (uv > 1.0 + 1e-6)))
 
     overlaps = None

@@ -65,12 +65,12 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["parts"]["jaw/jaw"]["pivot_m"], [3, 4, 5])
         self.assertNotIn("uv_flipped", report["summary"]["violation_codes"])
         strict = cli._evaluate([part], {"uv": {"allow_flipped_islands": False}})
-        self.assertNotIn("uv_flipped", strict["summary"]["violation_codes"])
+        self.assertIn("uv_flipped", strict["summary"]["violation_codes"])
 
     def test_uv_once_and_zero_area(self):
         np.testing.assert_array_equal(self.extract().uvs, [[[0, 0], [1, 0], [0, 1]]])
         strict = cli._evaluate([self.extract()], {"uv": {"allow_flipped_islands": False}})
-        self.assertIn("uv_flipped", strict["summary"]["violation_codes"])
+        self.assertNotIn("uv_flipped", strict["summary"]["violation_codes"])
         self.layer.data[2].uv = (0, 0)
         self.assertIn("uv_zero_area", cli._evaluate([self.extract()], {})["summary"]["violation_codes"])
 
@@ -174,8 +174,9 @@ class ShellTests(unittest.TestCase):
         delta = np.zeros_like(part.vertices)
         delta[1] = -part.vertices[1]
         part.morphs = {"a": delta, "b": delta}
-        report = cli._evaluate([part], {"morphs": {"key_pairs": [["a", "b"]], "sample_values": [0.5]}})
+        report = cli._evaluate([part], {"morphs": {"key_pairs": [["a", "b"], ["b", "a"]], "sample_values": [0.5]}})
         self.assertEqual(report["checks_run"]["keys/a/b"], "ok")
+        self.assertNotIn("keys/b/a", report["checks_run"])
         self.assertIn(("a+b", 0.5), [(v["morph"], v["value"]) for v in report["violations"]])
 
     def test_cancelled(self):
