@@ -589,6 +589,7 @@ jobs:
           {
             image='rocm/dev-ubuntu-24.04@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054'
             docker pull "$image"
+            find "$HOME/.ccache-hip" -type f -name '*R' -printf '%P\n' | tr -d / | sort > "$RUNNER_TEMP/hip-cache-before"
             touch "$RUNNER_TEMP/hip-cache-start"
             docker run --rm --name "$HIP_CONTAINER"               -v "$PWD:/work"               -v "$HOME/.ccache-hip:/ccache"               -e CCACHE_DIR=/ccache -e CCACHE_BASEDIR=/work -e CCACHE_COMPRESS=true -e CCACHE_MAXSIZE=2G               -e CMAKE_C_COMPILER_LAUNCHER=ccache -e CMAKE_CXX_COMPILER_LAUNCHER=ccache -e CMAKE_HIP_COMPILER_LAUNCHER=ccache               -w /work               "$image"               bash -lc '
                 set -euo pipefail
@@ -674,12 +675,17 @@ jobs:
           # A cancelled docker client can leave the compiler writing to the bind mount.
           running=$(docker ps -q --filter "name=^/${HIP_CONTAINER}$")
           if [[ -n "$running" ]]; then
-            docker stop -t 10 "$HIP_CONTAINER"
+            docker stop -t 10 "$HIP_CONTAINER" || true
+            if [[ -n "$(docker ps -q --filter "name=^/${HIP_CONTAINER}$")" ]]; then
+              echo "HIP container still running; skipping cache save" >&2
+              exit 0
+            fi
           fi
-          # Either tree's snapshot may be missing. Look for newly written ccache
-          # result files (R), ignoring restored entries and stats-only changes.
+          # Either tree's snapshot may be missing. Compare result-file (R) names
+          # instead of mtimes because ccache 4.9.1 updates mtime on cache hits (LRU).
           if [[ "${{ job.status }}" != success || ! -s build/hip-ccache-stats.txt ]]; then
-            if [[ -n $(find "$HOME/.ccache-hip" -type f -name '*R' -newer "$marker" -print -quit) ]]; then
+            find "$HOME/.ccache-hip" -type f -name '*R' -printf '%P\n' | tr -d / | sort > "$RUNNER_TEMP/hip-cache-after"
+            if [[ -n $(comm -13 "$RUNNER_TEMP/hip-cache-before" "$RUNNER_TEMP/hip-cache-after") ]]; then
               echo "updated=true" >> "$GITHUB_OUTPUT"
             fi
           else
