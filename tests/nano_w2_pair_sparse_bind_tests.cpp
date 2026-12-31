@@ -80,6 +80,19 @@ void test_wide() {
     static_assert(!nano::wide_target_rows(verify, false, true, 1, true, false, true));
     static_assert(!nano::wide_target_rows(verify, false, false, 1, false, false, true));
     static_assert(!nano::wide_target_rows(verify, false, false, 2, true, false, true));
+    for (unsigned c = 1; c <= 9; ++c) {
+        const bool admitted = nano::distinct_batch(true, true, c, c);
+        check(admitted == (c >= 2 && c <= 8));
+        check(!nano::distinct_batch(false, true, c, c));
+        check(!nano::distinct_batch(true, false, c, c));
+        check(!nano::distinct_batch(true, true, c, c - 1));
+        const Route batch{c, 1, admitted, false, false, false, false};
+        check(nano::wide_target_rows(batch, false, false, 0, false, false, true) == (admitted ? c : 0U));
+        for (unsigned active = 1; admitted && active <= c; ++active) {
+            check(nano::verify_shape(active, 10, 512, 768, false, c));
+            check(nano::routed_slots(active, active * 10, true, true));
+        }
+    }
     auto invalid = ar;
     invalid.concurrency = 9;
     check(!nano::wide_target_rows(invalid, false, false, 0, false, false, true));

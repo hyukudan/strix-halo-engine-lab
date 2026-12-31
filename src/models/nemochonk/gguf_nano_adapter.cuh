@@ -20874,15 +20874,18 @@ inline int run_main(int argc, char **argv) {
                         !use_external && !spec_timing && !profile_decode && strix::envcfg::nano_copy15();
 #ifdef __HIPCC__
     const bool moe_soa = strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_SOA") != nullptr;
+    const bool wide_pair = nano_w2_pair_sparse::wide_requested();
+    const bool one_shot = distinct_prompts
+        ? nano_w2_pair_sparse::distinct_batch(wide_pair, profile == "turbo", concurrency, distinct_slot_prompts.size())
+        : distinct_prompt_files.empty();
     const nano_w2_pair_sparse::ReplacementRoute pair_route{
         concurrency, full_width_solo_compute ? 1U : eff_ep_world,
-        !prompt.empty() && !distinct_prompts && distinct_prompt_files.empty() &&
+        !prompt.empty() && one_shot &&
             capture_dir.empty() && capture_manifest.empty(),
         serve_stdin,
         runner.tp2_moe || runner.tp2_dense || runner.tp2_attn || runner.tp2_gdp || runner.tp2_shexp,
         use_external || mtp_draft != 0 || !mtp_path.empty() || runner.mtp_drafter != nullptr,
         moe_soa};
-    const bool wide_pair = nano_w2_pair_sparse::wide_requested();
     const unsigned pair_rows = wide_pair && runner.ep_world == 1U && runner.q8_fast_capable
         ? nano_w2_pair_sparse::wide_target_rows(pair_route, profile == "exact", use_external, mtp_draft,
               runner.mtp_drafter && nano_w2_pair_sparse::draft_ready(*runner.mtp_drafter),
@@ -20895,7 +20898,7 @@ inline int run_main(int argc, char **argv) {
         pair_device_admitted() && pair_down_ready(runner.store, set.cfg.n_layers);
     if (wide_pair && !defer_pair)
         std::cerr << "warning: STRIX_NANO_W2_PAIR_SPARSE=1-wide requires eligible non-exact solo "
-                     "C=2..8 or COPY15 (Q8_1 above eight rows); retaining dense W2\n";
+                     "C=2..8 or COPY15 (distinct requires turbo, Q8_1 above eight rows); retaining dense W2\n";
 #else
     const bool wide_pair = nano_w2_pair_sparse::wide_requested();
     if (wide_pair) std::cerr << "warning: STRIX_NANO_W2_PAIR_SPARSE=1-wide requires HIP; retaining dense W2\n";
@@ -21816,31 +21819,6 @@ inline int run_main(int argc, char **argv) {
     }
     double prefill_s = std::chrono::duration<double>(Clock::now() - p0).count();
     if (bad) throw std::runtime_error("non-finite logits on prefill");
-#ifdef __HIPCC__
-    // Final one-shot prefill has synchronized. No decode graph may reference B17.
-    if (defer_pair && runner.decode_mode == NanoRunner::DecodeMode::solo && max_tokens > 1U && next_id != set.cfg.eos_id) {
-        if (runner.decode_graph.captured || !pair_down_ready(runner.store, set.cfg.n_layers))
-            throw std::logic_error("unsafe W2 replacement after prefill");
-        if (pair_rows) {
-            // Multislot draft kernels still read B17. Rotate only the target.
-            if (runner.multislot_decode_graph.captured || runner.multislot_mtp_graph.captured ||
-                !nano_w2_pair_sparse::wide_capacity(runner.pf, pair_rows))
-                throw std::logic_error("unsafe wide W2 replacement after prefill");
-            nano_w2_pair_sparse::check_mtp_graphs(runner);
-            // Reserve the largest Q8_1 pack before capture, including COPY15.
-            if (pair_rows >= 5 && moe_q8_1_enabled()) {
-                const size_t need = size_t(pair_rows) * set.cfg.top_k * nano_w2_pair_sparse::H * 17 / 32;
-                auto& tmp = runner.pf.hip_x16_tmp;
-                if (!tmp || tmp->n < need) tmp = std::make_unique<gpu::Buffer<_Float16>>(need);
-            }
-            prepare_pair_down(runner.store, set.cfg.experts, runner.stream, set.cfg.n_layers);
-            runner.pair_target_rows = pair_rows;
-        } else {
-            nano_w2_pair_sparse::rotate(runner, mtp_draft, copy15, moe_q8_1_enabled());
-        }
-    }
-#endif
-
     std::vector<unsigned> generated;
     generated.push_back(next_id);
     std::ofstream stream_file;
@@ -21899,6 +21877,36 @@ inline int run_main(int argc, char **argv) {
             runner.copy_single_state_to_slot(c);
         }
     }
+
+#ifdef __HIPCC__
+    // Both packed and sequential prefill must finish before recycling dense W2.
+    // Slot zero may finish at EOS while other slots still need decode.
+    if (defer_pair && runner.decode_mode == NanoRunner::DecodeMode::solo && max_tokens > 1U &&
+        (distinct_prompts ? std::any_of(distinct_init_tok.begin(), distinct_init_tok.end(),
+                                       [&](unsigned id) { return id != set.cfg.eos_id; })
+                          : next_id != set.cfg.eos_id)) {
+        if (distinct_prompts) gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+        if (runner.decode_graph.captured || !pair_down_ready(runner.store, set.cfg.n_layers))
+            throw std::logic_error("unsafe W2 replacement after prefill");
+        if (pair_rows) {
+            // Multislot draft kernels still read B17. Rotate only the target.
+            if (runner.multislot_decode_graph.captured || runner.multislot_mtp_graph.captured ||
+                !nano_w2_pair_sparse::wide_capacity(runner.pf, pair_rows))
+                throw std::logic_error("unsafe wide W2 replacement after prefill");
+            nano_w2_pair_sparse::check_mtp_graphs(runner);
+            // Reserve the largest Q8_1 pack before capture, including COPY15.
+            if (pair_rows >= 5 && moe_q8_1_enabled()) {
+                const size_t need = size_t(pair_rows) * set.cfg.top_k * nano_w2_pair_sparse::H * 17 / 32;
+                auto& tmp = runner.pf.hip_x16_tmp;
+                if (!tmp || tmp->n < need) tmp = std::make_unique<gpu::Buffer<_Float16>>(need);
+            }
+            prepare_pair_down(runner.store, set.cfg.experts, runner.stream, set.cfg.n_layers);
+            runner.pair_target_rows = pair_rows;
+        } else {
+            nano_w2_pair_sparse::rotate(runner, mtp_draft, copy15, moe_q8_1_enabled());
+        }
+    }
+#endif
 
 #ifndef __HIPCC__
     if (runner.d_w2_stats) {
