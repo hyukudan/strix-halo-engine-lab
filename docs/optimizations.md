@@ -1935,6 +1935,12 @@ them in the incumbent order with the incumbent expressions, so the bits are the 
 tip (Qwen4 35B-A3B Q4_K EXACT, one Strix node, 256 tokens, ABAB): logits and ids equal with the switch on and off; decode 6634 / 6602 ms ->
 6356 / 6338 ms; one MTP pair 5590 -> 5073 ms.
 
+With loads-ahead enabled, `STRIX_MOE_WAVE_KQUANT_AHEAD=1` also issues two chunks at a time for HIP decode
+wave rows using Q5_K, Q8_0 or plain IQ4_NL gate/up and down, and Q6_K down. Only single-row waves with
+whole 256-feature chunks and no Dot2 or H32 staging qualify. Unset or `0` keeps the original loops for
+these formats. This schedule preserves the source accumulation order. Device bit identity, register use,
+spills and timing remain unverified.
+
 The exact grouped routed experts (the full-T EXACT prompt step and the serial-chain window rows) run the tile trait
 of the grouped projection by default (`STRIX_MOE_EXACT_TILE`, `=0` restores the wave form). The exact dot keeps its
 256 leaves and fixed tree; the tree's depth-first leaf order is bitrev8 of the leaf index, so one thread walks a

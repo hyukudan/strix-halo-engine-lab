@@ -1192,6 +1192,26 @@ void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint3
     moe_experts_tu::launch_wave_rows_down(kind, slots, routes, route_weights, top_k, weights, intermediate_size, hidden_size, experts, output, status, pair, dot2, stage_h32);
 }
 #else
+// Two raw chunks per wave. Keep the incumbent until register pressure and identity are qualified.
+constexpr WaveLeaf kWaveKquantAhead{false, 2U};
+
+template <bool Down, typename Launch>
+bool try_wave_kquant_ahead(WeightKind kind, unsigned width, bool pair, bool dot2, Launch launch) {
+    static const bool enabled = envcfg::flag("STRIX_MOE_WAVE_KQUANT_AHEAD", false, EnvFlagMatch::exact);
+    if (!enabled || pair || dot2 || width % 256U != 0U || !wave_rows_ahead_enabled()) return false;
+    switch (kind) {
+    case WeightKind::q5_k: launch.template operator()<WeightKind::q5_k>(); break;
+    case WeightKind::q6_k:
+        if constexpr (Down) launch.template operator()<WeightKind::q6_k>();
+        else return false;
+        break;
+    case WeightKind::q8_0: launch.template operator()<WeightKind::q8_0>(); break;
+    case WeightKind::iq4_nl: launch.template operator()<WeightKind::iq4_nl>(); break;
+    default: return false;
+    }
+    return true;
+}
+
 template <bool StageH32 = false, typename Input>
 void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
     const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
@@ -1214,6 +1234,16 @@ void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::ui
             reinterpret_cast<const void*>(up.address), input_width, output_width, experts, slots, status);
         check_hip(hipGetLastError(), "HIP wave-row routed-expert gate/up launch");
         return;
+    }
+    if constexpr (!StageH32) {
+        if (try_wave_kquant_ahead<false>(kind, input_width, pair, dot2, [&]<WeightKind Kind>() {
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, Input, Kind, false, kWaveKquantAhead>),
+                grid, dim3(kThreads), 0, hip_execution_stream(), input, routes, reinterpret_cast<const void*>(gate.address),
+                reinterpret_cast<const void*>(up.address), input_width, output_width, experts, slots, status);
+        })) {
+            check_hip(hipGetLastError(), "HIP wave-row loads-ahead gate/up launch");
+            return;
+        }
     }
 #define STRIX_WAVE_GATE_UP_LAUNCH(rows, kind_name, dot2_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
         HIP_KERNEL_NAME(wave_rows_gate_up_kernel<rows, Input, WeightKind::kind_name, dot2_value, WaveLeaf{StageH32, 0U}>), grid, dim3(kThreads), 0, \
@@ -1265,6 +1295,14 @@ void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint3
                 grid, dim3(kThreads), 0, hip_execution_stream(), slots, routes, route_weights, top_k,
                 reinterpret_cast<const void*>(weights.address), intermediate_size, hidden_size, experts, output, status);
         check_hip(hipGetLastError(), "HIP wave-row routed-expert down launch");
+        return;
+    }
+    if (!stage_h32 && try_wave_kquant_ahead<true>(kind, intermediate_size, pair, dot2, [&]<WeightKind Kind>() {
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, Kind, false, kWaveKquantAhead>),
+            grid, dim3(kThreads), 0, hip_execution_stream(), slots, routes, route_weights, top_k,
+            reinterpret_cast<const void*>(weights.address), intermediate_size, hidden_size, experts, output, status);
+    })) {
+        check_hip(hipGetLastError(), "HIP wave-row loads-ahead down launch");
         return;
     }
 #define STRIX_WAVE_DOWN_LAUNCH(rows, kind_name, dot2_value, stage_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
