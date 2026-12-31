@@ -4497,9 +4497,17 @@ private:
             for (unsigned nl = l + 1U; nl < 92U; ++nl) {
                 if (pattern_[nl] != 'E') { has_next_layer = true; break; }
             }
-            const bool do_ar_overlap = pf_ar_overlap_en_ && direct_ready && !sh_overlap_en_ &&
+            const bool do_ar_overlap = pf_ar_overlap_en_ && direct_ready &&
                                        fl.has_moe && (std::size_t(T) * kD >= 1024U) &&
                                        (std::size_t(T) * kLatent > 8U * kLatent);
+            const bool sh_async = fl.has_moe && sh_overlap_en_ && w4a16_en_ &&
+                                  fl.moe->shared_w1.fmt == DenseFormat::IU4 &&
+                                  fl.moe->shared_w2.fmt == DenseFormat::IU4;
+            // Only the synchronous sharded path reduces shared output over the routed suffix.
+            const bool sh_ar_before_ep = do_ar_overlap && shared_needs_ar() && !sh_async;
+            const bool sh_ar_after_ep = shared_needs_ar() && !sh_ar_before_ep;
+            const bool split_routed = sh_async || sh_ar_before_ep;
+            const std::size_t attn_next_b = sh_ar_before_ep ? tp_wire_bytes : ep_wire_bytes;
             TpArState attn_ar{};
 
             if (fl.has_moe) {
@@ -4571,8 +4579,6 @@ private:
                     const auto t0_gw = pf_prof_en_ ? pfnow() : PFClk::time_point{};
                     if (pf_prof_en_) pf_gdp_gemm += pfdiff(t0_go, t0_gw);
                     if (do_ar_overlap) {
-                        // Next exchange in overlapped order is shared.w2 TP2 AR (sharded) or MoE EP2 (replicated).
-                        const std::size_t attn_next_b = shared_needs_ar() ? tp_wire_bytes : ep_wire_bytes;
                         attn_ar = tp_allreduce_prefill_start(d_pf_tmp_, std::size_t(T) * kD, l, true, attn_next_b, true);
                     } else {
                         if (world_ > 1) {
@@ -4699,7 +4705,6 @@ private:
                     const auto t0_dw = pf_prof_en_ ? pfnow() : PFClk::time_point{};
                     if (pf_prof_en_) pf_dsa_gemm += pfdiff(t0_do, t0_dw);
                     if (do_ar_overlap) {
-                        const std::size_t attn_next_b = shared_needs_ar() ? tp_wire_bytes : ep_wire_bytes;
                         attn_ar = tp_allreduce_prefill_start(d_pf_tmp_, std::size_t(T) * kD, l, true, attn_next_b, true);
                     } else {
                         if (world_ > 1) {
@@ -4724,18 +4729,23 @@ private:
                     const auto t0_mr = pf_prof_en_ ? pfnow() : PFClk::time_point{};
                     auto &m = *fl.moe;
                     const unsigned slot = m.slot;
-                    // Fork shared_experts immediately on non-blocking stream_sh_ so it overlaps
-                    // with routing + routed experts + EP2 USB4 exchange (zero scratch conflict under W4A16!).
-                    const bool sh_async = !do_ar_overlap && sh_overlap_en_ && w4a16_en_ &&
-                                          m.shared_w1.fmt == DenseFormat::IU4 &&
-                                          m.shared_w2.fmt == DenseFormat::IU4;
-                    if (sh_async) {
+                    auto fork_shared = [&] {
                         gpu::check(hipEventRecord(ev_ffn_norm_, stream_));
                         gpu::check(hipStreamWaitEvent(stream_sh_, ev_ffn_norm_, 0));
                         gemm_dense_w4a16(m.shared_w1, d_pf_x_norm_, d_pf_sh_act_, T, kClamp, d_pf_x16_sh_, stream_sh_);
                         gemm_dense_w4a16(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T, -1.0f, d_pf_x16_sh_, stream_sh_);
                         gpu::check(hipEventRecord(ev_sh_done_, stream_sh_));
-                    }
+                    };
+                    // Both routed schedules must publish the finalized FFN input before the fork.
+                    auto finish_attention = [&] {
+                        tp_allreduce_prefill_finish(attn_ar, exchange_batch);
+                        wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
+                            d_pf_lanes_, fl.attn_write, d_pf_tmp_, kD, T);
+                        wide_read_rms_norm_batch_kernel<<<T, 256, 0, stream_>>>(
+                            d_pf_lanes_, fl.ffn_read, fl.ffn_norm->p, d_pf_x_norm_, kD, 1e-5f);
+                        if (sh_async) fork_shared();
+                    };
+                    if (!do_ar_overlap && sh_async) fork_shared();
                     // Batch down_proj & gate from d_pf_shortcut_
                     if (w4a16_en_ && m.down_proj.fmt == DenseFormat::IU4 && m.gate.fmt == DenseFormat::IU4) {
                         flash_w4a16::enqueue_f32_to_x16(d_pf_shortcut_, d_pf_x16_, T, kD, stream_);
@@ -4835,31 +4845,21 @@ private:
                         };
 
                         if (do_ar_overlap) {
-                            if (!shared_needs_ar()) {
-                                // Replicated shared expert: overlap attn_ar with ALL routed experts,
-                                // eliminate sh_ar, and overlap replicated shared_w1/w2 with EP2 below!
-                                run_grouped_with_ar(attn_ar, first_expert_, first_expert_ + expert_count_, false);
-                                tp_allreduce_prefill_finish(attn_ar, exchange_batch);
-                                wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
-                                    d_pf_lanes_, fl.attn_write, d_pf_tmp_, kD, T);
-                                wide_read_rms_norm_batch_kernel<<<T, 256, 0, stream_>>>(
-                                    d_pf_lanes_, fl.ffn_read, fl.ffn_norm->p, d_pf_x_norm_, kD, 1e-5f);
-                                gpu::check(hipEventSynchronize(ev_moe_ids_));
-                            } else {
-                                const unsigned mid_gid = first_expert_ + expert_count_ / 2U;
-                                run_grouped_with_ar(attn_ar, first_expert_, mid_gid, false);
-                                tp_allreduce_prefill_finish(attn_ar, exchange_batch);
-                                wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
-                                    d_pf_lanes_, fl.attn_write, d_pf_tmp_, kD, T);
-                                wide_read_rms_norm_batch_kernel<<<T, 256, 0, stream_>>>(
-                                    d_pf_lanes_, fl.ffn_read, fl.ffn_norm->p, d_pf_x_norm_, kD, 1e-5f);
+                            const unsigned end_gid = first_expert_ + expert_count_;
+                            const unsigned mid_gid = split_routed ? first_expert_ + expert_count_ / 2U : end_gid;
+                            run_grouped_with_ar(attn_ar, first_expert_, mid_gid, false);
+                            finish_attention();
+                            if (sh_async) run_grouped_range(mid_gid, end_gid, true);
+                            if (sh_ar_before_ep) {
                                 gemm_dense(m.shared_w1, d_pf_x_norm_, d_pf_sh_act_, T, kClamp);
                                 gemm_dense(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T);
-                                gpu::check(hipEventSynchronize(ev_moe_ids_));
+                            }
+                            gpu::check(hipEventSynchronize(ev_moe_ids_));
+                            if (sh_ar_before_ep) {
                                 auto sh_ar = tp_allreduce_prefill_start(
                                     d_pf_sh_out_, std::size_t(T) * kD, l, true, ep_wire_bytes, true,
                                     std::span<const unsigned>(h_pf_moe_ids_, std::size_t(T) * kTopK));
-                                run_grouped_with_ar(sh_ar, mid_gid, first_expert_ + expert_count_, true);
+                                run_grouped_with_ar(sh_ar, mid_gid, end_gid, true);
                                 tp_allreduce_prefill_finish(sh_ar, exchange_batch);
                             }
                         } else {
@@ -5137,37 +5137,24 @@ private:
 #endif
                             run_expert_range(begin, end);
                         };
-                        if (!shared_needs_ar()) {
-                            // Replicated shared expert: overlap attn_ar with ALL routed experts,
-                            // eliminate sh_ar, and overlap replicated shared_w1/w2 with EP2 below!
-                            if (cost_overlap_en) run_with_ar_cost(attn_ar, 0U, expert_count_, cost_split.total_cost);
-                            else run_with_ar(attn_ar, 0U, expert_count_, total_assign);
-                            tp_allreduce_prefill_finish(attn_ar, exchange_batch);
-                            wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
-                                d_pf_lanes_, fl.attn_write, d_pf_tmp_, kD, T);
-                            wide_read_rms_norm_batch_kernel<<<T, 256, 0, stream_>>>(
-                                d_pf_lanes_, fl.ffn_read, fl.ffn_norm->p, d_pf_x_norm_, kD, 1e-5f);
+                        const unsigned prefix = split_routed ? lid_split : expert_count_;
+                        if (cost_overlap_en) {
+                            run_with_ar_cost(attn_ar, 0U, prefix,
+                                             split_routed ? cost_split.left_cost : cost_split.total_cost);
                         } else {
-                            // 1. Run first half of routed experts behind in-flight attention TP2 AR
-                            if (cost_overlap_en) run_with_ar_cost(attn_ar, 0U, lid_split, cost_split.left_cost);
-                            else run_with_ar(attn_ar, 0U, lid_split, acc_assign);
-                            // 2. Finish attention TP2 AR + write post-attention residual into d_pf_lanes_
-                            tp_allreduce_prefill_finish(attn_ar, exchange_batch);
-                            wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
-                                d_pf_lanes_, fl.attn_write, d_pf_tmp_, kD, T);
-                            // 3. FFN RMSNorm + shared_experts (now reading finalized post-attention state)
-                            wide_read_rms_norm_batch_kernel<<<T, 256, 0, stream_>>>(
-                                d_pf_lanes_, fl.ffn_read, fl.ffn_norm->p, d_pf_x_norm_, kD, 1e-5f);
+                            run_with_ar(attn_ar, 0U, prefix, split_routed ? acc_assign : total_assign);
+                        }
+                        finish_attention();
+                        if (sh_async) {
+                            run_expert_range(prefix, expert_count_);
+                        } else if (sh_ar_before_ep) {
                             gemm_dense(m.shared_w1, d_pf_x_norm_, d_pf_sh_act_, T, kClamp);
                             gemm_dense(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T);
-                            // 4. Start shared-expert TP2 AR (next exchange: MoE partial ep_wire_bytes)
                             auto sh_ar = tp_allreduce_prefill_start(
                                 d_pf_sh_out_, std::size_t(T) * kD, l, true, ep_wire_bytes, true,
                                 std::span<const unsigned>(h_pf_moe_ids_, std::size_t(T) * kTopK));
-                            // 5. Run second half of routed experts behind in-flight shared TP2 AR
                             if (cost_overlap_en) run_with_ar_cost(sh_ar, lid_split, expert_count_, cost_split.right_cost);
                             else run_with_ar(sh_ar, lid_split, expert_count_, total_assign - acc_assign);
-                            // 6. Finish shared-expert TP2 AR before MoE partial exchange
                             tp_allreduce_prefill_finish(sh_ar, exchange_batch);
                         }
                     } else {
@@ -5182,7 +5169,7 @@ private:
                         if (slot < n_compact_) pf_moe_comp += pfdiff(t0_me, t0_ep);
                         else pf_moe_plan += pfdiff(t0_me, t0_ep);
                     }
-                    const bool sh_pre_launched = sh_async || (do_ar_overlap && shared_needs_ar());
+                    const bool sh_pre_launched = sh_async || sh_ar_before_ep;
                     if (world_ > 1) {
                         const std::size_t n_ep = std::size_t(T) * kLatent;
                         if (n_ep > 8U * kLatent) {
@@ -5224,7 +5211,7 @@ private:
                                 // Align chunk size to 4 KiB (and <= direct_cap) for optimal multi-ring splitting.
                                 const std::size_t max_chunk = (direct_cap >= 4096U) ? (direct_cap & ~std::size_t(4095U)) : direct_cap;
                                 bool sh_launched = sh_pre_launched;
-                                const bool has_ep_next = (shared_needs_ar() && !do_ar_overlap) ? true : has_next_layer;
+                                const bool has_ep_next = sh_ar_after_ep || has_next_layer;
                                 const std::uint64_t route_hash = dist::frame_checksum(
                                     {reinterpret_cast<const std::uint8_t *>(h_pf_moe_ids_),
                                      std::size_t(T) * kTopK * sizeof(unsigned)});
@@ -5234,7 +5221,7 @@ private:
                                     if (next_off < payload_bytes) {
                                         direct_->expect_next(std::min(max_chunk, payload_bytes - next_off), 0U);
                                     } else if (has_ep_next) {
-                                        // Next exchange is shared.w2 TP2 AR (sharded non-overlapped) or next layer's TP2 AR.
+                                        // Next exchange is shared.w2 TP2 AR (deferred sharded) or next layer's TP2 AR.
                                         direct_->expect_next(
                                             dist::validate_next_ep_hint(tp_wire_bytes, max_chunk, true), 0U);
                                     }
@@ -5303,9 +5290,6 @@ private:
                         gemm_dense(m.shared_w1, d_pf_x_norm_, d_pf_sh_act_, T, kClamp);
                         gemm_dense(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T);
                     }
-                    if (sh_async) {
-                        gpu::check(hipStreamWaitEvent(stream_, ev_sh_done_, 0));
-                    }
                     pfsync();
                     const auto t0_mp = pf_prof_en_ ? pfnow() : PFClk::time_point{};
                     if (pf_prof_en_) pf_moe_ep2 += pfdiff(t0_ep, t0_mp);
@@ -5313,7 +5297,9 @@ private:
                     rms_norm_out_batch_kernel<<<T, 256, 0, stream_>>>(
                         d_pf_moe_mixed_, m.routed_norm->p, nullptr, d_pf_moe_out_, kLatent, 1e-5f);
                     gemm_dense(m.up_proj, d_pf_moe_out_, d_pf_moe_up_, T);
-                    if (shared_needs_ar() && !do_ar_overlap) {
+                    // The routed projection is independent. Join only at the first shared consumer.
+                    if (sh_async) gpu::check(hipStreamWaitEvent(stream_, ev_sh_done_, 0));
+                    if (sh_ar_after_ep) {
                         pfsync();
                         const auto t0_sw = pf_prof_en_ ? pfnow() : PFClk::time_point{};
                         if (pf_prof_en_) pf_moe_post += pfdiff(t0_mp, t0_sw);
