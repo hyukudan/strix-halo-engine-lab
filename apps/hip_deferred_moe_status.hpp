@@ -7,6 +7,7 @@
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/serial_host_state_shadow.hpp"
 
+#include <functional>
 #include <memory>
 
 // Owned for the complete request. A token's source owners, device record,
@@ -53,13 +54,18 @@ public:
         try { strix::hip_check(hipMemsetAsync(device_,0,sizeof(host_),scope_.stream),"clear deferred MoE first-error record"); }
         catch (...) { abort();throw; }
     }
-    void complete_before_commit() {
+    void complete_before_commit(const std::function<void()>& joined_selection = {}) {
         if(!pending_)throw std::logic_error("deferred MoE completion without active token");
         try {
-            strix::hip_check(hipMemcpyAsync(&host_,device_,sizeof(host_),hipMemcpyDeviceToHost,scope_.stream),"read deferred MoE first-error record");
-            strix::hip_check(hipStreamSynchronize(scope_.stream),"drain deferred MoE token");
+            if (joined_selection) {
+                // The output owner joins this stream and validates D1 before returning.
+                joined_selection();
+            } else {
+                strix::hip_check(hipMemcpyAsync(&host_,device_,sizeof(host_),hipMemcpyDeviceToHost,scope_.stream),"read deferred MoE first-error record");
+                strix::hip_check(hipStreamSynchronize(scope_.stream),"drain deferred MoE token");
+            }
             guard_->require_original();pending_=false;
-            strix::check_deferred_moe_status(host_);
+            if (!joined_selection) strix::check_deferred_moe_status(host_);
             shadow_.publish();++completed_tokens_;
         } catch (...) {
             abort();throw;

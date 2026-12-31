@@ -42,6 +42,7 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
 # Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
 SITE_TIERS = {
+    "STRIX_SINGLE_DRAIN_GREEDY": "exact",
     # Qwen HIP dense16 rescoring changes reduction order. CLI and window gates are pending.
     "STRIX_QWEN_CLI_SCREENED_LM_HEAD": "fast",
     "STRIX_QWEN_CLI_SCREENED_LM_HEAD_BITS": "diagnostic",

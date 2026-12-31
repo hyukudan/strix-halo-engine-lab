@@ -484,7 +484,8 @@ struct HipServingGreedyBackend::Impl {
     }
 
     template<class Delivery>
-    void run(std::uint32_t token, std::uint64_t position, bool state_only, Delivery&& delivery) {
+    void run(std::uint32_t token, std::uint64_t position, bool state_only, Delivery&& delivery,
+             std::uint32_t* joined_result = nullptr) {
         admit(token, position); // Pure rejection leaves the session untouched.
         bool attempted = false;
         selected_valid=false;
@@ -492,8 +493,14 @@ struct HipServingGreedyBackend::Impl {
             serving_check(hipPeekAtLastError(), "serving preexisting HIP error");
             const HipLaunchScope active(scope);
             const auto before_commit = [&] {
-                complete();
-                delivery();
+                if (joined_result) {
+                    *joined_result = output->select_after(logits, static_cast<std::uint32_t>(model.vocab_size),
+                        position, ++epoch, scope.stream,
+                        config.deferred_moe_status ? scope.deferred_moe_status.arena_base : 0U);
+                } else {
+                    complete();
+                    delivery();
+                }
             };
             const auto dispatch = [&] {
                 attempted = true;
@@ -626,6 +633,8 @@ std::uint32_t HipServingGreedyBackend::execute_greedy(std::uint32_t token, std::
             result = impl_->screened_head->select();
             ++impl_->epoch;
         });
+    } else if (single_drain_greedy()) {
+        impl_->run(token, position, false, [] {}, &result);
     } else {
         impl_->run(token, position, false, [&] {
             result = impl_->output->select(impl_->logits, static_cast<std::uint32_t>(vocabulary), position, ++impl_->epoch);

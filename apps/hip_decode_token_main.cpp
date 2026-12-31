@@ -435,6 +435,8 @@ std::vector<RankedLogit> top_logits(
     return result;
 }
 
+using JoinedGreedyStep = std::function<std::uint32_t(std::uint32_t, std::uint64_t)>;
+
 class HipSerialGreedyStepBackend final
     : public strix::SerialGreedyStepBackend {
 public:
@@ -451,14 +453,14 @@ public:
         std::function<void(std::uint32_t)> execute_override = {}, bool track_logit_hashes = false,
         bool prepublication_completion = false, strix::HipGreedyOutput* greedy_output = nullptr,
         strix::GenerationOutputDispatcher* output_dispatcher = nullptr,
-        strix::HipScreenedGreedyOutput* screen = nullptr)
+        strix::HipScreenedGreedyOutput* screen = nullptr, JoinedGreedyStep joined_step = {})
         : compiled_(&compiled),
           session_(&session),
           resources_(&resources),
           dispatcher_(&dispatcher),
           scratch_(&scratch),
           lm_io_(&lm_io),
-          vocab_size_(vocab_size), recording_(std::move(recording)), recording_binding_(std::move(recording_binding)), recording_drain_(std::move(recording_drain)), execute_override_(std::move(execute_override)), track_logit_hashes_(track_logit_hashes), prepublication_completion_(prepublication_completion), greedy_output_(greedy_output), output_dispatcher_(output_dispatcher), screen_(screen) {
+          vocab_size_(vocab_size), recording_(std::move(recording)), recording_binding_(std::move(recording_binding)), recording_drain_(std::move(recording_drain)), execute_override_(std::move(execute_override)), track_logit_hashes_(track_logit_hashes), prepublication_completion_(prepublication_completion), greedy_output_(greedy_output), output_dispatcher_(output_dispatcher), screen_(screen), joined_step_(std::move(joined_step)) {
         if (screen_ && (!output_dispatcher_ || greedy_output_))
             throw std::logic_error("screened output requires exclusive head omission");
         if(prepublication_completion_&&!execute_override_)
@@ -526,6 +528,13 @@ public:
         const auto start = std::chrono::steady_clock::now();
         const auto committed_before = session_->committed_tokens;
         try {
+            if (joined_step_) {
+                const auto token = joined_step_(input_token, position);
+                if (recording_binding_) recording_binding_();
+                elapsed_ms_.push_back(std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count());
+                return token;
+            }
             // Keep the terminal hidden row live instead of launching the full head.
             std::optional<strix::GenerationOutputDispatcher::StateOnlyScope> omit;
             if (screen_) omit.emplace(*output_dispatcher_);
@@ -679,6 +688,7 @@ private:
     strix::HipGreedyOutput* greedy_output_ = nullptr;
     strix::GenerationOutputDispatcher* output_dispatcher_ = nullptr;
     strix::HipScreenedGreedyOutput* screen_ = nullptr;
+    JoinedGreedyStep joined_step_;
 };
 
 // One stream shared by the window owners of every request of an MTP cohort (a cohort window
@@ -6288,7 +6298,7 @@ static int run_decode_entry(
     std::uint64_t input_access_epoch = 1;
     const bool serial_target_http = strix::decode_cli::serial_moe_http(options);
     std::uint64_t serial_prompt_rows = options.tokens.size();
-    const std::function<void(std::uint32_t)> execute_native_token = [&](std::uint32_t token) {
+    const auto execute_native = [&](std::uint32_t token, const std::function<void()>& joined_selection) {
         strix::decode_cli::check_yarn_memory();
         const auto dflash_position = session.next_position;
         if (dflash_binding) dflash_binding->before_token(token, dflash_position);
@@ -6317,7 +6327,7 @@ static int run_decode_entry(
                     if (moe_overlap) moe_overlap->verify_before_commit(
                         output_dispatcher && output_dispatcher->state_only_active());
                     if (device_queue_trace) device_queue_trace->require_healthy_before_commit();
-                    deferred_moe->complete_before_commit();
+                    deferred_moe->complete_before_commit(joined_selection);
                 };
                 if (prepared_eager) static_cast<void>(strix::execute_prepared_serial_token(
                     *prepared_eager, session, deferred_moe->resources(), token, dispatcher, complete_before_commit));
@@ -6349,6 +6359,10 @@ static int run_decode_entry(
         }
         if (dflash_binding && session.next_position == dflash_position + 1U) dflash_binding->committed(dflash_position);
         strix::decode_cli::check_yarn_memory();
+    };
+
+    const std::function<void(std::uint32_t)> execute_native_token = [&](std::uint32_t token) {
+        execute_native(token, {});
     };
 
     std::unique_ptr<strix::RawBaselineRecording> raw_recording;
@@ -6852,6 +6866,21 @@ static int run_decode_entry(
                     static_cast<unsigned long long>(hash),static_cast<unsigned long long>(position));
             }
         };
+        JoinedGreedyStep joined_step;
+        if (greedy_output && deferred_moe && strix::single_drain_greedy()) {
+            joined_step = [&](std::uint32_t input, std::uint64_t position) {
+                std::optional<std::uint32_t> result;
+                execute_native(input, [&] {
+                    strix::ExecutionPhaseScope selection(strix::ExecutionPhase::selection);
+                    const auto logits = strix::resolve_execution_buffer(compiled.execution_identity,
+                        compiled.arena, memory.scratch(), lm_io.writes[0]);
+                    const auto& producer = deferred_moe->scope();
+                    result = greedy_output->select_after(logits, static_cast<std::uint32_t>(model.vocab_size),
+                        position, session.committed_tokens + 1U, producer.stream, producer.deferred_moe_status.arena_base);
+                });
+                return result.value();
+            };
+        }
         HipSerialGreedyStepBackend backend(
             compiled,
             session,
@@ -6863,7 +6892,7 @@ static int run_decode_entry(
             std::move(greedy_recording), raw_require_identity, raw_drain_or_fail,
             execute_native_token, false, options.deferred_moe_status, greedy_output.get(),
             screen || strix::decode_cli::needs_generation_output_dispatcher(options) || coop_rank
-                ? output_dispatcher.get() : nullptr, screen.get());
+                ? output_dispatcher.get() : nullptr, screen.get(), std::move(joined_step));
 
         strix::SerialStepLogitsDiagnostic serial_step_ledger(options.tokens.size()-1U,model.vocab_size);
         if(strix::mtp_step_logits_digest_enabled()) backend.set_logits_observer(

@@ -5,6 +5,8 @@
 #include "strix/indexed_attention_workspace.hpp"
 #include "strix/spec/mtp/mtp_forward_payload.hpp"
 #include "strix/spec/verify/mtp_target_window_payload.hpp"
+#include "strix/core/hip_greedy_output.hpp"
+#include "strix/deferred_moe_status.hpp"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -24,7 +26,7 @@ inline std::uint64_t align(std::uint64_t n,std::uint64_t alignment=256U) {
 }
 inline std::uint64_t selector(std::uint64_t vocabulary) {
     if(!vocabulary || vocabulary>UINT32_MAX) throw std::invalid_argument("MTP selector vocabulary differs");
-    return add(mul((vocabulary-1U)/256U+1U,16U),64U);
+    return add(mul((vocabulary-1U)/256U+1U,16U),64U + (single_drain_greedy() ? sizeof(DeferredMoeFirstError) : 0U));
 }
 struct Runtime {
     // HipMtpBuffer order; retired roles have zero storage and zero padding.
