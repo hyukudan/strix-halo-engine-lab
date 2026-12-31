@@ -3028,6 +3028,7 @@ class FlashFastCudaRunner {
     DevBuf<float> d_rlut_z_steps_, d_rlut_h_steps_;
     bool ts_1pass_enabled_ = true; // default on; override with STRIX_F422_TS_1PASS=0
     bool ts_t1_overlap_enabled_ = true; // default on; override with STRIX_F422_TS_T1_OVERLAP=0
+    bool ts_prefetch_misses_enabled_ = false; // opt-in: STRIX_F422_PREFETCH_MISSES=1
     bool ts_1pass_open_ = false;
     std::unique_ptr<gpu::Buffer<unsigned>> ts_route_view_buf_;
     std::vector<std::vector<int32_t>> ts_last_hot_;
@@ -3790,13 +3791,40 @@ class FlashFastCudaRunner {
             }
         }
 
-        // Save top-64 hottest experts for this layer (local ids for ts_dg_prefetch_landings).
+        // Save top-64 experts for next-chunk next-layer prefetch (local ids for ts_dg_prefetch_landings).
+        // With STRIX_F422_PREFETCH_MISSES=1, prioritize non-resident experts (misses from this chunk)
+        // by descending frequency, filling any remaining slots up to 64 with the hottest resident hits.
         {
-            h_hot_.assign(h_union_.begin(), h_union_.end());
-            const std::size_t keep = std::min<std::size_t>(h_hot_.size(), 64U);
-            std::partial_sort(h_hot_.begin(), h_hot_.begin() + keep, h_hot_.end(),
-                              [&](unsigned a, unsigned b) { return exp_cnt_[a] > exp_cnt_[b]; });
-            h_hot_.resize(keep);
+            constexpr std::size_t kPrefetchKeep = 64U;
+            if (ts_prefetch_misses_enabled_) {
+                h_hot_.clear();
+                h_hot_.insert(h_hot_.end(), h_misses_.begin(), h_misses_.end());
+                const std::size_t n_miss = h_hot_.size();
+                if (n_miss >= kPrefetchKeep) {
+                    std::partial_sort(h_hot_.begin(), h_hot_.begin() + kPrefetchKeep, h_hot_.end(),
+                                      [&](unsigned a, unsigned b) { return exp_cnt_[a] > exp_cnt_[b]; });
+                    h_hot_.resize(kPrefetchKeep);
+                } else {
+                    const std::size_t need = kPrefetchKeep - n_miss;
+                    h_hot_.insert(h_hot_.end(), h_hits_.begin(), h_hits_.end());
+                    const std::size_t total = h_hot_.size();
+                    const std::size_t take_hits = std::min(need, total - n_miss);
+                    if (take_hits < total - n_miss) {
+                        std::partial_sort(h_hot_.begin() + n_miss,
+                                          h_hot_.begin() + n_miss + take_hits,
+                                          h_hot_.end(),
+                                          [&](unsigned a, unsigned b) { return exp_cnt_[a] > exp_cnt_[b]; });
+                    }
+                    h_hot_.resize(n_miss + take_hits);
+                }
+            } else {
+                h_hot_.assign(h_union_.begin(), h_union_.end());
+                const std::size_t keep = std::min<std::size_t>(h_hot_.size(), kPrefetchKeep);
+                std::partial_sort(h_hot_.begin(), h_hot_.begin() + keep, h_hot_.end(),
+                                  [&](unsigned a, unsigned b) { return exp_cnt_[a] > exp_cnt_[b]; });
+                h_hot_.resize(keep);
+            }
+            const std::size_t keep = h_hot_.size();
             std::sort(h_hot_.begin(), h_hot_.end());
             auto &dst_hot = ts_last_hot_[ts_slot];
             dst_hot.resize(keep);
@@ -4597,6 +4625,7 @@ class FlashFastCudaRunner {
 #ifdef STRIX_ROW_TIERSTREAM
         ts_1pass_enabled_ = strix::envcfg::strict_flag("STRIX_F422_TS_1PASS", true);
         ts_t1_overlap_enabled_ = strix::envcfg::strict_flag("STRIX_F422_TS_T1_OVERLAP", true);
+        ts_prefetch_misses_enabled_ = strix::envcfg::strict_flag("STRIX_F422_PREFETCH_MISSES", false);
 #endif
         cuda_graphs_enabled_ = strix::envcfg::strict_flag("STRIX_F422_CUDA_GRAPHS", true);
         emb_tensor_ = &w_.require("tok_embeddings.weight", {kVocab, kD}, "BF16");

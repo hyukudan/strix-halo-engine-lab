@@ -1013,6 +1013,7 @@ Removal candidates, not proven dead.
 | `STRIX_F422_PF_MXF8` | text | off | unclassified | `README.md` |
 | `STRIX_F422_PF_PROF` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_PLAN_IU4A4` | integer | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_F422_PREFETCH_MISSES` | text | off | exact | **UNDOCUMENTED** |
 | `STRIX_F422_PROBE_HW_QUEUES` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_F422_PROF` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_Q8_HEAD_BATCH` | text | on | unclassified | `docs/toggles.md` |
