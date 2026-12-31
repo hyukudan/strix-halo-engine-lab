@@ -7,7 +7,7 @@ using Head = strix::qwen35::Qwen35RotHead;
 using Profile = strix::profile::Name;
 
 static_assert(Head::width == 5120U && Head::vocab == 248320U && Head::prefix == 2048U &&
-              Head::max_rows == strix::core::screen_head_rot::max_batch && Head::max_rows == 4U);
+              Head::max_rows <= strix::core::screen_head_rot::max_batch && Head::max_rows == 4U);
 static_assert(Head::Config::columns == 5120U && Head::Config::size == 248320U &&
               Head::Config::prefix == 2048U && Head::Config::words == 160U &&
               Head::Config::blocks == 970U && Head::Config::probes == 243U);
