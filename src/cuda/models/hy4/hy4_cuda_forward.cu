@@ -4927,7 +4927,7 @@ struct Hy4CudaForward::Impl {
 // ---- Public API ----------------------------------------------------------------------------------------------------
 
 Hy4CudaForward::Hy4CudaForward(const ForwardOptions& options) : impl_(std::make_unique<Impl>(options)) {
-    if (impl_->whole_graphs_enabled && ::strix::envcfg::flag("STRIX_HY4_CUDA_PREWARM_VERIFY_GRAPHS", false)) {
+    if (impl_->whole_graphs_enabled && !impl_->timing && ::strix::envcfg::flag("STRIX_HY4_CUDA_PREWARM_VERIFY_GRAPHS", true)) {
         impl_->prewarm_verify_graphs();
         reset();
     }

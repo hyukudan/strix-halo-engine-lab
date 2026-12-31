@@ -279,9 +279,9 @@ struct Forward::Impl {
     bool int4_g128_fp32_ref = strix::envcfg::strict_flag("STRIX_HY4_INT4_G128_FP32_REF", false);
     // Opt-in W4A4 iu4 (fwht128, v_wmma_i32_16x16x16_iu4 @ 118.8 TOPS) MoE prefill for native int4_g128 checkpoints.
     bool pf_w4a4_int4 = strix::envcfg::strict_flag("STRIX_HY4_PF_W4A4_INT4", false);
-    bool select_radix3 = strix::envcfg::strict_flag("STRIX_HY4_SELECT_RADIX3", false);
-    unsigned skeys_tile = strix::envcfg::choice("STRIX_HY4_SKEYS_TILE", {"0", "256"}, 0) ? 256U : 0U;
-    bool pf_index_wmma = strix::envcfg::strict_flag("STRIX_HY4_PF_INDEX_WMMA", false) &&
+    bool select_radix3 = strix::envcfg::strict_flag("STRIX_HY4_SELECT_RADIX3", true);
+    unsigned skeys_tile = strix::envcfg::choice("STRIX_HY4_SKEYS_TILE", {"0", "256"}, 1) ? 256U : 0U;
+    bool pf_index_wmma = strix::envcfg::strict_flag("STRIX_HY4_PF_INDEX_WMMA", true) &&
                          strix::attn_core::group_scan::wmma_device();
     // STRIX_HY4_PF_CONCAT: 0-ULP zero-copy sibling Q8A8 projection concatenation (0=off, 1=all attn siblings, 2=small siblings only).
     // Any value outside {0, 1, 2} is normalized to 0 (off).
