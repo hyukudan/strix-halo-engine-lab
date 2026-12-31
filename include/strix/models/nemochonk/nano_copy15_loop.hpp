@@ -13,6 +13,29 @@ public:
         copy_.append(committed);
     }
 
+    // Control tokens delimit independent literal source blocks.
+    template<class Tokenizer>
+    NanoCopy15Loop(std::span<const std::uint32_t> committed, const Tokenizer& tokenizer)
+        : NanoCopy15Loop(committed) {
+        views_.emplace();
+        while (!committed.empty()) {
+            const auto end = std::find_if(committed.begin(), committed.end(),
+                [&](auto id) { return tokenizer.is_special(id); });
+            const auto block = committed.first(static_cast<std::size_t>(end - committed.begin()));
+            if (!block.empty()) {
+                std::string decoded;
+                bool decoded_ok = true;
+                try { decoded = tokenizer.decode(block); } catch (...) { decoded_ok = false; }
+                views_->add_block(block, decoded_ok ? std::string_view(decoded) : std::string_view{},
+                    [&](std::string_view text) -> std::vector<std::uint32_t> {
+                        try { return tokenizer.encode(text); } catch (...) { return {}; }
+                    }, lookup::CopyViews::Input::literal);
+            }
+            if (end == committed.end()) break;
+            committed = committed.subspan(block.size() + 1);
+        }
+    }
+
     [[nodiscard]] const lookup::Index& history() const noexcept { return copy_.history(); }
 
     // A fused device draft+verify miss commits through append instead.
@@ -23,7 +46,8 @@ public:
         std::uint32_t pending, std::uint32_t& pos, std::uint32_t context_end,
         std::uint32_t remaining, std::span<const std::uint32_t> stops,
         Verify&& verify, Restore&& restore, Miss&& miss) {
-        return nano_uncoupled_copy_round(copy_, pending, pos, context_end, remaining, stops, verify, restore, miss);
+        return nano_uncoupled_copy_round(copy_, pending, pos, context_end, remaining, stops, verify, restore, miss,
+                                         views_ ? &*views_ : nullptr);
     }
 
     // pending was already emitted. Emit history()[old_pos + 1, pos) then
@@ -59,6 +83,7 @@ public:
 
 private:
     lookup::UncoupledCopy copy_;
+    std::optional<lookup::CopyViews> views_;
 };
 
 } // namespace strix::nemochonk

@@ -80,6 +80,9 @@ Tekken Tekken::from_json(std::string_view json) {
         throw std::invalid_argument("image control mismatch");
     return result;
 }
+bool Tekken::is_special(Id id) const {
+    return id < data->offset;
+}
 std::size_t Tekken::size() const {
     return data->pieces.size();
 }

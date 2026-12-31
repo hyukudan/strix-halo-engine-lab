@@ -136,6 +136,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #include "spec/adaptive_mtp_planner.hpp"
 #include "spec/round_rate_planner.hpp"
 #include "strix/models/nemochonk/nano_copy15_loop.hpp"
+#include "strix/tokenizer/tekken.hpp"
 #include "attn_core/affine_folded_kv8.hpp"
 #include "attn_core/alpha_skip_pv_share.hpp"
 #include "moe_core/gfold2_tile_queue.hpp"
@@ -21257,6 +21258,18 @@ inline int run_main(int argc, char **argv) {
         std::vector<Gap> gaps;
         size_t active = 0; // Unrepaired prefix. Retain the remaining slots until sequence teardown.
     };
+    std::optional<strix::tokenizer::Tekken> copy_tokenizer;
+    if (copy15 && strix::envcfg::nano_copy_views()) {
+        const auto root = model_dir.empty() ? std::filesystem::path(shard_paths.front()).parent_path()
+                                            : std::filesystem::path(model_dir);
+        copy_tokenizer.emplace((root / "tekken.json").string());
+        if (copy_tokenizer->size() > set.cfg.vocab)
+            throw std::runtime_error("COPY15 tokenizer exceeds target vocabulary");
+    }
+    auto seed_copy15 = [&](CopySequence &seq, std::span<const unsigned> committed) {
+        if (copy_tokenizer) seq.loop.emplace(committed, *copy_tokenizer);
+        else seq.loop.emplace(committed);
+    };
     auto try_copy15 = [&](CopySequence &seq, unsigned &pending, unsigned &position, unsigned left,
                           std::vector<unsigned> &ids, auto &emit, size_t &rounds, size_t &drafted, size_t &accepted) {
         const unsigned start = position;
@@ -21658,7 +21671,7 @@ inline int run_main(int argc, char **argv) {
                     const bool copy = !copy15 && copy_world_ok && strix::envcfg::nano_copy_ngram(mtp_draft);
                     strix::lookup::HistoryCopyRing history;
                     CopySequence sequence;
-                    if (copy15) sequence.loop.emplace(turn_prompt);
+                    if (copy15) seed_copy15(sequence, turn_prompt);
                     if (copy) history.append(turn_prompt);
                     while (tgen.size() < turn_max_tokens && tnext != set.cfg.eos_id) {
                         const unsigned remaining = unsigned(turn_max_tokens - tgen.size());
@@ -22251,7 +22264,7 @@ inline int run_main(int argc, char **argv) {
                           !profile_decode && strix::envcfg::nano_copy_ngram(mtp_draft);
         strix::lookup::HistoryCopyRing history;
         CopySequence sequence;
-        if (copy15) sequence.loop.emplace(prompt);
+        if (copy15) seed_copy15(sequence, prompt);
         if (copy) history.append(prompt);
         while (generated.size() < max_tokens && next_id != set.cfg.eos_id) {
             const unsigned remaining = unsigned(max_tokens - generated.size());

@@ -295,6 +295,9 @@ inline bool nano_copy15_graph() {
 inline bool nano_copy15_pool() {
     return envcfg::flag("STRIX_NANO_COPY15_POOL", false, EnvFlagMatch::exact);
 }
+inline bool nano_copy_views() {
+    return envcfg::flag("STRIX_NANO_COPY_VIEWS", false, EnvFlagMatch::exact);
+}
 inline bool nano_copy15() {
     return envcfg::flag("STRIX_NANO_COPY15", false, EnvFlagMatch::exact);
 }

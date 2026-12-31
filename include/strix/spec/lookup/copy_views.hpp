@@ -63,6 +63,11 @@ inline std::optional<Line> numbered(std::string_view line) {
     auto [p, ec] = std::from_chars(line.data() + start, end, number);
     if (ec != std::errc{}) return {};
     while (p != end && *p == ' ') ++p;
+    if (std::string_view(p, end).starts_with("\xe2\x86\x92")) {
+        p += 3;
+        if (p != end && *p == ' ') ++p;
+        return Line{number, std::string_view(p, end)};
+    }
     if (p == end || (*p != ':' && *p != '|' && *p != '\t')) return {};
     const bool tab = *p++ == '\t';
     if (!tab && p != end && *p == ' ') ++p; // consume one gutter space only
@@ -72,11 +77,17 @@ inline std::optional<Line> numbered(std::string_view line) {
 // Emit qualifying runs independently, preserving indentation and line endings.
 template<class Emit>
 void runs(std::string_view text, Emit emit) {
+    const auto source = text;
+    std::size_t kept = 0, start = 0, offset = 0;
     std::string body;
     std::size_t count = 0;
     std::uint64_t last = 0;
     const auto flush = [&] {
-        if (count >= 3) emit(body);
+        if (count >= 3) {
+            if (start > kept) emit(source.substr(kept, start - kept));
+            emit(body);
+            kept = offset;
+        }
         body.clear();
         count = 0;
     };
@@ -88,12 +99,15 @@ void runs(std::string_view text, Emit emit) {
         if (!row || last == std::numeric_limits<std::uint64_t>::max() || row->number != last + 1)
             flush();
         if (row) {
+            if (!count) start = offset;
             last = row->number;
             ++count;
             body += row->body;
         }
+        offset += line.size();
     }
     flush();
+    if (kept && kept < source.size()) emit(source.substr(kept));
 }
 
 template<class Emit>
@@ -113,6 +127,17 @@ struct CopyViews {
     // Use literal for source files that are themselves JSON or contain escapes.
     enum class Input { detect, literal };
     CopyChain original, plain, escaped;
+
+    // A longer continuation wins. Prefer de-numbered text on ties.
+    [[nodiscard]] HistoryCopyProposal propose(std::span<const std::uint32_t> query,
+                                              std::uint32_t room) const {
+        auto best = plain.propose(query, room);
+        for (const auto* chain : {&original, &escaped}) {
+            const auto candidate = chain->propose(query, room);
+            if (candidate.count > best.count) best = candidate;
+        }
+        return best;
+    }
 
     template<class Encode>
     void add_block(std::span<const std::uint32_t> ids, std::string_view text, Encode&& encode,
