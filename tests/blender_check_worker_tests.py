@@ -1,6 +1,7 @@
 """Host-only regressions for worker supervision and loop publication."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -149,6 +150,52 @@ class LoopTests(unittest.TestCase):
 
 
 class WorkerTests(unittest.TestCase):
+    def serve(self, frames, **kwargs):
+        output = io.StringIO()
+        server = worker.WorkerServer(**kwargs)
+        self.assertEqual(server.serve_streams(io.StringIO(frames), output), 0)
+        return [json.loads(line, parse_constant=self.fail) for line in output.getvalue().splitlines()]
+
+    def test_oversized_frame_discards_suffix_and_recovers(self):
+        ping = '{"id":2,"op":"ping"}\n'
+        with mock.patch.object(worker, "MAX_FRAME_BYTES", 512):
+            bad, wide, good = self.serve(
+                " " * 1026 + '{"op":"shutdown"}\n'
+                + '{"op":"ping","x":"' + "é" * 256 + '"}\n'
+                + ping.rjust(512)
+            )
+        for reply in (bad, wide):
+            self.assertEqual(reply["error"]["code"], "bad_json")
+        self.assertTrue(good["result"]["pong"])
+
+    def test_bad_json_recovery(self):
+        values = ("NaN", "Infinity", "-Infinity", "1e999", "[", "[" * 2000)
+        frames = "".join('{"op":"ping","args":{"x":' + v + '}}\n' for v in values)
+        *errors, good = self.serve(frames + '{"op":"ping"}\n')
+        self.assertEqual([r["error"]["code"] for r in errors], ["bad_json"] * len(values))
+        self.assertTrue(good["result"]["pong"])
+
+    def test_invalid_handler_reply_retires_worker(self):
+        for value in (float("nan"), float("inf"), -float("inf"), object()):
+            with self.subTest(value=value):
+                reply, = self.serve(
+                    '{"id":1,"op":"probe"}\n{"op":"ping"}\n',
+                    handler=lambda *_: {"score": value},
+                )
+                self.assertEqual(reply["id"], 1)
+                self.assertEqual(reply["error"]["code"], "invalid_reply")
+
+    def test_client_rejects_nonfinite_result(self):
+        for token in ("NaN", "Infinity", "-Infinity", "1e999"):
+            with self.subTest(token=token):
+                client = worker.WorkerClient()
+                frame = json.dumps({"id": 1, "ok": True, "state": worker.make_state(None),
+                                    "result": "TOKEN"}).replace('"TOKEN"', token)
+                client._proc = mock.Mock(stdin=io.StringIO(), stdout=io.StringIO(frame + "\n"))
+                client._proc.poll.return_value = None
+                with self.assertRaisesRegex(worker.WorkerCrashedError, "non-JSON"):
+                    client._send_raw("ping", {}, None, 2)
+
     def test_no_fake_load(self):
         server = worker.WorkerServer()
         for op in ("load", "eval", "export_glb"):
