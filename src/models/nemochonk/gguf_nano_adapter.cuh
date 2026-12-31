@@ -22188,7 +22188,12 @@ inline int run_main(int argc, char **argv) {
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-            if (runner.ep_device_winners) runner.ep_mapped_join.check();
+            if (runner.ep_device_winners) {
+                if (runner.ep_hooks.has_direct && runner.ep_hooks.direct_quiesce)
+                    runner.ep_hooks.direct_quiesce(runner.stream);
+                else
+                    runner.ep_mapped_join.check();
+            }
 #endif
             if (do_stats_step) {
                 expert_stats_summary = runner.summarize_expert_stats();
