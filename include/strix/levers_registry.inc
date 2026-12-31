@@ -1290,6 +1290,7 @@
 {"STRIX_HY4_VERIFY_COMBINE_FUSE", "flag", "on", "unclassified", ""},
 {"STRIX_HY4_VERIFY_Q8_GLU", "flag", "on", "unclassified", ""},
 {"STRIX_HY4_VERIFY_WINDOW", "flag", "on", "unclassified", "docs/models/hy4-flash/README.md"},
+{"STRIX_HY4_W4A8_CHUNK4", "flag", "off", "unclassified", ""},
 {"STRIX_HYBRID_ROT_LUT_CHECKPOINT", "text", "site", "fast", "docs/engine/hybrid-rot-lut-overlay.md"},
 {"STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN", "text", "site", "fast", "docs/engine/hybrid-rot-lut-overlay.md"},
 {"STRIX_HYBRID_ROT_LUT_PACK", "text", "site", "fast", "docs/engine/hybrid-rot-lut-overlay.md"},
