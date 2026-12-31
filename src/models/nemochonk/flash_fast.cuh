@@ -3884,6 +3884,7 @@ private:
     }
 
     bool has_shard_screen() const { return bool(shard_screen_); }
+    bool q8_head_batch_enabled() const { return output_head_.fmt == DenseFormat::Q8_0 && q8_head_batch_en_; }
     void set_screen_reduce(std::function<void(ShardWinner *, unsigned)> fn) {
         screen_reduce_fn_ = std::move(fn);
     }
@@ -6832,8 +6833,7 @@ private:
     void launch_lm_head_batch(const float *hidden_ptr, unsigned BM, unsigned *out_ids) {
         const unsigned lm_blocks = (head_rows_ + 3U) / 4U;
         if (BM <= ver_max_bm_ && try_screen(hidden_ptr, BM, out_ids)) return;
-        const bool batch_head = output_head_.fmt == DenseFormat::IU4 ||
-                                (output_head_.fmt == DenseFormat::Q8_0 && q8_head_batch_en_);
+        const bool batch_head = output_head_.fmt == DenseFormat::IU4 || q8_head_batch_enabled();
         if (batch_head && BM <= ver_max_bm_ &&
             (BM == 2U || BM == 3U || BM == 4U || BM == 6U || BM == 8U || BM == 16U)) {
             if (BM == 2U) launch_lm_head_tile<2>(hidden_ptr, lm_blocks);

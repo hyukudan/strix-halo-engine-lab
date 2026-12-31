@@ -1251,11 +1251,14 @@ int main(int argc, char **argv) try {
 
             // Symmetric startup capability & decode-wire negotiation (min(mine, peer) so ranks never mismatch).
             const auto req_decode_wire = fast_model.decode_wire_format();
+            // Bits 0-1 encode the decode wire. Q8 batching changes winner frame row counts.
+            constexpr std::uint32_t q8_head_batch_bit = 1U << 2;
             std::array<std::uint32_t, 4> my_caps{
                 // Replacement uses token exchanges even for long prompts. Reject mixed peers.
                 replace_rot_lut ? 0x52323446U : 0x32323446U, // "F42R" or "F422"
                 rank,
-                pair::int8_g256_wire::encode_decode_compact_wire(req_decode_wire),
+                pair::int8_g256_wire::encode_decode_compact_wire(req_decode_wire) |
+                    (fast_model.q8_head_batch_enabled() ? q8_head_batch_bit : 0U),
                 fast_model.has_shard_screen() ? 1U : 0U,
             };
             std::array<std::uint32_t, 4> peer_caps{};
@@ -1265,6 +1268,12 @@ int main(int argc, char **argv) try {
                 opened.host->abort_pair({rank, pair::FailureReason::protocol},
                                         "flash_fast pair capability handshake mismatch");
                 throw pair::ProtocolError("flash_fast pair capability mismatch. Check ranks and match STRIX_F422_ROTLUT_REPLACE on both peers.");
+            }
+            if ((my_caps[2] ^ peer_caps[2]) & q8_head_batch_bit) {
+                const std::string msg =
+                    "flash_fast: Q8 head batching mismatch; ensure STRIX_F422_Q8_HEAD_BATCH matches on both ranks";
+                opened.host->abort_pair({rank, pair::FailureReason::protocol}, msg);
+                throw pair::ProtocolError(msg);
             }
             const auto peer_decode_wire = pair::int8_g256_wire::decode_decode_compact_wire(peer_caps[2] & 3U);
             const auto agreed_decode_wire =
