@@ -172,6 +172,8 @@ SITE_TIERS = {
     "STRIX_TP2_LOCAL_PEAKS": "fast",
     # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
     "STRIX_GLM_PF_WIRE_BF16": "fast",
+    # Opt-in FP32 trellis head schedules preserve K order. Device parity pending.
+    "STRIX_GLM_CUDA_FAST_HEAD": "exact",
     # Draft HIP prefill arms. Tier eligibility only, all default off.
     "STRIX_DS41_FAST_ROUTER_WMMA": "fast",
     "STRIX_DS41_FAST_PROJECTION_WMMA": "fast",
