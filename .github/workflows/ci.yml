@@ -77,7 +77,9 @@ jobs:
       # Reads the documentation tree (also a ctest), so a documentation-only change is checked here.
       - name: Environment switch census
         shell: bash
-        run: python3 -B tools/env_switch_census.py --check --root .
+        run: |
+          python3 -B tools/env_switch_census.py --check --root .
+          python3 -B tools/levers_registry_gen.py --check
 
       - name: Check published tier throughput
         shell: bash
@@ -189,7 +191,6 @@ jobs:
           {
             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSTRIX_BACKEND_CPU=ON \
               -DPython3_EXECUTABLE="$(command -v python3)"
-            cmake --build build --parallel "$(nproc)"
             # Declare all registered names before execution; this inventory is
             # host coverage only, not native/model qualification. The names HOST_AUX_CTEST_REGEX matches
             # run in host-aux; the host-build gate proves the two parts are exactly this inventory.
@@ -197,6 +198,7 @@ jobs:
             python3 -B tools/ci/ctest_partition.py split --registered host-ctest-registered.json \
               --moved-regex "$HOST_AUX_CTEST_REGEX" \
               --kept-out host-ctest-expected.json --moved-out host-ctest-moved-to-aux.json
+            cmake --build build --parallel "$(nproc)"
             ctest --test-dir build --parallel "$(nproc)" --output-on-failure -E "$HOST_AUX_CTEST_REGEX" \
               --output-junit "$PWD/host-ctest-junit.xml"
           } 2>&1 | tee host-build.log
@@ -219,15 +221,15 @@ jobs:
         if: always()
         continue-on-error: true
         shell: bash
+        env:
+          TRIM_CACHE: ${{ job.status == 'success' }}
         run: |
-          if [[ "${{ job.status }}" == "success" ]]; then
+          if [[ -n ${CCACHE_RUN_START:-} ]]; then
             bash tools/ci/ccache_report.sh
-          else
-            ccache --show-stats
           fi
 
       - name: Save compiler cache
-        if: success() && !cancelled() && steps.cache-stats.outputs.updated == 'true'
+        if: always() && steps.restore.outputs.cache-primary-key != '' && steps.cache-stats.outputs.updated == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -539,7 +541,7 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined -no-pie"
           targets=(strix-cohort-decode-tests strix-serve-config-tests strix-serve-json-constraint-tests)
-          cmake --build build/sanitizers --parallel 2 --target "${targets[@]}"
+          cmake --build build/sanitizers --parallel 4 --target "${targets[@]}"
           for target in "${targets[@]}"; do
             ctest --test-dir build/sanitizers --output-on-failure --no-tests=error -R "^${target}$"
           done
@@ -550,10 +552,9 @@ jobs:
         continue-on-error: true
         run: bash tools/ci/ccache_report.sh
 
-      - name: Save host compiler cache on main
-        if: >-
-          success() && !cancelled() && github.ref == 'refs/heads/main' &&
-          github.event_name != 'pull_request' && steps.cache-stats.outputs.updated == 'true'
+      # Actions scopes PR saves to the merge ref, as in host-core.
+      - name: Save host compiler cache
+        if: success() && steps.host-cache.outputs.key != '' && steps.cache-stats.outputs.updated == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -564,6 +565,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.hip == 'true'
     runs-on: ubuntu-latest
+    env:
+      HIP_CONTAINER: hip-build-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -595,7 +598,9 @@ jobs:
           {
             image='rocm/dev-ubuntu-24.04@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054'
             docker pull "$image"
-            docker run --rm               -v "$PWD:/work"               -v "$HOME/.ccache-hip:/ccache"               -e CCACHE_DIR=/ccache -e CCACHE_BASEDIR=/work -e CCACHE_COMPRESS=true -e CCACHE_MAXSIZE=2G               -e CMAKE_C_COMPILER_LAUNCHER=ccache -e CMAKE_CXX_COMPILER_LAUNCHER=ccache -e CMAKE_HIP_COMPILER_LAUNCHER=ccache               -w /work               "$image"               bash -lc '
+            find "$HOME/.ccache-hip" -type f -name '*R' -printf '%P\n' | tr -d / | sort > "$RUNNER_TEMP/hip-cache-before"
+            touch "$RUNNER_TEMP/hip-cache-start"
+            docker run --rm --name "$HIP_CONTAINER"               -v "$PWD:/work"               -v "$HOME/.ccache-hip:/ccache"               -e CCACHE_DIR=/ccache -e CCACHE_BASEDIR=/work -e CCACHE_COMPRESS=true -e CCACHE_MAXSIZE=2G               -e CMAKE_C_COMPILER_LAUNCHER=ccache -e CMAKE_CXX_COMPILER_LAUNCHER=ccache -e CMAKE_HIP_COMPILER_LAUNCHER=ccache               -w /work               "$image"               bash -lc '
                 set -euo pipefail
                 apt-get update
                 # libibverbs-dev: the RoCE v2 backend (src/dist_rdma.cpp) compiles for real, not as its stub; no NIC needed.
@@ -669,12 +674,35 @@ jobs:
 
       - name: Report HIP compiler cache
         id: cache-stats
+        if: always()
         continue-on-error: true
         shell: bash
-        run: bash tools/ci/ccache_report.sh "$HOME/.ccache-hip" build/hip-ccache-stats.txt
+        run: |
+          set -euo pipefail
+          marker="$RUNNER_TEMP/hip-cache-start"
+          [[ -f "$marker" ]] || exit 0
+          # A cancelled docker client can leave the compiler writing to the bind mount.
+          running=$(docker ps -q --filter "name=^/${HIP_CONTAINER}$")
+          if [[ -n "$running" ]]; then
+            docker stop -t 10 "$HIP_CONTAINER" || true
+            if [[ -n "$(docker ps -q --filter "name=^/${HIP_CONTAINER}$")" ]]; then
+              echo "HIP container still running; skipping cache save" >&2
+              exit 0
+            fi
+          fi
+          # Either tree's snapshot may be missing. Compare result-file (R) names
+          # instead of mtimes because ccache 4.9.1 updates mtime on cache hits (LRU).
+          if [[ "${{ job.status }}" != success || ! -s build/hip-ccache-stats.txt ]]; then
+            find "$HOME/.ccache-hip" -type f -name '*R' -printf '%P\n' | tr -d / | sort > "$RUNNER_TEMP/hip-cache-after"
+            if [[ -n $(comm -13 "$RUNNER_TEMP/hip-cache-before" "$RUNNER_TEMP/hip-cache-after") ]]; then
+              echo "updated=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            bash tools/ci/ccache_report.sh "$HOME/.ccache-hip" build/hip-ccache-stats.txt
+          fi
 
       - name: Save compiler cache
-        if: success() && !cancelled() && steps.cache-stats.outputs.updated == 'true'
+        if: always() && steps.restore.outputs.cache-primary-key != '' && steps.cache-stats.outputs.updated == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:

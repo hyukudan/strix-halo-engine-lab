@@ -5,7 +5,9 @@ set -euo pipefail
 if (( $# == 0 )); then
     ccache --show-stats
     stats=$(ccache --print-stats)
-    ccache --evict-older-than "$(( $(date +%s) - CCACHE_RUN_START + 60 ))s"
+    if [[ ${TRIM_CACHE:-true} == true ]]; then
+        ccache --evict-older-than "$(( $(date +%s) - CCACHE_RUN_START + 60 ))s"
+    fi
     directory=${CCACHE_DIR:?}
 else
     directory=$1

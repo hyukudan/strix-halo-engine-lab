@@ -3,7 +3,7 @@
   split  --registered R.json --moved-regex RE --kept-out K.json --moved-out M.json
          R.json is `ctest --show-only=json-v1`. K.json gets every name RE does not match (fully), M.json every
          name it matches; both are JSON name arrays in registration order (ctest_evidence.py --expected-names).
-         Fails when either part is empty, so a renamed test cannot silently empty a job.
+         Fails when either part is empty or a kept test is disabled.
   union  --registered R.json --part K.json --part M.json [--evidence E.json ...]
          Fails unless the parts are disjoint and together equal the registered names, and every evidence receipt
          (tools/qualification/ctest_evidence.py) reports complete coverage, all requested tests passed, and
@@ -19,12 +19,12 @@ import sys
 from pathlib import Path
 
 
-def registered_names(path):
+def registered_tests(path):
     data = json.loads(Path(path).read_text(encoding='utf-8'))
     names = [row['name'] for row in data['tests']]
     if not names or len(set(names)) != len(names):
         raise ValueError(f'{path}: registered names are empty or not unique')
-    return names
+    return names, data['tests']
 
 
 def split(names, pattern):
@@ -90,11 +90,18 @@ def main(argv=None):
     up.add_argument('--evidence', action='append', default=[])
     args = ap.parse_args(argv)
     try:
-        names = registered_names(args.registered)
+        names, tests = registered_tests(args.registered)
         if args.cmd == 'split':
             kept, moved = split(names, args.moved_regex)
             if not kept or not moved:
                 print(f'split: {len(kept)} kept, {len(moved)} moved; both parts must be nonempty', file=sys.stderr)
+                return 1
+            kept_names = set(kept)
+            disabled = [test['name'] for test in tests if test['name'] in kept_names
+                        and any(prop['name'] == 'DISABLED' and prop['value']
+                                for prop in test.get('properties', []))]
+            if disabled:
+                print(f'split: DISABLED kept tests: {disabled}', file=sys.stderr)
                 return 1
             for path, part in ((args.kept_out, kept), (args.moved_out, moved)):
                 Path(path).write_text(json.dumps(part) + '\n', encoding='utf-8')

@@ -503,7 +503,7 @@ static_assert(kCtaTilesN == 8U && kCtaTilesM == 8U, "a staged unit holds 8 W til
 // one W tile) changes its schedule to 396 B of scratch (12 / 16 B inline), while the fold alone reorders both kernels;
 // this body inside the dense launch loses its one-unit-ahead fragment loads (256 VGPRs, 7 spills). Keep the two
 // bodies' arithmetic statement for statement equal (the fixtures compare both against iu4a4_rot::dot bit for bit).
-template <unsigned GroupA = rot::kGroupA>
+template <unsigned GroupA = rot::kGroupA, bool TileAtATime = false>
 __device__ __forceinline__ void block_dot(const std::uint8_t* buf, unsigned wn, unsigned wm, unsigned l16, unsigned hi, float (&acc)[kTw][kTm][8]) {
     static_assert(GroupA == 32U || GroupA == 64U, "GroupA must be 32 or 64");
     constexpr unsigned kGroups = rot::kBlock / GroupA;
@@ -513,8 +513,9 @@ __device__ __forceinline__ void block_dot(const std::uint8_t* buf, unsigned wn, 
     std::uint32_t ub[kTm];
 #pragma unroll
     for (unsigned j = 0; j < kTm; ++j) ub[j] = reinterpret_cast<const std::uint32_t*>(sd + 512U + (wm * kTm + j) * 64U)[l16];
-    if constexpr (GroupA == 64U) {
-        // Finish one weight tile at a time to bound live registers over four K16 units.
+    if constexpr (GroupA == 64U || TileAtATime) {
+        // Finish one weight tile at a time to bound live integer accumulators.
+        constexpr unsigned units = GroupA / 16U;
 #pragma unroll
         for (unsigned i = 0; i < kTw; ++i) {
             I8 t[kTm];
@@ -522,8 +523,8 @@ __device__ __forceinline__ void block_dot(const std::uint8_t* buf, unsigned wn, 
             for (unsigned g = 0; g < kGroups; ++g) {
                 I8 c[kTm] = {};
 #pragma unroll
-                for (unsigned u = 0; u < 4U; ++u) {
-                    const unsigned offset = (4U * g + u) * kUnitBytes;
+                for (unsigned u = 0; u < units; ++u) {
+                    const unsigned offset = (units * g + u) * kUnitBytes;
                     const I2 w = wl[(offset + i * 128U) / 8U];
 #pragma unroll
                     for (unsigned j = 0; j < kTm; ++j) {
@@ -944,7 +945,8 @@ __global__ __launch_bounds__(256) void grouped_gemm_kernel(Src src, Act a, unsig
     for (unsigned b = 0; b < blocks; ++b) {
         const bool more = b + 1U < blocks;
         if (more) fetch(b + 1U);
-        if (live) block_dot<GroupA>(lds + (b & 1U) * kBlockBytes, wn, wm, l16, hi, acc);
+        constexpr bool narrow = requires { requires Src::kTileAtATime; };
+        if (live) block_dot<GroupA, narrow>(lds + (b & 1U) * kBlockBytes, wn, wm, l16, hi, acc);
         if (more) put((b + 1U) & 1U);
         __syncthreads();
     }

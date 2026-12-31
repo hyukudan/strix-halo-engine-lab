@@ -2108,10 +2108,21 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
         if (thread < Chunk) s.beta[thread] = scalar;
         else if (thread < 2U * Chunk) s.decay[thread - Chunk] = expf(scalar);
     };
+    // Narrow key-major accesses stride 512 bytes, versus 4 bytes for value-major.
+    // Give each eight-key batch a fresh address dependency so the compiler cannot
+    // retain expanded load addresses across the recurrence for the final stores.
+    // The tied operand preserves the key residue and emits no device instruction.
+    constexpr bool batch_codec = G == 2U && Chunk == 4U && Storage == GdnRecurrentStorage::key_value &&
+                                 StateType != RecurrentStateType::f32;
+    auto state_sub = sub;
     float retained[K];
 #pragma unroll
-    for (unsigned j = 0; j < K; ++j)
-        retained[j] = rstate::Codec<StateType>::load(state[gwin::state_index<Storage>(value_head, sub + j * G, column, 128U)]);
+    for (unsigned j = 0; j < K; ++j) {
+        if constexpr (batch_codec) {
+            if ((j & 7U) == 0U) asm volatile("" : "+v"(state_sub) : : "memory");
+        }
+        retained[j] = rstate::Codec<StateType>::load(state[gwin::state_index<Storage>(value_head, state_sub + j * G, column, 128U)]);
+    }
     fetch(0U);
     commit(stage[0]);
     __syncthreads();
@@ -2152,8 +2163,12 @@ void gdn_prefill_lanes_kernel(GdnPrefillRows rows, std::uint32_t count, float* s
         gdn_lds_barrier();
     }
 #pragma unroll
-    for (unsigned j = 0; j < K; ++j)
-        state[gwin::state_index<Storage>(value_head, sub + j * G, column, 128U)] = rstate::Codec<StateType>::store(retained[j]);
+    for (unsigned j = 0; j < K; ++j) {
+        if constexpr (batch_codec) {
+            if ((j & 7U) == 0U) asm volatile("" : "+v"(state_sub) : : "memory");
+        }
+        state[gwin::state_index<Storage>(value_head, state_sub + j * G, column, 128U)] = rstate::Codec<StateType>::store(retained[j]);
+    }
 }
 // Gated RMSNorm, one wave per (row, head): lane l holds channels l, l+32, l+64, l+96 (gwin::key_sum tree).
 // A8: each 32-channel part is also one dense A8 block of the out projection's input; the wave quantizes it

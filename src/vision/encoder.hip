@@ -758,7 +758,7 @@ struct BidirPolicy {
     // The encoder never splits K. Each wave still owns the same 16 consecutive
     // queries with the same first and last active 16-key tiles in ascending order.
     static constexpr bool wide_pair = Terms == 2 && DP >= 80 && DP < 128;
-    // DP=128 one-term: 8 waves (128 positions, Split=1, per_thread=1, LDS 18,688 B, live ~224 VGPRs -> 6 waves/SIMD).
+    // DP=128 one-term: 8 waves (128 positions, Split=1, per_thread=1, LDS 18,688 B, allow five waves/SIMD for the mask temporaries).
     // DP=128 two-term: Split=2 across 8 waves (64 positions, frags=4, per_thread=1, LDS 27,136 B, cap at 5 waves/SIMD)
     // to keep the low-term Q/O fragments inside the 256-VGPR wave32 file without spilling.
     static constexpr bool wide_two = Terms == 2 && DP == 128;
@@ -766,7 +766,7 @@ struct BidirPolicy {
     static constexpr unsigned positions = wide_two ? 64U : (DP == 128 || wide_pair ? 128U : 64U);
     using Shape = attn_core::dense::Shape<DP, 1, split, positions>;
     static_assert((!wide_pair && !wide_two) || Shape::per_thread == 1);
-    static constexpr unsigned kWavesPerEu = (wide_pair || wide_two) ? 5U :
+    static constexpr unsigned kWavesPerEu = (wide_pair || DP == 128) ? 5U :
         attn_core::dense::occupancy_target(Shape::frags, Shape::per_thread, Terms, Shape::waves);
     static constexpr float kInvSqrt = D == 64U    ? 0.125F
                                     : D == 72U  ? 0.11785113019775792F
