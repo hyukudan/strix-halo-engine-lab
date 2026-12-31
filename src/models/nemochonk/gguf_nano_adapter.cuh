@@ -20877,9 +20877,13 @@ inline int run_main(int argc, char **argv) {
             runner.decode_mode == NanoRunner::DecodeMode::solo,
             concurrency, full_width_solo_compute, runner.tp2_moe)) {
 #ifdef __HIPCC__
-        if (runner.mtp_drafter && nano_w2_pair_sparse::requested_mode() == "1")
-            std::cerr << "warning: STRIX_NANO_W2_PAIR_SPARSE=1 cannot replace MTP W2 on this route; "
+        if (runner.mtp_drafter) {
+            const auto mode = nano_w2_pair_sparse::requested_mode();
+            std::cerr << "warning: STRIX_NANO_W2_PAIR_SPARSE="
+                      << (mode.empty() ? "<default>" : std::string(mode))
+                      << " cannot replace MTP W2 on this route; "
                          "single-row packing may retain an extra W2 copy (0 disables packing)\n";
+        }
 #endif
         prepare_pair_down(runner.store, set.cfg.experts, runner.stream);
         if (runner.mtp_drafter)

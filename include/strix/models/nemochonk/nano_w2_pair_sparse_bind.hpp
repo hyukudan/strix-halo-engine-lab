@@ -118,11 +118,12 @@ inline bool wide_requested() {
 }
 
 inline bool mtp_requested() {
+    if (!enabled()) return false;
     const auto mode = requested_mode();
 #if defined(__HIPCC__)
-    if (mode.empty()) return enabled();
+    if (mode.empty()) return true;
 #endif
-    return (mode == "1" || mode == "1-mtp") && enabled();
+    return mode == "1" || mode == "1-mtp" || mode == "true" || mode == "on" || mode == "yes";
 }
 
 // The draft store has a single routed block at its checkpoint index.
