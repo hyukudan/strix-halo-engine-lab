@@ -3076,7 +3076,7 @@ static int run_decode_entry(
         strix::build_serial_execution_tensor_requirements(compiled.execution));
     strix::qsa_input_prefetch::validate_tensor_access(qsa_prefetch_plan,manifest,compiled.execution,tensor_access);
     strix::shared_expert_prefetch::validate_tensor_access(shared_prefetch_plan,manifest,compiled.execution,tensor_access);
-    strix::decode_cli::validate_prompt_tensor_contract(options,manifest,compiled,tensor_access);
+    strix::decode_cli::validate_prompt_tensor_contract(options,model,manifest,compiled,tensor_access);
     const auto hc_next_tile_plan = strix::hc_projection_prefetch::build_plan(
         model, manifest, compiled, tensor_access, options.prefetch_hc_projection_next_tile);
 

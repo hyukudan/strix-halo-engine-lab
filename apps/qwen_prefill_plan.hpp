@@ -66,7 +66,7 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     const auto index = build_model_tensor_index(manifest);
     const auto access = compile_execution_tensor_access_plan(compiled.execution, manifest, index,
         build_serial_execution_tensor_requirements(compiled.execution));
-    validate_prompt_tensor_contract(options,manifest,compiled,access);
+    validate_prompt_tensor_contract(options,model,manifest,compiled,access);
     const auto make_plan = [&](std::uint32_t rows) {
         return compile_known_prefix_prefill(model, compiled, manifest, access,
             {rows,true,true,true,!options.teacher_prompt_route || options.known_prefix_expert_union,
