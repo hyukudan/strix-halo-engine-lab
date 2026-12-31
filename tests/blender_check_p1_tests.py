@@ -324,7 +324,7 @@ class TestInnerSearch(unittest.TestCase):
 
     def test_search_rejects_more_than_8_controls(self) -> None:
         specs = [search.ControlSpec(f"c{i}", -1.0, 1.0, step=1.0) for i in range(9)]
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "^At most 8 controls allowed, got 9$"):
             search.pattern_search(specs, {}, lambda c, t: {"ok": True, "score": 0.0})
 
 
@@ -475,13 +475,13 @@ class TestWorkerProtocol(unittest.TestCase):
             "    return {'ok': True}\n"
             "raise SystemExit(run_worker_server(handler=h))\n"
         )
-        with worker.WorkerClient(cmd=[sys.executable, "-c", code], timeout_s=0.4, auto_restart_on_timeout=True) as w:
+        with worker.WorkerClient(cmd=[sys.executable, "-c", code], timeout_s=5.0, auto_restart_on_timeout=True) as w:
             r_load = w.call("load", {"path": "x.glb", "asset_sha256": "deadbeef", "controls": {"jaw": 5.0}})
             self.assertTrue(r_load["ok"])
             old_pid = w.call("ping")["result"]["pid"]
 
             with self.assertRaises(worker.WorkerTimeoutError):
-                w.call("hang")
+                w.call("hang", timeout_s=0.4)
 
             self.assertEqual(w.restart_count, 1)
             new_state = w.call("get_state")["result"]
