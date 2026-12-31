@@ -596,6 +596,21 @@ int main() {
               "known-prefix expert union requires resolved A8/grouped Q5_1/slot-parallel/D1");
       }
     }
+    {
+        Options ar{};
+        ar.generate_tokens = 2;
+        expect(plain_device_greedy(ar) && !known_prefix_device_greedy(ar), "plain AR scalar admission");
+        ar.known_prefix_window = true;
+        expect(known_prefix_device_greedy(ar), "known prompt scalar continuation");
+        ar.mtp.enabled = true;
+        expect(!plain_device_greedy(ar), "MTP owns its window selector");
+        ar.mtp.enabled = false;
+        ar.logprob_token_ids.push_back(1);
+        expect(!plain_device_greedy(ar), "logprob requests retain full logits");
+        ar.logprob_token_ids.clear();
+        ar.validation_final_state_path = "state";
+        expect(!plain_device_greedy(ar), "final state validation retains incumbent output");
+    }
     expect(!needs_generation_output_dispatcher(defaults), "ordinary CPU output does not construct an output wrapper");
     { auto state = paired_prompt; state.known_prefix_output_policy = KnownWindowOutputPolicy::state_only;
       expect(needs_generation_output_dispatcher(state) && !state.gpu_greedy_token,

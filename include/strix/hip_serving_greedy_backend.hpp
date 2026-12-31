@@ -10,6 +10,17 @@
 #include <memory>
 
 namespace strix {
+// Single-row Q8 greedy selector. The caller completes the state-only
+// producer before selection and keeps the model and scratch arena live.
+class HipScreenedGreedyOutput {
+public:
+    virtual ~HipScreenedGreedyOutput() = default;
+    virtual std::uint32_t select() = 0;
+    static std::unique_ptr<HipScreenedGreedyOutput> create(
+        const CompiledSerialExecution&, const ModelContract&, const HipLauncherCatalogConfig&,
+        const ExecutionRuntimeResources&, hipStream_t, bool tiered);
+};
+
 class HipServingPrefixCache;
 class HipSetupQuiescenceGuard;
 struct HipServingPrefillPlan {

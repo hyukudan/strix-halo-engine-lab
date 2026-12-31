@@ -21,6 +21,9 @@
 #include "strix/qwen_prefill_pipeline.hpp"
 #include "strix/qwen_allon.hpp"
 #include "strix/batch_nested_prefill.hpp"
+#include "strix/prompt_terminal_diagnostics.hpp"
+#include "strix/spec/mtp/mtp_logits_dump.hpp"
+#include "strix/spec/mtp/mtp_step_logits_digest.hpp"
 #include "strix/hip_known_prefix_window.hpp"
 #include "spec/mtp/hip/hip_mtp_window_graph.hpp"
 #include "strix/hip_qwen_rotary_table.hpp"
@@ -2052,10 +2055,13 @@ struct HipKnownPrefixWindow::Impl {
         // STRIX_LM_HEAD_COHORT_A8_WMMA=1. A cohort admits the wide head only when every member agrees (cohort_wide_step).
         head_config.cohort_rows_a8_wmma=config.product_tier_fast;
         const bool tiered = core::tiered_head::resolve().enabled;
-        if(!screened_head && (config.product_tier_fast || tiered) && config.prefetch_q8_lm_head &&
+        const bool screen_allowed = !mtp_logits_digest_enabled() && !mtp_step_logits_digest_enabled() &&
+                                    !mtp_logits_dump_enabled() && !prompt_terminal_digest_enabled();
+        const bool screen_requested = screen_allowed && !tiered &&
+                                      strix::envcfg::flag("STRIX_QWEN_PREFIX_SCREENED_LM_HEAD", false);
+        if(!screened_head && screen_allowed && (config.product_tier_fast || tiered) && config.prefetch_q8_lm_head &&
             config.activation==HipActivationStorage::bf16) {
-            const bool screen_on=core::screened_head_plan::enabled() &&
-                strix::envcfg::flag("STRIX_QWEN_PREFIX_SCREENED_LM_HEAD",false);
+            const bool screen_on=screen_requested && core::screened_head_plan::enabled();
             if((tiered || screen_on) && resources.model_manifest && resources.model_weights) {
                 for(std::size_t ti=0;ti<resources.model_manifest->tensors.size();++ti) {
                     const auto& mt=resources.model_manifest->tensors[ti];
@@ -2087,6 +2093,9 @@ struct HipKnownPrefixWindow::Impl {
                 }
             }
         }
+        if (screen_requested)
+            std::fprintf(stderr, "qwen window screened head rows=%u resident=%u\n",
+                static_cast<unsigned>(window.logical_rows), screened_head ? 1U : 0U);
         const auto variant=window.logical_rows==2U?KnownWindowR2Variant::lm_head_q8_prefetch8_rows2_v1:
             window.logical_rows==4U?KnownWindowR2Variant::lm_head_q8_prefetch8_rows4_v1:KnownWindowR2Variant::lm_head_q8_prefetch8_rows8_v1;
         rows_entries.push_back({variant,this,
