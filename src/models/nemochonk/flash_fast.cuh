@@ -4508,11 +4508,12 @@ private:
             const bool do_ar_overlap = pf_ar_overlap_en_ && direct_ready &&
                                        fl.has_moe && (std::size_t(T) * kD >= 1024U) &&
                                        (std::size_t(T) * kLatent > 8U * kLatent);
-            const bool sh_async = fl.has_moe && sh_overlap_en_ && w4a16_en_ &&
+            // Scheduling: sh_async would defer the shared all-reduce until after EP;
+            // when sh_ar_before_ep can overlap it with the routed suffix, keep shared GEMMs on stream_.
+            const bool sh_ar_before_ep = do_ar_overlap && shared_needs_ar();
+            const bool sh_async = fl.has_moe && sh_overlap_en_ && !sh_ar_before_ep && w4a16_en_ &&
                                   fl.moe->shared_w1.fmt == DenseFormat::IU4 &&
                                   fl.moe->shared_w2.fmt == DenseFormat::IU4;
-            // Only the synchronous sharded path reduces shared output over the routed suffix.
-            const bool sh_ar_before_ep = do_ar_overlap && shared_needs_ar() && !sh_async;
             const bool sh_ar_after_ep = shared_needs_ar() && !sh_ar_before_ep;
             const bool split_routed = sh_async || sh_ar_before_ep;
             const std::size_t attn_next_b = sh_ar_before_ep ? tp_wire_bytes : ep_wire_bytes;
