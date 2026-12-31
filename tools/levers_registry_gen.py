@@ -45,6 +45,7 @@ SITE_TIERS = {
     # NemoChonk CUDA dense_iu4: keep MoE router gate weights in BF16 to avoid route flips (~0.14 GiB). Default off.
     "STRIX_F422_ROUTER_BF16": "fast",
     "STRIX_DIST_GPU_SLIDING_WINDOW": "exact",
+    "STRIX_F422_NO_MTP_SINGLE_ROW": "exact",
     "STRIX_SINGLE_DRAIN_GREEDY": "exact",
     # Opt-in NVML physical VRAM sizing for NemoChonk CUDA --fast on Windows WDDM (placement/capacity only).
     "STRIX_F422_VRAM_NVML": "exact",

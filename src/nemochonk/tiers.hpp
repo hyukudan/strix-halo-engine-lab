@@ -193,6 +193,33 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
     limits.skew_aware = !seed.hot.empty();
     limits.fixed_ids = seed.pinned;
     auto hot = seed.order();
+    // TierStream's moe_tiers.hpp ignores limits.weights whenever skew_aware is
+    // true, allowing a residency seed captured during an MTP run to keep the
+    // demoted MTP-off layer (weight == 1U) resident ahead of trunk layers.
+    // Preserve global skew-aware ordering across trunk layers while demoting
+    // explicit min-weight (1U) layers to the tail and dropping them from fixed_ids.
+    const bool has_demoted = std::find(limits.weights.begin(), limits.weights.end(), 1U) != limits.weights.end() &&
+                             std::any_of(limits.weights.begin(), limits.weights.end(),
+                                         [](uint32_t w) { return w > 1U; });
+    if (has_demoted && d && ts_desc_n_layers(d) == int(layers)) {
+        std::vector<uint8_t> is_demoted(hot.size(), 0U);
+        uint32_t base = 0;
+        for (unsigned l = 0; l < layers; ++l) {
+            const uint32_t n = uint32_t(ts_desc_layer_units(d, int(l)));
+            if (limits.weights[l] == 1U) {
+                const uint32_t end = std::min<uint32_t>(base + n, uint32_t(is_demoted.size()));
+                std::fill(is_demoted.begin() + base, is_demoted.begin() + end, 1U);
+            }
+            base += n;
+        }
+        auto demoted_id = [&](uint32_t k) { return k < is_demoted.size() && is_demoted[k] != 0U; };
+        if (limits.skew_aware) {
+            std::stable_partition(hot.begin(), hot.end(), [&](uint32_t k) { return !demoted_id(k); });
+        }
+        limits.fixed_ids.erase(
+            std::remove_if(limits.fixed_ids.begin(), limits.fixed_ids.end(), demoted_id),
+            limits.fixed_ids.end());
+    }
     ts_status status = TS_OK;
 #ifdef __HIPCC__
     auto pool = std::min(device, host);

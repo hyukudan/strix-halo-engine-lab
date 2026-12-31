@@ -2045,7 +2045,10 @@ int main(int argc, char **argv) try {
                 options.layer_weights = strix::nemochonk::tier_profile().layer_weights;
             if (mtp_k == 0U && options.layer_weights.size() == 37U)
                 options.layer_weights[36] = 1U; // min non-zero weight; frees ~3.1 GiB VRAM + ~160 RAM slots
-            options.rows = serial ? 1 : 1 + depth;
+            const bool no_mtp_single_row =
+                (mtp_k == 0U) &&
+                strix::envcfg::flag("STRIX_F422_NO_MTP_SINGLE_ROW", false, strix::EnvFlagMatch::exact);
+            options.rows = (serial || no_mtp_single_row) ? 1U : (1U + depth);
             options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);
             options.explicit_ram = (ram != 0);
             options.single_pass_tokens = fast_model.ts_1pass_enabled();
@@ -2086,7 +2089,7 @@ int main(int argc, char **argv) try {
                 std::error_code ec;
                 std::filesystem::remove(temp_desc_path, ec);
             }
-            fast_model.set_tierstream_bank(ts_bank.get());
+            fast_model.set_tierstream_bank(ts_bank.get(), options.rows);
             if (!rot_lut_widths.empty())
                 fast_model.set_rot_lut_ts_widths(rot_lut_widths);
         }

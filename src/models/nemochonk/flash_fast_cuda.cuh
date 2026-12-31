@@ -3009,6 +3009,7 @@ class FlashFastCudaRunner {
         std::size_t w2_offset = kW2WOff;
     };
     gpu::GatedBank *ts_bank_ = nullptr;
+    unsigned ts_max_rows_ = 4U;
     tier::HintPriorRecorder *hint_prior_recorder_ = nullptr;
     ts_dg_device_view ts_view_{};
     unsigned rot_lut_ts_bits_ = 0;
@@ -4452,7 +4453,7 @@ class FlashFastCudaRunner {
                 }
             }
         } ts_pass_guard{};
-        if (ts_bank_ && ts_1pass_enabled_ && T <= 4U) {
+        if (ts_bank_ && ts_1pass_enabled_ && T <= ts_max_rows_) {
             unsigned ts_trunk_moe = 0U;
             for (const auto &L : layers_)
                 if (L.has_moe && L.moe->slot >= ts_slot_offset_ &&
@@ -4784,10 +4785,11 @@ class FlashFastCudaRunner {
                   << " (expert=" << ts_layout_.expert_bytes << " B, w1=" << ts_layout_.w1_bytes
                   << " B, w2_off=" << ts_layout_.w2_offset << " B)\n";
     }
-    void set_tierstream_bank(gpu::GatedBank *bank) {
+    void set_tierstream_bank(gpu::GatedBank *bank, unsigned max_rows = 4U) {
         destroy_decode_graph();
         if (!ts_layouts_.empty()) set_rot_lut_ts_bits(0U);
         ts_bank_ = bank;
+        ts_max_rows_ = std::clamp(max_rows, 1U, kMaxVerifyGraphBm);
         if (bank) {
             (void)bank->set_single_pass_tokens(ts_1pass_enabled_);
             gpu::checked(ts_dg_get_device_view(bank->context(), &ts_view_));

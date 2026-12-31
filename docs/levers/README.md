@@ -1009,6 +1009,7 @@ Removal candidates, not proven dead.
 | `STRIX_F422_MAPPED_JOIN` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_MTP_PROF` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_MXFP4_MULTI` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_F422_NO_MTP_SINGLE_ROW` | flag | off | exact | **UNDOCUMENTED** |
 | `STRIX_F422_PF_AR_OVERLAP` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_PF_MISS_LOG` | text | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_F422_PF_MXF8` | text | off | unclassified | `README.md` |
