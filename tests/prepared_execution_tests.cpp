@@ -676,9 +676,10 @@ void ple_between_call_rejection() {
         const auto before = session;
         const auto starts = data.ple_backend.start_calls;
         mutate();
+        bool validated = true;
         PleTrace rejected(data.ple_backend);
         require(rejects([&] { static_cast<void>(strix::execute_prepared_serial_token(
-                    prepared, session, data.resources, 3U, rejected)); }) &&
+                    prepared, session, data.resources, 3U, rejected, {}, &validated)); }) && !validated &&
                 rejected.trace.calls.empty() && data.ple_backend.start_calls == starts &&
                 !data.ple_prefetch.active && !data.ple_backend.active, name);
         same_session(session, before);
@@ -738,9 +739,10 @@ void ple_failure_boundaries() {
         strix::PreparedEagerExecution prepared(fixture.compiled, data.resources, fixture.request, fixture.owner);
         auto session = initial_session(fixture, prepared); const auto before = session;
         data.ple_backend.start_failure = failure;
+        bool validated = false;
         PleTrace dispatcher(data.ple_backend);
         require(rejects([&] { static_cast<void>(strix::execute_prepared_serial_token(
-            prepared, session, data.resources, 3U, dispatcher)); }) && dispatcher.trace.calls.empty() &&
+            prepared, session, data.resources, 3U, dispatcher, {}, &validated)); }) && validated && dispatcher.trace.calls.empty() &&
             data.ple_backend.start_calls == 1U && data.ple_backend.cancel_calls == 0U &&
             !data.ple_prefetch.active && !data.ple_backend.active,
             "PLE start failure crossed its pre-dispatch transaction boundary");
