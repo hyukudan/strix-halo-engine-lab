@@ -12,6 +12,27 @@
 
 namespace strix::dist {
 
+namespace link {
+struct ExchangeDigests;
+
+// Optional borrowed-buffer contract for a run of bulk chunks.
+class PipelinedExchange {
+public:
+    // The same exchange for a run of bulk chunks: it returns when `out` is handed to the driver and `in` has arrived,
+    // without waiting for the peer's acknowledgement of `out`. `out` is not copied: it must stay unchanged until
+    // settle_pipelined() returns. `last`: no further chunk follows before the settle (its acknowledgement is not delayed).
+    virtual void exchange_pipelined(std::span<const std::byte> out, std::span<std::byte> in, bool last, ExchangeDigests* digests) = 0;
+    // Every pipelined chunk is acknowledged by the peer (or the transport failed by name): the buffers are the caller's again.
+    virtual void settle_pipelined() = 0;
+    // The owner of the pipelined buffers is about to free them: after a failure (no settle) no thread of the transport
+    // reads them once this returns.
+    virtual void release_pipelined() noexcept = 0;
+
+protected:
+    ~PipelinedExchange() = default;
+};
+} // namespace link
+
 // Moves whole messages (payload + trailer) between the two ranks, in order. Payloads are host memory.
 // Backends: an in-process pair (two ranks in one process, the emulated two-node setup), TCP (bring-up and
 // debugging) and the host path of USB4 streams (striped over the streams of a cable).
@@ -104,6 +125,8 @@ public:
     // checksum per unit, lost or damaged units resent), so a consumer may use it before any later check of its own.
     // False unless the backend proves it: a layer above must then verify a payload before it publishes it.
     [[nodiscard]] virtual bool verifies_delivery() const noexcept { return false; }
+    // Non-owning, valid for this transport's lifetime. Unsupported backends keep synchronous exchange.
+    [[nodiscard]] virtual link::PipelinedExchange* pipelined_exchange() noexcept { return nullptr; }
     // Whether both ends of the link live in this process (dist::memory_pair: both ranks of a pair program on one node
     // and one device). A device-waited exchange (xport::Channel: a stream wait packet per received frame) is not
     // admitted on such a link: the two ranks' waits and producers share one device's queues, and the exchange is a

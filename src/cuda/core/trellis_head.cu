@@ -1,4 +1,5 @@
 #include "trellis_head.cuh"
+#include "strix/env_flags.hpp"
 #include "few_row_schedule.hpp"
 #include "dense/trellis_row_mma.cuh"
 #include "head_argmax.cuh"
@@ -27,7 +28,18 @@ cudaError_t enqueue_head(HeadShape shape,const HeadWeights& h,const float* x,flo
     if(!shape.hidden||shape.hidden%128||!shape.vocab||shape.vocab%128||!h.decoded||!h.suh||!h.svh||!x||!logits||!rows||rows>64||!ws||reinterpret_cast<std::uintptr_t>(ws)%256||bytes<head_workspace_bytes(shape,rows))return cudaErrorInvalidValue;
     auto* operand=static_cast<U16*>(ws);auto* raw=reinterpret_cast<float*>(static_cast<char*>(ws)+((std::size_t(rows)*shape.hidden*2+255)&~std::size_t(255)));
     input_transform<<<(rows*(shape.hidden/128)+7)/8,256,0,s>>>(x,operand,h.suh,rows,shape.hidden);
-    projection_reference<<<unsigned((std::size_t(rows)*shape.vocab+255)/256),256,0,s>>>(nullptr,operand,h.decoded,raw,rows,shape.hidden,shape.vocab,false);
+    // Both staged schedules keep the reference's ascending FP32 FMA chain.
+    static const bool fast = ::strix::envcfg::flag("STRIX_GLM_CUDA_FAST_HEAD", false, ::strix::EnvFlagMatch::exact);
+    if (fast && rows <= 4 && shape.hidden % 256 == 0) {
+        projection_fp32_row<<<dim3((shape.vocab+255)/256,rows),256,0,s>>>(
+            nullptr,operand,h.decoded,raw,shape.hidden,shape.vocab,false);
+    } else if (fast) {
+        projection_fp32_tiled<<<dim3((shape.vocab+31)/32,(rows+7)/8),128,0,s>>>(
+            nullptr,operand,h.decoded,raw,rows,shape.hidden,shape.vocab,false);
+    } else {
+        projection_reference<<<unsigned((std::size_t(rows)*shape.vocab+255)/256),256,0,s>>>(
+            nullptr,operand,h.decoded,raw,rows,shape.hidden,shape.vocab,false);
+    }
     output_transform<<<(rows*(shape.vocab/128)+7)/8,256,0,s>>>(raw,logits,h.svh,rows,shape.vocab);
     return cudaGetLastError();
 }

@@ -97,6 +97,24 @@ constexpr bool has_ts_dg_winpf_set() noexcept {
     };
 }
 
+template<class Context>
+constexpr bool has_ts_dg_make_resident_weighted() noexcept {
+    return requires(Context *ctx, int g, const int32_t *ids, const uint32_t *weights, int n) {
+        ts_dg_make_resident_weighted(ctx, g, ids, weights, n);
+    };
+}
+
+template<class Context>
+inline ss_status call_ts_dg_make_resident_weighted(
+    Context *ctx, int g, const int32_t *ids, const uint32_t *weights, int n) {
+    if constexpr (has_ts_dg_make_resident_weighted<Context>()) {
+        return ts_dg_make_resident_weighted(ctx, g, ids, weights, n);
+    } else {
+        (void)weights;
+        return ts_dg_make_resident(ctx, g, ids, n);
+    }
+}
+
 inline uint64_t parse_hex_u64(const std::string &hex) {
     if (hex.size() != 16U)
         throw std::invalid_argument("descriptor hash entry must be 16 hex chars");
@@ -382,6 +400,7 @@ class GatedBank {
     int g = -1;
     bool open = false;
     std::vector<int32_t> held;
+    std::vector<uint32_t> held_weights;
     std::chrono::steady_clock::duration waited{};
     struct Wait {
         GatedBank &bank;
@@ -782,6 +801,44 @@ class GatedBank {
         }
         checked(status);
         return taken;
+    }
+    // Between tokens. Like hold(), but forwards per-id prompt hit weights to
+    // ts_dg_make_resident_weighted when available at compile time; otherwise
+    // falls back to unweighted hold().
+    size_t hold_weighted(unsigned layer, std::span<const unsigned> ids,
+                         std::span<const uint32_t> weights, size_t limit) {
+        if (weights.empty())
+            return hold(layer, ids, limit);
+        if (weights.size() != ids.size())
+            throw std::invalid_argument("GatedBank::hold_weighted weights/ids size mismatch");
+        if constexpr (!detail::has_ts_dg_make_resident_weighted<ts_ctx>()) {
+            return hold(layer, ids, limit);
+        } else {
+            Wait wait{*this};
+            g = gated(layer);
+            held.clear();
+            held_weights.clear();
+            size_t taken = std::min(limit, ids.size());
+            for (size_t i = 0; i < taken; ++i) {
+                if (ids[i] - first < units) {
+                    held.push_back(int32_t(ids[i] - first));
+                    held_weights.push_back(weights[i]);
+                }
+            }
+            if (held.empty()) {
+                g = -1;
+                return taken;
+            }
+            gate.join_rows();
+            auto status = detail::call_ts_dg_make_resident_weighted(
+                ctx.get(), g, held.data(), held_weights.data(), int(held.size()));
+            if (status == TS_E_CAPACITY) {
+                g = -1;
+                return 0;
+            }
+            checked(status);
+            return taken;
+        }
     }
     void release() {
         if (g < 0)

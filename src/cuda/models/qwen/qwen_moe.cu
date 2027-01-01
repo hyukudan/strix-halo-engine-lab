@@ -225,9 +225,9 @@ void enqueue_prologue(const Rows& v, std::uint32_t rows, std::uint32_t clear_wor
 }
 void enqueue_csr(const Rows& v, std::uint32_t rows, cudaStream_t s, std::uint32_t rows_per_tile) {
     if (rows * top_k > 65535U * 32U) throw std::invalid_argument("MoE CSR rows");
-    if (rows_per_tile == tile_rows) csr_kernel<tile_rows><<<1, 1024, 0, s>>>(v, rows);
+    if (rows_per_tile == tile_rows) launch_csr<tile_rows>(v, rows, s);
     else if (rows_per_tile == ::strix::cuda::core::native_mma::kWideRows)
-        csr_kernel<::strix::cuda::core::native_mma::kWideRows><<<1, 1024, 0, s>>>(v, rows);
+        launch_csr<::strix::cuda::core::native_mma::kWideRows>(v, rows, s);
     else throw std::invalid_argument("MoE CSR tile rows");
     check(cudaGetLastError(), "MoE CSR");
 }

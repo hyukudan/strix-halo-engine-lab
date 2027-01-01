@@ -19,6 +19,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/models/nemochonk/nano_pf_side_overlap.hpp"
 #include "strix/models/nemochonk/nano_launch_defaults.hpp"
+#include "strix/weight/tensor_rank.hpp"
 #include "strix/core/ep2_graph_cache_key.hpp"
 #include "strix/serve/packed_segments.hpp"
 #include "strix/core/prefill_chunk_policy.hpp"
@@ -98,7 +99,6 @@
 #include "strix/hip/core/moe_regw_pf.cuh"
 #include "strix/models/nemochonk/nano_dsa_bind.hpp"
 #include "models/nemochonk/nano_hip_pf.cuh"
-#include "strix/weight/tensor_rank.hpp"
 #include "strix/weight/formats/bf16_exponent_band.hpp"
 #ifdef STRIX_NANO_USE_HIPBLAS
 #include <hipblas/hipblas.h>

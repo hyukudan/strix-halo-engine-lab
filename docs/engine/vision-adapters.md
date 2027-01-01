@@ -14,6 +14,18 @@ what is specific to its tower and runs nothing itself.
 
 The interface is `strix::vision::VisionAdapter` (`include/strix/vision/adapter.hpp`). Shared code names no family.
 
+## CUDA tensor attention
+
+Set `STRIX_CUDA_VISION_FLASH=1` before startup to try shared bidirectional flash
+on the CUDA tensor path. Full-core builds accept aligned D64 and D128 heads.
+Other shapes and standalone tower builds retain compensated cuBLAS attention.
+Unset the switch or set it to `0` (default) and restart to restore cuBLAS.
+The scalar tower is unchanged.
+
+This FAST candidate rounds operands to BF16 and uses FP32 online softmax.
+It reuses the existing scratch reservation without writing a score matrix.
+Low-contrast tile fidelity, the quality gate and workload timing remain pending.
+
 ## Writing an adapter
 
 1. **Validate the file.** A strict validator in the family's model source (metadata keys and types, value ranges,

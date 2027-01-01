@@ -2704,7 +2704,8 @@ void validate_q51_slot_kernel_id(std::string_view id, const HipMoeExpertsLaunche
 
 PreparedMoeExperts prepare_moe_experts(
     const ExecutionDispatchContext& context,
-    void* user_data, bool consume_producer_status = false) {
+    void* user_data, bool consume_producer_status = false,
+    const RoutedTensors* layer_tensors = nullptr) {
     if (context.op !=
         SerialOp::moe_experts) {
         throw std::invalid_argument(
@@ -2825,14 +2826,8 @@ PreparedMoeExperts prepare_moe_experts(
             "HIP routed-expert buffers are undersized");
     }
 
-    const auto& access =
-        resolve_dispatch_tensor_access(
-            context, 0);
-    const auto tensors =
-        identify_tensors(
-            context,
-            access,
-            config);
+    const auto tensors = layer_tensors ? *layer_tensors :
+        identify_tensors(context, resolve_dispatch_tensor_access(context, 0), config);
 
     if (tensors.fused_gate_up) {
         validate_tensor(
@@ -3978,7 +3973,8 @@ hipStream_t known_moe_rows_stream() {
 }
 // striped_weights: the caller checks the row stripes against every weight tensor once.
 KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchContext> rows,
-    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& extra, bool striped_weights = false) {
+    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& extra, bool striped_weights = false,
+    std::optional<RoutedTensors>* layer_cache = nullptr) {
     if (config.expansion.active())
         throw std::invalid_argument("MoE expansion does not support grouped A8 expert rows");
     // Other row counts are cohort unions across several windows.
@@ -4059,7 +4055,12 @@ KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchCon
             throw std::invalid_argument("known-window routed rows source/position/owner differs");
         const auto& row_memory = *row.resources->scratch;
         validate_execution_memory_binding(row.execution_identity, *row.arena, row_memory);
-        out.rows[r] = prepare_moe_experts(row, const_cast<HipMoeExpertsLauncherConfig*>(&config));
+        // The row checks above and the caller's chunk checks bind the same layer,
+        // step, access plan and immutable model pair. Stage-local resolution stays per row.
+        const bool cacheable = layer_cache && !row.resources->distributed_stage;
+        out.rows[r] = prepare_moe_experts(row, const_cast<HipMoeExpertsLauncherConfig*>(&config), false,
+            cacheable && *layer_cache ? &**layer_cache : nullptr);
+        if (cacheable && !*layer_cache) *layer_cache = out.rows[r].tensors;
         const auto& p = out.rows[r];
         const auto gate_type = p.tensors.gate.manifest->ggml_type, down_type = p.tensors.down.manifest->ggml_type;
         // Float profile: Q4K gate/up + slot-parallel Q5_1 down. A8 profile:
@@ -4494,7 +4495,16 @@ KnownMoePrefillPrepared prepare_known_moe_prefill(std::span<const ExecutionDispa
     enum Derived : unsigned { d_codes, d_deltas, d_sums, d_status, d_intermediates, d_accumulation,
         d_down_codes, d_down_deltas, d_down_sums, d_rawdots, derived_count };
     std::array<std::uint64_t, derived_count> derived_offset{};
-    const auto& memory0 = *rows.front().resources->scratch;
+    const auto& root = rows.front();
+    if (!root.resources || !root.resources->scratch || !root.resources->model_manifest || !root.resources->model_weights)
+        throw std::invalid_argument("known prefill routed rows require retained model and scratch");
+    const auto& manifest = *root.resources->model_manifest;
+    const auto& weights = *root.resources->model_weights;
+    std::optional<ValidatedModelBindingScope> local_scope;
+    if (!ValidatedModelBindingScope::covers(manifest, weights)) local_scope.emplace(manifest, weights);
+    // Launch-local only. No tensor pointer survives a layer launch or a binding reload.
+    std::optional<RoutedTensors> layer_cache;
+    const auto& memory0 = *root.resources->scratch;
     // Segmented prefill (inside a cohort scope): consecutive rows of one session form a segment over that
     // session's own resources and positions; every segment uses the same block arena (memory0).
     std::vector<std::uint32_t> segment_head(count);
@@ -4505,6 +4515,8 @@ KnownMoePrefillPrepared prepare_known_moe_prefill(std::span<const ExecutionDispa
     const auto own_views = [&](std::uint32_t r) {
         const auto& row = rows[r]; const auto& first = rows.front(); const auto& head = rows[segment_head[r]];
         if (!row.resources || row.resources != head.resources || row.resources->scratch != &memory0 ||
+            row.resources->model_manifest != &manifest || row.resources->model_weights != &weights ||
+            row.resources->tensor_access != first.resources->tensor_access ||
             (row.memory && row.memory != row.resources->scratch) || row.prepared_tensor_views || row.prepared_arena_views ||
             row.session_state_layout != first.session_state_layout || row.session_state_memory != head.session_state_memory ||
             row.execution_identity != first.execution_identity || row.step_id != first.step_id || row.op != SerialOp::moe_experts ||
@@ -4537,7 +4549,11 @@ KnownMoePrefillPrepared prepare_known_moe_prefill(std::span<const ExecutionDispa
             continue;
         }
         // Window admission of each 8-row chunk (positions consecutive inside the chunk).
-        const auto p = prepare_known_moe_rows(rows.subspan(chunk, 8U), config, window, true);
+        const auto& start = rows[chunk];
+        if (!start.resources || start.resources->model_manifest != &manifest || start.resources->model_weights != &weights ||
+            start.resources->tensor_access != root.resources->tensor_access || start.layer != root.layer || start.step_id != root.step_id)
+            throw std::invalid_argument("known prefill routed rows tensor source differs across chunks");
+        const auto p = prepare_known_moe_rows(rows.subspan(chunk, 8U), config, window, true, &layer_cache);
         if (chunk && !known_window_row_position_follows(rows, chunk))
             throw std::invalid_argument("known prefill routed rows positions are not consecutive");
         for (std::uint32_t i = 0; i < 8U; ++i) {
@@ -4625,14 +4641,13 @@ KnownMoePrefillPrepared prepare_known_moe_prefill(std::span<const ExecutionDispa
         KnownMoeRange{address[0][output], (count - 1U) * stride[output] + extent[output]},
         KnownMoeRange{address[0][temporary], (count - 1U) * stride[temporary] + extent[temporary]}};
     const KnownMoeRange window_csr{window.memory.arena_base, window.memory.arena_bytes};
-    for (const auto& weight : first.resources->model_weights->tensors) {
-        if (!weight.address || !weight.bytes) continue;
-        const KnownMoeRange w{weight.address, weight.bytes};
-        known_moe_range(w); disjoint(w);
-        if (known_moe_overlap(window_csr, w)) throw std::invalid_argument("known prefill routed rows window CSR aliases weights");
-        for (const auto& stripe : stripes) if (known_moe_overlap(stripe, w))
-            throw std::invalid_argument("known prefill routed rows writable stripe aliases weights");
-    }
+    const auto aliases_weight = [&](KnownMoeRange range) {
+        return ValidatedModelBindingScope::overlaps_weights(manifest, weights, range.address, range.bytes);
+    };
+    if (aliases_weight(csr_range)) throw std::invalid_argument("known prefill routed rows CSR aliases storage");
+    if (aliases_weight(window_csr)) throw std::invalid_argument("known prefill routed rows window CSR aliases weights");
+    for (const auto& stripe : stripes) if (aliases_weight(stripe))
+        throw std::invalid_argument("known prefill routed rows writable stripe aliases weights");
     if (const auto* state = first.resources->session_state_memory) {
         disjoint({state->host_base, state->host_bytes}); disjoint({state->device_base, state->device_bytes});
     }

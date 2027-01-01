@@ -179,3 +179,12 @@ and complete-cycle seconds per depth. Host wall is not GPU busy time, a numerica
 qualification receipt or proof of speed. The controller's bounded exploration and
 context resets do not change the target's verifier, EOS or final-bonus policy.
 All arithmetic and ownership gates remain independently required.
+
+### HIP FP32 gates at hidden width 2048
+
+Set `STRIX_QPF2K_GDN_GATES_2048=1` to allow the 64-row gates kernel when
+`STRIX_QPF2K_GDN=1` and the parts mask includes bit 2. The default is off
+pending device parity. Both schedules require complete 64-row tiles, a combined
+beta and alpha output count divisible by eight, a 16-byte aligned input and
+a stride divisible by eight BF16 elements. Q8 and selected FP16 gates retain
+their own paths. Set the switch to 0 and restart to restore prior dispatch.

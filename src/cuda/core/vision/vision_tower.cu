@@ -1,5 +1,9 @@
 // Shared CUDA core: FP32 kernels of the vision tower (see vision_tower.hpp).
 #include "vision_tower.hpp"
+#ifdef STRIX_CUDA_HAS_SHARED_FLASH
+#include "strix/cuda_core/attention.hpp"
+#include "strix/env_flags.hpp"
+#endif
 #include "../norms/row_math.cuh"
 
 #include <cmath>
@@ -442,6 +446,17 @@ void tensor_linear(cublasHandle_t handle, cudaStream_t s, const float* x, const 
 
 void tensor_attention(cublasHandle_t handle, cudaStream_t s, const float* x, float* y, unsigned n, unsigned heads,
                       unsigned d, void* scratch) {
+#ifdef STRIX_CUDA_HAS_SHARED_FLASH
+    // FAST candidate. Single BF16 operands can lose low-contrast differences.
+    static const bool flash = envcfg::flag("STRIX_CUDA_VISION_FLASH", false, EnvFlagMatch::exact);
+    if (flash && d) {
+        const AttentionDims dims{heads, heads, d, 1.f / std::sqrt(float(d)), n};
+        bool launched = false;
+        const auto status = try_bidirectional_qkv_flash(dims, x, y, scratch, s, launched);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        if (launched) return;
+    }
+#endif
     const unsigned width = heads * d, stride = 3 * width;
     const std::size_t count = std::size_t{n} * stride;
     auto* scores = static_cast<float*>(scratch);

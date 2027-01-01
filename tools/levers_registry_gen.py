@@ -42,7 +42,14 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
 # Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
 SITE_TIERS = {
+    # NemoChonk CUDA dense_iu4: keep MoE router gate weights in BF16 to avoid route flips (~0.14 GiB). Default off.
+    "STRIX_F422_ROUTER_BF16": "fast",
+    "STRIX_DIST_GPU_SLIDING_WINDOW": "exact",
+    "STRIX_F422_NO_MTP_SINGLE_ROW": "exact",
     "STRIX_SINGLE_DRAIN_GREEDY": "exact",
+    # Opt-in NVML physical VRAM sizing for NemoChonk CUDA --fast on Windows WDDM (placement/capacity only).
+    "STRIX_F422_VRAM_NVML": "exact",
+    "STRIX_F422_VRAM_DIAG": "diagnostic",
     # Qwen HIP dense16 rescoring changes reduction order. CLI and window gates are pending.
     "STRIX_QWEN_CLI_SCREENED_LM_HEAD": "fast",
     "STRIX_QWEN_CLI_SCREENED_Q6K_HEAD": "fast",
@@ -72,6 +79,7 @@ SITE_TIERS = {
     "STRIX_DS41_TIER_BANK_KEEP": "exact",
     "STRIX_DS41_TIER_CLEAN_EVICT": "exact",
     "STRIX_DS41_TIER_REVERT_UNUSED": "exact",
+    "STRIX_CUDA_VISION_FLASH": "fast",
     # docs/engine/vision-adapters.md: explicit schedules within the selected HIP arithmetic.
     "STRIX_VISION_HILO": "exact",
     "STRIX_VISION_MLP_PAIR": "exact",
@@ -127,6 +135,7 @@ SITE_TIERS = {
     # ascending K chain (tests/hc_projection_tile_tests.cpp). Default 128 on rank 256, =64 is the rollback.
     "STRIX_QPF2K_HC_PROJ_TILE": "exact",
     # All slot FMAs, BF16 round trips and the global validation boundary are preserved.
+    "STRIX_CUDA_CSR_SKIP_DUP_SCAN": "exact",
     "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
     # docs/optimizations.md#mm-markov-device-gate: where the MiniMax candidate Markov chain's admission is decided (host
     # waits or a device test of the same counts); the same drafts bit for bit (tests/minimax_dspark_tp2_tests.cpp).
@@ -171,6 +180,10 @@ SITE_TIERS = {
     "STRIX_TP2_LOCAL_PEAKS": "fast",
     # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
     "STRIX_GLM_PF_WIRE_BF16": "fast",
+    # Opt-in FP32 trellis head schedules preserve K order. Device parity pending.
+    "STRIX_GLM_CUDA_FAST_HEAD": "exact",
+    # Opt-in FP32 sequential decode, unqualified against rounded B32 replay.
+    "STRIX_GLM_CUDA_KDA_INCREMENTAL": "fast",
     # Draft HIP prefill arms. Tier eligibility only, all default off.
     "STRIX_DS41_FAST_ROUTER_WMMA": "fast",
     "STRIX_DS41_FAST_PROJECTION_WMMA": "fast",
@@ -188,8 +201,11 @@ SITE_TIERS = {
     # docs/engine/prefill/router-bf16-wmma.md: the capability prompt route's router logits on BF16 WMMA (own identity
     # router-bf16-wmma-v1, FAST/TURBO explicit opt-in, EXACT declines). Default off.
     "STRIX_QPF2K_ROUTER_WMMA": "fast",
+    # CUDA prefill selects BF16 mode 3 in TURBO at the read site, independently of HIP FP16 WMMA.
+    "STRIX_QRTX_GDN_CHUNK": "turbo",
     # docs/engine/prefill/glm-index-row-split.md: row ownership and byte-copy gathering only, OFF/ON bitwise on the pair.
     "STRIX_GLM_PF_IDX_SPLIT": "exact",
+    "STRIX_GLM_CUDA_DSA_RESIDENT": "exact",
     # docs/engine/serving/serving.md: native EXACT R1 scratch is reused after completion.
     "STRIX_MTP_SERIAL_SCRATCH_POOL": "exact",
     # docs/measured-gains.md (Nemotron: paired multiply-add issue in the exact rows tiles): issue schedule only, the
@@ -261,11 +277,27 @@ SITE_TIERS = {
     # Opt-in earlier chat events, identical final parser and target token selection.
     "STRIX_SERVE_TOOL_DELTAS": "operational",
     # GLM pair schedule and MTP transfers apply to every admitted numerical profile.
+    "STRIX_GLM_CUDA_DECODE_GRAPH_STATS": "operational",
     "STRIX_GLM_MTP_PINNED_REPLY": "operational",
+    "STRIX_GLM_PREFIX_MODE_KEY": "operational",
     "STRIX_GLM_SERVE_G2_PRICE_SEED": "operational",
+    "STRIX_GLM_SKIP_UNUSED_DRAFT": "operational",
+    "STRIX_HY4_CUDA_PREFILL_SLICE": "operational",
+    "STRIX_HY4_CUDA_ENGRAM_WAIT_STATS": "operational",
+    # Opt-in coalescing of speculative decode Engram reads (2=incumbent, 1=ord0+[ord1..], 0=all); identical (slot, r) byte copy order.
+    "STRIX_HY4_CUDA_ENGRAM_SPEC_BATCH": "exact",
+    # Opt-in bounded host grace wait (us) before choosing the 5-graph split path; same Engram data and kernels.
+    "STRIX_HY4_CUDA_ENGRAM_HOST_WAIT_US": "exact",
+    # Opt-in THREAD_PRIORITY_HIGHEST on Windows (best-effort setpriority on POSIX) for the Hy4 async Engram worker thread.
+    "STRIX_HY4_CUDA_ENGRAM_RT_PRIORITY": "exact",
     # docs/models/hy4-flash/README.md: the served tensor pair's speculation switch in every tier; drafts change which
     # rows are verified, never an emitted id (0 = the plain tensor lane).
     "STRIX_HY4_TP_SERVE_SPEC": "operational",
+    "STRIX_HY4_HIP_SKIP_DEAD_HEADS": "operational",
+    # Opt-in screened output head for Hy4.1 HIP verify passes <= 4 rows; fast tier pending on-device exactness gate.
+    "STRIX_HY4_HIP_VERIFY_SCREENED_HEAD": "fast",
+    "STRIX_HY4_TP2_LAST_ROW_ONLY": "operational",
+    "STRIX_HY4_CUDA_TURBO_MAX_ROWS": "turbo",
     # docs/optimizations.md: default-on schedule on native HIP TURBO H32 packs (=0 off).
     "STRIX_MOE_H32_DECODE_STAGE": "turbo",
     # docs/optimizations.md: the CUDA GQA batch requires the TURBO W8A8 row-band image.
@@ -291,6 +323,7 @@ SITE_TIERS = {
     "STRIX_DIST_GPU_FUSED_PAIR": "exact",
     # Single-ioctl SGU_IOC_STEP batching and 1D ring collective routing: bit-exact transport scheduling.
     "STRIX_DIST_GPU_BATCH_STEP": "exact",
+    "STRIX_DIST_HOST_RX_TRYLOCK": "exact",
     "STRIX_DIST_COLLECTIVE_TOPOLOGY": "exact",
     "STRIX_NANO_GDP_QK_GATES": "exact",
     "STRIX_NANO_ROUTE_DEDUP128": "exact",
@@ -300,6 +333,7 @@ SITE_TIERS = {
     "STRIX_NANO_SCREEN_HEAD_ROT_BATCH": "turbo",
     "STRIX_NANO_MOE_DEDUP256_T16": "turbo",
     "STRIX_NANO_MOE_MASK6_TILE16": "exact",
+    "STRIX_HY4_CUDA_INLINE_ROUND": "turbo",
     "STRIX_NANO_ROUTE_COMBINE_FAST": "turbo",
     "STRIX_NANO_B17_WAVE32": "exact",
     "STRIX_SCREENED_HEAD_PASS1_ILP2": "exact",
@@ -381,11 +415,22 @@ SITE_TIERS = {
     # default 1 (=0 off).
     "STRIX_DS41_TP_DOWN": "exact",
     # src/xport/staging.hpp: staging ring depth [2, 256] (default 2), bit-exact transport scheduling.
+    "STRIX_XPORT_BULK_PIPELINE": "operational",
     "STRIX_XPORT_STAGING_SLOTS": "operational",
     # include/strix/dist/host_wait.hpp, docs/models/minimax-m3.1/README.md: stderr host-wait timing instrumentation.
     "STRIX_XPORT_TIMED_WAIT": "diagnostic",
     # The tier word a family resolver exports for the engine's load; it selects nothing by itself.
     "STRIX_HYBRID_ROT_LUT_TIER": "exact",
+    # NemoChonk Flash 422B: pass exp_cnt_ hit weights to ts_dg_make_resident_weighted (exact placement only, default off).
+    "STRIX_F422_WEIGHTED_HOLD": "exact",
+    # NemoChonk Flash next-layer landing prefetch: prioritize non-resident experts from previous chunk (placement only).
+    "STRIX_F422_PREFETCH_MISSES": "exact",
+    # Opt-in RowReader hit/latency summary printed in ~RowReader() (operational telemetry, default OFF).
+    "STRIX_ENGRAM_STATS": "operational",
+    # Opt-in per-chunk prefill phase timing breakdown for NemoChonk Flash 422B (default OFF, zero overhead when OFF).
+    "STRIX_F422_PF_PHASE_LOG": "operational",
+    # Opt-in admission of rejected speculative-draft rows into PayloadCache headroom (<90% occupancy, zero evictions).
+    "STRIX_ENGRAM_CACHE_SPEC_REJECTED": "exact",
 }
 
 

@@ -56,6 +56,15 @@ Select a qualified organization by the actual batch regime; a geometric mean
 cannot justify a regression in a particular regime. No timing improvement or
 default change is claimed here.
 
+## CUDA CSR duplicate counts
+
+`STRIX_CUDA_CSR_SKIP_DUP_SCAN=1` replaces the serial scan in the single-block
+prefill builder with one warp per expert. Each lane compares a row with its
+predecessor within the expert, including across 32-row boundaries. The warp
+counts run starts to preserve the duplicate total and unique-row histogram.
+The CSR layout stays unchanged. Set `0` (default) and restart to restore the
+serial path. Device identity and skewed-route timing remain unqualified.
+
 ## CUDA ordered commit and HC injection
 
 `STRIX_CUDA_MOE_COMMIT_INJECT=1` opts into a feature-owned prefill epilogue.

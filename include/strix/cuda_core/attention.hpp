@@ -201,6 +201,11 @@ cudaError_t kv_store_prepared_bf16(const AttentionDims& d, const float* k, const
                                    const std::uint32_t* device_position = nullptr,
                                    std::uint32_t retained_window = 0, unsigned* failure = nullptr);
 
+// Full bidirectional self-attention on FP32 [row][Q,K,V][head][dim], D64 or D128.
+// Scratch holds two FP32 row images (Q and BF16 K/V). A decline queues no work.
+cudaError_t try_bidirectional_qkv_flash(const AttentionDims& d, const float* qkv, float* out,
+                                        void* scratch, cudaStream_t stream, bool& launched);
+
 // Validate the prepared binding before enqueuing any cache writes.
 [[nodiscard]] bool can_launch_prepared_bf16_flash(const AttentionDims& d, const PreparedBf16Flash& prepared,
                                                   const float* q, const __nv_bfloat16* k_cache,

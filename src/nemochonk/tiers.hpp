@@ -193,6 +193,17 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
     limits.skew_aware = !seed.hot.empty();
     limits.fixed_ids = seed.pinned;
     auto hot = seed.order();
+    // Preserve global skew-aware ordering across trunk layers while demoting
+    // explicit min-weight (1U) layers to the tail and dropping them from fixed_ids.
+    const bool has_demoted = std::find(limits.weights.begin(), limits.weights.end(), 1U) != limits.weights.end() &&
+                             std::any_of(limits.weights.begin(), limits.weights.end(),
+                                         [](uint32_t w) { return w > 1U; });
+    if (has_demoted && d && ts_desc_n_layers(d) == int(layers)) {
+        std::vector<uint32_t> layer_units(layers, 0U);
+        for (unsigned l = 0; l < layers; ++l)
+            layer_units[l] = uint32_t(ts_desc_layer_units(d, int(l)));
+        demote_min_weight_layers(limits.weights, layer_units, limits.skew_aware, hot, limits.fixed_ids);
+    }
     ts_status status = TS_OK;
 #ifdef __HIPCC__
     auto pool = std::min(device, host);

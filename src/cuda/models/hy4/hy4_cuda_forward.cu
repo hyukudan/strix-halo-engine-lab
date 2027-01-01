@@ -36,6 +36,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -56,6 +57,9 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/resource.h>
+#endif
 #endif
 
 namespace strix::hy4::cuda_backend {
@@ -512,6 +516,7 @@ struct Hy4CudaForward::Impl {
         std::array<bool, kMaxEngramOrdinals> ready{};
         std::array<std::size_t, kMaxEngramOrdinals> bytes{};
         std::exception_ptr error;
+        std::chrono::steady_clock::time_point submit_ts{};
         std::vector<std::uint64_t> row_ids;
         std::vector<engram::RowRequest> reqs_ord0;
         std::vector<engram::RowRequest> reqs_rest;
@@ -527,6 +532,24 @@ struct Hy4CudaForward::Impl {
     bool timing = false;
     bool graphs_enabled = true;
     bool whole_graphs_enabled = true;
+    bool engram_wait_stats = false;
+    std::uint32_t engram_spec_batch = 2U;
+    std::uint32_t engram_host_wait_us = 0U;
+    bool engram_rt_priority = false;
+    std::uint64_t engram_whole_steps = 0U;
+    std::uint64_t engram_whole_all_staged = 0U;
+    std::uint64_t engram_whole_split_launches = 0U;
+    std::uint64_t engram_wait_blocked = 0U;
+    double engram_wait_ms_total = 0.0;
+    std::uint64_t engram_reason_busy = 0U;
+    std::uint64_t engram_reason_err = 0U;
+    std::uint64_t engram_reason_wrong_R = 0U;
+    std::uint64_t engram_reason_wrong_bank = 0U;
+    std::array<std::uint64_t, 4> engram_reason_ord_not_ready{};
+    std::array<std::uint64_t, 4> engram_ord_waits{};
+    std::array<double, 4> engram_ord_wait_ms{};
+    std::uint64_t engram_job_count = 0U;
+    double engram_job_total_us = 0.0;
     bool short_mla_buckets = false;
     bool mma1_r2_enabled = true;
     bool dfly_lm_head_mma1_enabled = true;
@@ -541,6 +564,7 @@ struct Hy4CudaForward::Impl {
     ::strix::exec::PrefillOperandPolicy prefill_policy{};
     ::strix::exec::PrefillOperandDecision active_prefill_decision{};
     bool nvfp4_decode = false;
+    bool inline_round = false;
     StepTimingMs* active_tm = nullptr;
     StepTimingMs last_time{};
     // Auto-enabled EXACT Cauchy-Schwarz screened greedy LM head when free VRAM allows (rollback: STRIX_HY4_SCREENED_LM_HEAD=0).
@@ -553,6 +577,7 @@ struct Hy4CudaForward::Impl {
         std::uint32_t R = 0U;
         bool use_mma = false;
         bool fuse_head_hc = false;
+        bool use_nvfp4 = false;  // A chunk and a cohort of the same size can use different projections.
         bool operator==(const TrunkGraphKey&) const = default;
     };
     SegmentedGraphPool<TrunkGraphKey> trunk_graphs;
@@ -768,6 +793,11 @@ struct Hy4CudaForward::Impl {
         // 2. Allocate KV + indexer caches and workspace buffers FIRST so Engram PR-3 RAM sizing sees final RSS.
         graphs_enabled = opts.enable_cuda_graphs && ::strix::envcfg::flag("STRIX_HY4_CUDA_GRAPHS", true);
         whole_graphs_enabled = graphs_enabled && ::strix::envcfg::flag("STRIX_HY4_CUDA_WHOLE_GRAPHS", true);
+        engram_wait_stats = ::strix::envcfg::flag("STRIX_HY4_CUDA_ENGRAM_WAIT_STATS", false);
+        engram_spec_batch = ::strix::envcfg::number<std::uint32_t>("STRIX_HY4_CUDA_ENGRAM_SPEC_BATCH", 2U, 0U, 2U);
+        engram_host_wait_us =
+            ::strix::envcfg::number<std::uint32_t>("STRIX_HY4_CUDA_ENGRAM_HOST_WAIT_US", 0U, 0U, 5000U);
+        engram_rt_priority = ::strix::envcfg::flag("STRIX_HY4_CUDA_ENGRAM_RT_PRIORITY", false);
         short_mla_buckets = ::strix::envcfg::flag("STRIX_HY4_CUDA_SHORT_MLA_BUCKETS", false);
         const bool env_mma1_r2 = ::strix::envcfg::flag("STRIX_HY4_CUDA_MMA1_R2", true);
         mma1_r2_enabled = opts.q8_prefill_mma1 && env_mma1_r2;
@@ -776,6 +806,7 @@ struct Hy4CudaForward::Impl {
         fused_hc_expand_enabled = ::strix::envcfg::flag("STRIX_HY4_FUSED_HC_EXPAND", true);
         q8_split_pack_enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_Q8_SPLIT_PACK", true);
         q8_split_multi_enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_Q8_SPLIT_MULTI", true);
+        inline_round = ::strix::envcfg::flag("STRIX_HY4_CUDA_INLINE_ROUND", true);
         fuse_vb_a8 = ::strix::envcfg::strict_flag("STRIX_HY4_CUDA_FUSE_VB_A8", false);
         a8_producer_fusion_enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_A8_PRODUCER_FUSE", true);
         // Promote BF16 MoE rawdots under FAST/TURBO tall-prefill IMMA (cos ~ 0.999993 vs F32 rawdots;
@@ -834,6 +865,41 @@ struct Hy4CudaForward::Impl {
     ~Impl() {
         (void)cudaSetDevice(opts.loader.device_index);
         stop_engram_worker();
+        if (engram_wait_stats && engram_whole_steps > 0U) {
+            const double avg_job_us = (engram_job_count > 0U)
+                ? (engram_job_total_us / static_cast<double>(engram_job_count))
+                : 0.0;
+            std::fprintf(stderr,
+                         "[hy4_engram_wait] steps=%llu all_staged=%llu split=%llu blocked_waits=%llu wait_ms=%.3f "
+                         "reason_busy=%llu reason_err=%llu reason_wrong_R=%llu reason_wrong_bank=%llu "
+                         "reason_ord_not_ready=[%llu,%llu,%llu,%llu] "
+                         "ord_waits=[%llu,%llu,%llu,%llu] ord_wait_ms=[%.3f,%.3f,%.3f,%.3f] "
+                         "job_count=%llu job_total_us=%.1f avg_job_us=%.1f\n",
+                         static_cast<unsigned long long>(engram_whole_steps),
+                         static_cast<unsigned long long>(engram_whole_all_staged),
+                         static_cast<unsigned long long>(engram_whole_split_launches),
+                         static_cast<unsigned long long>(engram_wait_blocked),
+                         engram_wait_ms_total,
+                         static_cast<unsigned long long>(engram_reason_busy),
+                         static_cast<unsigned long long>(engram_reason_err),
+                         static_cast<unsigned long long>(engram_reason_wrong_R),
+                         static_cast<unsigned long long>(engram_reason_wrong_bank),
+                         static_cast<unsigned long long>(engram_reason_ord_not_ready[0]),
+                         static_cast<unsigned long long>(engram_reason_ord_not_ready[1]),
+                         static_cast<unsigned long long>(engram_reason_ord_not_ready[2]),
+                         static_cast<unsigned long long>(engram_reason_ord_not_ready[3]),
+                         static_cast<unsigned long long>(engram_ord_waits[0]),
+                         static_cast<unsigned long long>(engram_ord_waits[1]),
+                         static_cast<unsigned long long>(engram_ord_waits[2]),
+                         static_cast<unsigned long long>(engram_ord_waits[3]),
+                         engram_ord_wait_ms[0],
+                         engram_ord_wait_ms[1],
+                         engram_ord_wait_ms[2],
+                         engram_ord_wait_ms[3],
+                         static_cast<unsigned long long>(engram_job_count),
+                         engram_job_total_us,
+                         avg_job_us);
+        }
         if (engram_copy_stream) {
             (void)cudaStreamSynchronize(engram_copy_stream);
         }
@@ -904,12 +970,30 @@ struct Hy4CudaForward::Impl {
     }
 
     void start_engram_worker() {
-        async_engram.row_ids.resize(cfg.engram_heads());
-        async_engram.worker = std::thread([this] {
+        const std::size_t init_eheads = cfg.engram_heads();
+        const std::size_t max_job_rows = std::max<std::size_t>(max_rows, 1U);
+        async_engram.row_ids.resize(init_eheads);
+        async_engram.reqs_ord0.reserve(max_job_rows * init_eheads);
+        async_engram.reqs_rest.reserve(max_job_rows * std::size_t{active_engram_ordinals} * init_eheads);
+        async_engram.worker = std::thread([this, max_job_rows] {
+            if (engram_rt_priority) {
+#if defined(_WIN32)
+                if (!::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST)) {
+                    std::fprintf(stderr, "warning: SetThreadPriority(THREAD_PRIORITY_HIGHEST) failed (%lu)\n",
+                                 ::GetLastError());
+                }
+#elif defined(__unix__) || defined(__APPLE__)
+                if (::setpriority(PRIO_PROCESS, 0, -5) != 0) {
+                    std::fprintf(stderr, "warning: setpriority(-5) failed (errno=%d)\n", errno);
+                }
+#endif
+            }
             const cudaError_t worker_dev_err = cudaSetDevice(opts.loader.device_index);
             std::uint64_t seen_gen = 0ULL;
             AsyncEngram::Job local_job;
+            local_job.row_tails.reserve(max_job_rows);
             for (;;) {
+                std::chrono::steady_clock::time_point local_submit_ts{};
                 {
                     std::unique_lock<std::mutex> lk(async_engram.mu);
                     async_engram.cv_work.wait(lk, [&] { return async_engram.stop || async_engram.gen > seen_gen; });
@@ -921,7 +1005,18 @@ struct Hy4CudaForward::Impl {
                     local_job.speculative = async_engram.job.speculative;
                     local_job.row_tails.assign(async_engram.job.row_tails.begin(),
                                                async_engram.job.row_tails.end());
+                    if (engram_wait_stats) {
+                        local_submit_ts = async_engram.submit_ts;
+                    }
                 }
+                auto record_job_done = [&] {
+                    if (engram_wait_stats) {
+                        ++engram_job_count;
+                        engram_job_total_us +=
+                            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - local_submit_ts)
+                                .count();
+                    }
+                };
                 const std::uint32_t R = local_job.R;
                 const std::uint32_t n_ord = local_job.num_ordinals;
                 const std::uint32_t bank = local_job.stage_bank % static_cast<std::uint32_t>(kEngramStageBanks);
@@ -969,17 +1064,25 @@ struct Hy4CudaForward::Impl {
                         {
                             std::lock_guard<std::mutex> lk(async_engram.mu);
                             async_engram.busy = false;
+                            record_job_done();
                         }
                         async_engram.cv_done.notify_all();
                         continue;
                     }
 
-                    // Publish L1 and L11 independently. Batch only later small reads in token order.
-                    const auto first_batch = (!speculative && R >= 64U) ? n_ord : std::min(n_ord, 2U);
+                    // Publish L1 and L11 independently by default. For speculative decode,
+                    // STRIX_HY4_CUDA_ENGRAM_SPEC_BATCH controls how many leading ordinals publish
+                    // individually (2: ord0, ord1, [ord2,ord3]; 1: ord0, [ord1..]; 0: all in one call).
+                    const auto first_batch = (!speculative && R >= 64U)
+                        ? n_ord
+                        : std::min(n_ord, speculative ? engram_spec_batch : 2U);
                     for (std::uint32_t slot = 0U; slot < first_batch; ++slot) {
                         const std::uint32_t table_ord = active_engram_table_ords[slot];
                         async_engram.reqs_ord0.clear();
-                        async_engram.reqs_ord0.reserve(std::size_t{R} * eheads);
+                        const std::size_t need_ord0 = std::size_t{R} * eheads;
+                        if (async_engram.reqs_ord0.capacity() < need_ord0) {
+                            async_engram.reqs_ord0.reserve(need_ord0);
+                        }
                         for (std::uint32_t r = 0U; r < R; ++r) {
                             fill_row_reqs(r, table_ord, async_engram.reqs_ord0);
                         }
@@ -991,14 +1094,20 @@ struct Hy4CudaForward::Impl {
                             std::lock_guard<std::mutex> lk(async_engram.mu);
                             async_engram.bytes[slot] = per_ord_bytes;
                             async_engram.ready[slot] = true;
-                            if (slot + 1U == n_ord) async_engram.busy = false;
+                            if (slot + 1U == n_ord) {
+                                async_engram.busy = false;
+                                record_job_done();
+                            }
                         }
                         async_engram.cv_done.notify_all();
                     }
                     if (first_batch < n_ord) {
                         const std::uint32_t rest_ords = n_ord - first_batch;
                         async_engram.reqs_rest.clear();
-                        async_engram.reqs_rest.reserve(std::size_t{rest_ords} * R * eheads);
+                        const std::size_t need_rest = std::size_t{rest_ords} * R * eheads;
+                        if (async_engram.reqs_rest.capacity() < need_rest) {
+                            async_engram.reqs_rest.reserve(need_rest);
+                        }
                         for (std::uint32_t r = 0U; r < R; ++r) {
                             for (std::uint32_t slot = first_batch; slot < n_ord; ++slot) {
                                 fill_row_reqs(r, active_engram_table_ords[slot], async_engram.reqs_rest);
@@ -1034,6 +1143,7 @@ struct Hy4CudaForward::Impl {
                                 async_engram.ready[slot] = true;
                             }
                             async_engram.busy = false;
+                            record_job_done();
                         }
                         async_engram.cv_done.notify_all();
                     }
@@ -1043,6 +1153,7 @@ struct Hy4CudaForward::Impl {
                         async_engram.error = std::current_exception();
                         for (std::uint32_t slot = 0U; slot < n_ord; ++slot) async_engram.ready[slot] = true;
                         async_engram.busy = false;
+                        record_job_done();
                     }
                     async_engram.cv_done.notify_all();
                 }
@@ -1488,6 +1599,7 @@ struct Hy4CudaForward::Impl {
                 async_engram.bytes[ord] = 0U;
             }
             async_engram.busy = true;
+            if (engram_wait_stats) async_engram.submit_ts = std::chrono::steady_clock::now();
             async_engram.active = true;
             async_engram.copy_submitted = true;
             async_engram.bank_copy_pending[0] = true;
@@ -1545,6 +1657,7 @@ struct Hy4CudaForward::Impl {
                 async_engram.bytes[ord] = 0U;
             }
             async_engram.busy = true;
+            if (engram_wait_stats) async_engram.submit_ts = std::chrono::steady_clock::now();
             async_engram.active = true;
             async_engram.copy_submitted = true;
             async_engram.bank_copy_pending[bank] = true;
@@ -1592,6 +1705,7 @@ struct Hy4CudaForward::Impl {
                 async_engram.bytes[ord] = 0U;
             }
             async_engram.busy = true;
+            if (engram_wait_stats) async_engram.submit_ts = std::chrono::steady_clock::now();
             async_engram.active = true;
             async_engram.copy_submitted = true;
             async_engram.bank_copy_pending[0] = true;
@@ -2994,7 +3108,13 @@ struct Hy4CudaForward::Impl {
                           bool x_a8_ready = false, std::size_t a8_row_offset = 0U,
                           q8a8::SigmoidGateA8 gated = {}) {
         if (nvfp4_decode && tw->nvfp4_data) {
-            check_cuda(cc::nvfp4_dense_rows(compact_weight(tw, in_cols, out_rows), x, y, R, nullptr, stream),
+            const auto w = compact_weight(tw, in_cols, out_rows);
+            if (inline_round && R <= 8U && (round_bf16 || bias)) {
+                const cc::Nvfp4Job job{w, y, nullptr};
+                check_cuda(cc::nvfp4_dense_rows_round(&job, 1, x, R, bias, stream), "Hy4 NVFP4 round bias");
+                return false;
+            }
+            check_cuda(cc::nvfp4_dense_rows(w, x, y, R, nullptr, stream),
                        "Hy4 NVFP4 dense");
             if (round_bf16 || bias)
                 check_cuda(mla::enqueue_bf16_round_bias(y, bias, R, out_rows, stream), "NVFP4 round bias");
@@ -3087,11 +3207,13 @@ struct Hy4CudaForward::Impl {
                     jobs[n++] = {compact_weight(tws[i], in_cols, outs[i]), ys[i], nullptr};
             }
             if (n) {
-                check_cuda(cc::nvfp4_dense_rows_multi(jobs, n, x, R, stream), "Hy4 NVFP4 multi");
+                const bool fuse_round = inline_round && R <= 8U && round_bf16;
+                check_cuda(fuse_round ? cc::nvfp4_dense_rows_round(jobs, n, x, R, nullptr, stream)
+                                      : cc::nvfp4_dense_rows_multi(jobs, n, x, R, stream), "Hy4 NVFP4 multi");
                 for (std::uint32_t i = 0; i < count; ++i) {
                     if (!tws[i]->nvfp4_data)
                         linear_q8_single(tws[i], x, ys[i], in_cols, outs[i], R, round_bf16);
-                    else if (round_bf16)
+                    else if (round_bf16 && !fuse_round)
                         check_cuda(mla::enqueue_bf16_round_bias(ys[i], nullptr, R, outs[i], stream), "NVFP4 round");
                 }
                 return false;
@@ -3292,7 +3414,8 @@ struct Hy4CudaForward::Impl {
     }
 
     std::size_t wait_engram_ordinal(std::uint32_t slot, double& io_ms) {
-        const auto t_io0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool measure = timing || engram_wait_stats;
+        const auto t_io0 = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         bool already_ready = false;
         std::size_t total_bytes = 0U;
         std::exception_ptr err;
@@ -3313,8 +3436,18 @@ struct Hy4CudaForward::Impl {
             err = async_engram.error;
         }
         if (err) std::rethrow_exception(err);
-        if (timing) {
-            io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_io0).count();
+        if (measure) {
+            const double elapsed_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_io0).count();
+            if (timing) io_ms += elapsed_ms;
+            if (engram_wait_stats && !already_ready) {
+                ++engram_wait_blocked;
+                engram_wait_ms_total += elapsed_ms;
+                if (slot < 4U) {
+                    ++engram_ord_waits[slot];
+                    engram_ord_wait_ms[slot] += elapsed_ms;
+                }
+            }
         }
         return total_bytes;
     }
@@ -4338,12 +4471,28 @@ struct Hy4CudaForward::Impl {
             const bool capture_dfly_hidden = want_head && !head_all && df.on;
             const std::uint8_t head_mode = !want_head ? 0U : ((head_all || R == 1U) ? 2U : 1U);
 
-            // Only join an already completed job (R=1..8). A cold read must overlap the earlier spans.
+            // Only join an already completed job (R=1..8), unless opted into a bounded host grace wait.
+            // A cold read that exceeds the wait overlaps the earlier spans via the 5-graph split path.
             bool all_staged = false;
             if (engram_on && R >= 1U && R <= i4::kMaxUnionRows && active_engram_ordinals > 0U) {
                 std::unique_lock<std::mutex> lk(async_engram.mu);
                 if (warmup == VerifyWarmup::staged) {
                     async_engram.cv_done.wait(lk, [&] { return !async_engram.busy; });
+                } else if (engram_host_wait_us > 0U && warmup != VerifyWarmup::split && async_engram.busy &&
+                           async_engram.job.R == R &&
+                           (async_engram.job.stage_bank % kEngramStageBanks) == (cur_engram_bank % kEngramStageBanks)) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const auto deadline = t0 + std::chrono::microseconds(engram_host_wait_us);
+                    // Spin under a tight deadline instead of MSVC wait_for, whose ms timer granularity can overshoot to 15 ms.
+                    while (async_engram.busy && std::chrono::steady_clock::now() < deadline) {
+                        lk.unlock();
+                        std::this_thread::yield();
+                        lk.lock();
+                    }
+                    if (engram_wait_stats) {
+                        engram_wait_ms_total +=
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    }
                 }
                 all_staged = warmup != VerifyWarmup::split && !async_engram.busy && !async_engram.error &&
                              async_engram.job.R == R &&
@@ -4352,8 +4501,32 @@ struct Hy4CudaForward::Impl {
                 for (std::uint32_t ord = 0U; all_staged && ord < active_engram_ordinals; ++ord) {
                     all_staged = async_engram.ready[ord];
                 }
+                if (engram_wait_stats && !all_staged && warmup != VerifyWarmup::split) {
+                    if (async_engram.busy) {
+                        ++engram_reason_busy;
+                        for (std::uint32_t ord = 0U; ord < active_engram_ordinals && ord < 4U; ++ord) {
+                            if (!async_engram.ready[ord]) ++engram_reason_ord_not_ready[ord];
+                        }
+                    } else if (async_engram.error) {
+                        ++engram_reason_err;
+                    } else if (async_engram.job.R != R) {
+                        ++engram_reason_wrong_R;
+                    } else if ((async_engram.job.stage_bank % kEngramStageBanks) !=
+                               (cur_engram_bank % kEngramStageBanks)) {
+                        ++engram_reason_wrong_bank;
+                    } else {
+                        for (std::uint32_t ord = 0U; ord < active_engram_ordinals && ord < 4U; ++ord) {
+                            if (!async_engram.ready[ord]) ++engram_reason_ord_not_ready[ord];
+                        }
+                    }
+                }
             }
             if (all_staged) wait_engram_h2d_on_stream(cur_engram_bank, active_engram_ordinals - 1U);
+            if (engram_wait_stats && engram_on) {
+                ++engram_whole_steps;
+                if (all_staged) ++engram_whole_all_staged;
+                else ++engram_whole_split_launches;
+            }
             auto* wg = whole_trunk_graphs.find_or_create(WholeSpanGraphKey{
                 R, kv_bucket, head_mode, static_cast<std::uint8_t>(engram_on ? cur_engram_bank : 0U),
                 chunk_mma, lm_arith == cc::DenseArith::mma1, use_screened, engram_on, capture_dfly_hidden, all_staged});
@@ -4501,7 +4674,7 @@ struct Hy4CudaForward::Impl {
                    "token ids H2D");
         // Segmented / eager fallback path (prefill R > 8, timing, slot > 0, straddling 2048, sparse DFly2, image override, or STRIX_HY4_CUDA_WHOLE_GRAPHS=0).
         const bool use_graphs = graphs_enabled && !timing && (R <= i4::kMaxUnionRows) && !has_image_override;
-        auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{R, chunk_mma, fuse_head_hc}) : nullptr;
+        auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{R, chunk_mma, fuse_head_hc, nvfp4_decode}) : nullptr;
 
         // 1. Embedding + optional image splice + 4-stream broadcast (and fused with layer 0 pre_rope when graphed and L0 has no Engram).
         const auto t_emb0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -4741,7 +4914,8 @@ struct Hy4CudaForward::Impl {
 
         // 0. Kick async Engram NVMe/CLOCK prefetch for all N active slots.
         // Decode cohorts strictly never admit BM=64 prefill IMMA (enforced by shared PrefillOperandPolicy).
-        nvfp4_decode = N <= 8U && scaffold->summary().nvfp4_dense_bytes != 0;
+        const auto& summary = scaffold->summary();
+        nvfp4_decode = N <= summary.nvfp4_cohort_max_rows && summary.nvfp4_dense_bytes != 0;
         active_prefill_decision = ::strix::exec::admit_prefill_operands(
             prefill_policy, ::strix::exec::PrefillPassContext{N, /*speculative=*/false, /*cohort=*/true});
         active_tm = timing ? &tm : nullptr;
@@ -4782,7 +4956,7 @@ struct Hy4CudaForward::Impl {
         const bool fuse_hc = fused_hc_expand_enabled;
         const bool fuse_head_hc = fuse_hc;
         const bool use_graphs = graphs_enabled && !timing && (N <= max_head_rows) && !any_image_override;
-        auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{N, cohort_mma, fuse_head_hc}) : nullptr;
+        auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{N, cohort_mma, fuse_head_hc, nvfp4_decode}) : nullptr;
         const auto& layers = scaffold->layers();
 
         const auto emb_w = make_dense_weight(scaffold->globals().token_embd, cfg.hidden, cfg.vocab);

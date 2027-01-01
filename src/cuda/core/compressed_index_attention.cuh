@@ -22,6 +22,13 @@ struct DsaDiagnostics {
 // Three disjoint intervals: iq weight decode, iq/head projections, score launch.
 // Decode profiling only; preallocated by the caller, never part of model state.
 struct DsaIndexQueryProfile {cudaEvent_t begin[3],end[3];};
+// Caller owns both buffers for one immutable layer and one ordered stream.
+// A successful first launch makes the corresponding operand ready on that stream.
+struct DsaResident {
+    U16* qa=nullptr;
+    U16* iq=nullptr;
+    bool qa_ready=false,iq_ready=false;
+};
 struct DsaCall {
     unsigned rows,first;
     DsaWeights w; DsaState state;
@@ -44,6 +51,7 @@ struct DsaCall {
     float near_tie_abs=1.e-3f,near_tie_rel=1.e-3f;
     bool short_skip=false; // decode caller opts in; prefill and diagnostics retain their existing work
     DsaIndexQueryProfile* index_query_profile=nullptr; // few-row FP32 decode only
+    DsaResident* resident=nullptr;
 };
 // Caller creates timing events for phase*dsa_max_windows+window. decode/pool
 // use only window zero. Every other phase has ceil(rows/64) event pairs.

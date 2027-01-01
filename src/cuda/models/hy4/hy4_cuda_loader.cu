@@ -2,6 +2,7 @@
 
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/group_indexer.hpp"
+#include "strix/cuda_core/nvml_mem.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hy4/presets.hpp"
 #include "strix/q8_0_rule.hpp"
@@ -63,91 +64,8 @@ namespace cc = ::strix::cuda_core;
 #include "cuda/core/dense/q8_0_to_bf16.inc"
 #endif
 
-struct NvmlMemInfo {
-    std::uint64_t total = 0;
-    std::uint64_t free = 0;
-    std::uint64_t used = 0;
-};
-
-// Best-effort runtime NVML physical VRAM query (by PCI bus ID), zero link dependency.
-// Needed on Windows WDDM where cudaMemGetInfo clamps its soft budget near ~80% of physical GDDR.
-class RuntimeNvml {
-public:
-    explicit RuntimeNvml(const std::string& pci_bus_id) noexcept {
-        if (pci_bus_id.empty()) return;
-#if defined(_WIN32)
-        lib_ = ::LoadLibraryA("nvml.dll");
-        if (!lib_) return;
-        auto sym = [&](const char* name) -> void* { return reinterpret_cast<void*>(::GetProcAddress(lib_, name)); };
-#else
-        lib_ = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
-        if (!lib_) return;
-        auto sym = [&](const char* name) -> void* { return ::dlsym(lib_, name); };
-#endif
-        using InitFn = int (*)();
-        using ShutdownFn = int (*)();
-        using HandleByPciFn = int (*)(const char*, void**);
-        using MemInfoFn = int (*)(void*, NvmlMemInfo*);
-
-        const auto init_fn = reinterpret_cast<InitFn>(sym("nvmlInit_v2"));
-        shutdown_fn_ = reinterpret_cast<ShutdownFn>(sym("nvmlShutdown"));
-        const auto by_pci_fn = reinterpret_cast<HandleByPciFn>(sym("nvmlDeviceGetHandleByPciBusId_v2"));
-        mem_info_fn_ = reinterpret_cast<MemInfoFn>(sym("nvmlDeviceGetMemoryInfo"));
-        if (!init_fn || !shutdown_fn_ || !by_pci_fn || !mem_info_fn_) {
-            close_lib();
-            return;
-        }
-        if (init_fn() != 0) {
-            close_lib();
-            return;
-        }
-        inited_ = true;
-        if (by_pci_fn(pci_bus_id.c_str(), &device_) != 0 || device_ == nullptr) {
-            cleanup();
-        }
-    }
-
-    ~RuntimeNvml() { cleanup(); }
-    RuntimeNvml(const RuntimeNvml&) = delete;
-    RuntimeNvml& operator=(const RuntimeNvml&) = delete;
-
-    [[nodiscard]] bool available() const noexcept { return inited_ && device_ != nullptr && mem_info_fn_ != nullptr; }
-
-    [[nodiscard]] bool query(NvmlMemInfo& out) const noexcept {
-        if (!available()) return false;
-        return mem_info_fn_(device_, &out) == 0;
-    }
-
-private:
-    void close_lib() noexcept {
-        if (!lib_) return;
-#if defined(_WIN32)
-        ::FreeLibrary(lib_);
-#else
-        ::dlclose(lib_);
-#endif
-        lib_ = nullptr;
-    }
-
-    void cleanup() noexcept {
-        if (inited_ && shutdown_fn_) (void)shutdown_fn_();
-        inited_ = false;
-        device_ = nullptr;
-        shutdown_fn_ = nullptr;
-        mem_info_fn_ = nullptr;
-        close_lib();
-    }
-
-#if defined(_WIN32)
-    HMODULE lib_ = nullptr;
-#else
-    void* lib_ = nullptr;
-#endif
-    bool inited_ = false;
-    void* device_ = nullptr;
-    int (*shutdown_fn_)() = nullptr;
-    int (*mem_info_fn_)(void*, NvmlMemInfo*) = nullptr;
-};
+using ::strix::cuda_core::NvmlMemInfo;
+using ::strix::cuda_core::RuntimeNvml;
 
 struct DeviceOutOfMemory : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -1342,6 +1260,11 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
 #ifdef STRIX_HY4_CUDA_CORE
         if (!cc::nvfp4_supported())
             throw std::runtime_error("Hy4 NVFP4 dense requires a native CUDA image and matching device");
+        static_assert(cc::kNvfp4MaxRows >= 16U);
+        sum.nvfp4_cohort_max_rows = ::strix::envcfg::number<std::uint32_t>(
+            "STRIX_HY4_CUDA_TURBO_MAX_ROWS", 8U, 8U, 16U);
+        if (sum.nvfp4_cohort_max_rows != 8U && sum.nvfp4_cohort_max_rows != 16U)
+            throw std::invalid_argument("STRIX_HY4_CUDA_TURBO_MAX_ROWS must be 8 or 16");
         std::size_t workspace_bytes = 0;
         std::vector<DeviceTensor*> compact;
         std::vector<std::uint64_t> tile_sizes;
@@ -1367,10 +1290,10 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
                 if (q8) scratch_bytes = std::max(scratch_bytes, n * 2);
                 compact.push_back(&t);
                 tile_sizes.push_back(cc::nvfp4_bytes(rows, in));
-                // Four simultaneous split-K jobs, eight activation rows each.
+                // Reserve four simultaneous split-K jobs at the cohort limit before graph capture.
                 t.nvfp4_splits = ::strix::split_k::Plan{}.splits(rows, in);
                 workspace_bytes = std::max(workspace_bytes,
-                    4 * sizeof(float) * 8 * rows * t.nvfp4_splits);
+                    4 * sizeof(float) * sum.nvfp4_cohort_max_rows * rows * t.nvfp4_splits);
             }
         }
         if (compact.empty()) throw std::runtime_error("Hy4 NVFP4 dense found no eligible weights");

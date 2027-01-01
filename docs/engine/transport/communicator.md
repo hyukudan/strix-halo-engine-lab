@@ -308,6 +308,7 @@ need separate two-rank device qualification before making a latency or model-ide
 | `STRIX_DIST_USB4_EAGER_OWN` | 1 | The eager loop owns each link for the exchange (`Link::Exclusive`, try-lock only) and gives it back before it sleeps in `poll()`. `0`: every step takes the link locks. |
 | `STRIX_DIST_SINGLE_CRC` | 1 | Only over a transport that verifies delivery: chunk trailers carry a flag instead of a payload CRC and the staging buffers are not read a second time. The collective ends with a seal unit each way whose CRC is the CRC-32C of everything the rank sent (every chunk with its trailer, in order); the peer compares it with the digest of what its links accepted. `0`: the two-pass payload CRC. |
 | `STRIX_DIST_HOST_PIPELINED` | 1 | Same condition: a chunk's exchange returns once its bytes are handed to the driver and the peer's chunk has arrived, without waiting for the acknowledgement; the staging slab stays resendable in place (never copied) and the collective settles once after its seal. The seal is sent resendable, so a frame lost in the last chunk is repaired with the seal behind it. `0`: every chunk is an acknowledged exchange. |
+| `STRIX_DIST_HOST_RX_TRYLOCK` | 0 | Allow a host receiver that moved bytes to defer a contended send pass. Urgent ACK, NACK and resend requests and idle passes retain blocking send progress. |
 | `STRIX_DIST_HOST_CHUNK_BYTES` | 4194304 where the route enables chunking | Any other size (`1048576` = the earlier default; an engine resolver that states its own value keeps it); `0` = one piece. |
 | `STRIX_DIST_USB4_FAST_CABLE_FIRST` | 1 | See "Order and plan". `0`: rank 0's stream index order. |
 | `STRIX_DIST_USB4_CALIBRATE` | per-cable weights | `joint`: see "Per-cable capacity". |
@@ -450,7 +451,14 @@ than the GPU-direct capacity).
   so the delivered bytes, and every reduction that reads them, are those of either path alone. This uses the
   host streams and the GPU-direct rings of a mixed layout together for large messages. `set_routes()` replaces the
   table between exchanges (both ranks, same table); the probe sweeps host shares with `STRIX_PROBE_MIX`.
-- **Receive posted ahead.** Each exchange on the rings posts the next exchange's receive before its own TX
+- **Sliding window** (`STRIX_DIST_GPU_SLIDING_WINDOW=1`, default 0 on both ranks). Experimental
+  EXACT schedule for symmetric multi-chunk GPU-direct payloads, including the ring portion of mixed
+  routes. Fill up to queue depth, gather in sequence and refill a slot only after TX retirement
+  and the gather event. One ordered stream per direction reuses the two checksum scratch areas.
+  Chunk boundaries, layer offsets and headers stay unchanged. Set the same policy on both ranks.
+  `STRIX_DIST_GPU_CHUNK_OVERLAP=0` delays the fill until finish. One-way, trace and GPU timing
+  runs retain the serial schedule. Device identity and performance qualification are pending.
+- **Receive posted ahead.** Outside a sliding window, each symmetric exchange on the rings posts the next exchange's receive before its own TX
   (`STRIX_DIST_GPU_PREPOST`, default on; 0 off). The peer can only send exchange k+1 after receiving exchange k, so it
   always finds its receive descriptors posted.
   - Why: on these controllers a TX that starts while the peer's GPU receive ring is empty can wait about 100-200 ms

@@ -24,6 +24,9 @@ struct Script {
     std::vector<unsigned> polls;
     std::vector<std::uint64_t> retired_at;
     unsigned delay = 0, retries = 0, stopped = 0, heads = 0, early_preposts = 0;
+    unsigned first_poll_tx = 0;
+    bool newest_first = false;
+    std::vector<GpuDirectIdentity> scatters, gathers;
     unsigned tx_submits = 0, rx_retires = 0;
     unsigned step_ioctls = 0, step_sub_ops = 0, total_hot_ioctls = 0;
     bool support_batch_step = false;
@@ -50,6 +53,16 @@ struct Script {
             command == SGU_IOC_STEP)
             ++total_hot_ioctls;
         if (command == SGU_IOC_EVENT) {
+            if (polls.empty()) {
+                first_poll_tx = tx_submits;
+                // Reverse exchange order but preserve the frame order of each operation.
+                if (newest_first) for (auto& endpoint : endpoints) {
+                    auto& events = endpoint.side.events;
+                    std::stable_sort(events.begin(), events.end(), [](const auto& a, const auto& b) {
+                        return a.sequence > b.sequence;
+                    });
+                }
+            }
             polls.push_back(ring);
             if (ring == 1 && delay) { --delay; return {-1, EAGAIN}; }
         } else if (command == SGU_IOC_RETIRE) {
@@ -171,6 +184,63 @@ void exchange(DeviceExchange& direct, std::size_t bytes = 8192, ExchangeDirectio
     require(direct.use_direction(dir), "direction unavailable");
     direct.start(nullptr, dir == ExchangeDirection::receive ? nullptr : &data, bytes, {});
     direct.finish(nullptr, dir == ExchangeDirection::send ? nullptr : &data);
+}
+
+void sliding_window() {
+    for (unsigned depth : {2U, 4U}) for (unsigned count : {2U, 4U, 11U}) {
+        Script script;
+        script.depth = depth;
+        script.tx_first = depth == 2;
+        script.newest_first = depth == 4;
+        script.support_batch_step = depth == 4;
+        auto direct = script.open();
+        const auto chunk = direct->capacity() & ~std::size_t{63};
+        std::vector<std::byte> data((count - 1U) * chunk + 68U);
+        direct->expect_next(8192, 2);
+        require(direct->start_window(nullptr, data.data(), data.size(), {11, 12, 13, 14}, 2, 1), "window refused");
+        require(script.scatters.size() == std::min(depth, count) && script.gathers.empty(), "initial window");
+        direct->finish(nullptr, data.data());
+        direct->use_rings(2);
+        exchange(*direct);
+        direct->quiesce(nullptr);
+        require(script.first_poll_tx == 2U * std::min(depth, count) - (count <= depth ? 1U : 0U), "window polled before fill");
+        require(!script.unsafe_tx && script.flag() == count + 1U && direct->stats().preposted == 1, "window retirement");
+        require(script.scatters.size() == count + 1U && script.gathers.size() == count + 1U, "window count");
+        for (unsigned i = 0; i < count; ++i) {
+            for (const auto& id : {script.scatters[i], script.gathers[i]})
+                require(id.sequence == i + 1U && id.layer == 14U + i && id.plan == 11 && id.request == 12 &&
+                        id.tag == 13 && id.bytes == (i + 1U == count ? 68U : chunk), "window wire identity");
+        }
+    }
+    {
+        // A wrong inherited guess must consume exactly one dummy round
+        // before filling from a nonzero physical slot, even with eager TX retirement.
+        ::setenv("STRIX_DIST_GPU_LAZY_TX", "0", 1);
+        Script script;
+        script.depth = 4;
+        auto direct = script.open();
+        direct->expect_next(8192, 1);
+        exchange(*direct);
+        std::vector<std::byte> data(5U * direct->capacity());
+        require(direct->start_window(nullptr, data.data(), data.size(), {}, 2, 2), "window after guess");
+        direct->finish(nullptr, data.data());
+        direct->quiesce(nullptr);
+        require(script.flag() == 7 && direct->stats().prepost_misses == 1 &&
+                direct->stats().preposted == 2 && script.gathers.back().bytes == direct->capacity(),
+                "window after wrong guess or whole-chunk tail");
+        ::unsetenv("STRIX_DIST_GPU_LAZY_TX");
+    }
+    Script script;
+    script.fault = true;
+    auto direct = script.open();
+    std::vector<std::byte> data(3 * direct->capacity());
+    bool failed = false;
+    try {
+        direct->start_window(nullptr, data.data(), data.size(), {}, 2, 2);
+        direct->finish(nullptr, data.data());
+    } catch (const std::runtime_error&) { failed = true; }
+    direct->retire_cancelled();
+    require(failed && script.flag() == ~std::uint64_t{0} && script.stopped, "window failure did not stop queues");
 }
 
 void splits() {
@@ -651,12 +721,13 @@ void enqueue_direct_pair(const GpuDirectParts&, const GpuDirectParts&, const voi
 }
 void enqueue_scatter(const GpuDirectParts&, const void*, const GpuDirectIdentity& id, GpuDirectScratch*, std::uint64_t* produced,
                      hipStream_t, GpuDirectScatterFence) {
+    ::test->scatters.push_back(id);
     ::test->witnessed = false;
     if (::test->hold_first_scatter && id.sequence == 1) { ::test->produced = produced; return; }
     __atomic_store_n(produced, id.sequence, __ATOMIC_RELEASE);
 }
-void enqueue_gather(const GpuDirectParts&, void*, const GpuDirectIdentity&, GpuDirectScratch*, const std::uint64_t*,
-                    GpuDirectError*, hipStream_t) {}
+void enqueue_gather(const GpuDirectParts&, void*, const GpuDirectIdentity& id, GpuDirectScratch*, const std::uint64_t*,
+                    GpuDirectError*, hipStream_t) { ::test->gathers.push_back(id); }
 void enqueue_read_test(const void*, void*, std::size_t, int, unsigned, void*, hipStream_t) {}
 const char* gpu_direct_error_text(std::uint32_t) noexcept { return "test error"; }
 } // namespace strix::dist
@@ -664,6 +735,7 @@ const char* gpu_direct_error_text(std::uint32_t) noexcept { return "test error";
 int main() {
     ::setenv("STRIX_DIST_GPU_PREPOST", "1", 1);
     ::setenv("STRIX_DIST_GPU_BLOCK_WAIT", "65536", 1);
+    sliding_window();
     splits();
     ordering(true);
     ordering(false);

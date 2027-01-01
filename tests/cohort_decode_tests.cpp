@@ -2994,6 +2994,11 @@ void test_bounded_slices_keep_forms() {
     CohortConfig bad;
     bad.prompt_slice = 64;
     bad.prompt_slice_decoding = 16;
+    validate_prompt_pieces(bad, {16U, 0U}, 64U);
+    check(prompt_piece_rows(17U, 16U, 64U, {16U, 0U}) == 16U, "single aligned unit leaves a legal one-row tail");
+    bool undersized = false;
+    try { validate_prompt_pieces(bad, {17U, 0U}, 64U); } catch (const std::invalid_argument&) { undersized = true; }
+    check(undersized, "bounded slices: refused below one aligned unit");
     bool refused = false;
     try { CohortDecoder d(plain, bad); } catch (const std::invalid_argument&) { refused = true; }
     check(refused, "bounded slices: refused without the backend's piece rule");

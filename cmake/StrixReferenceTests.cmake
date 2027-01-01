@@ -206,6 +206,13 @@ if(STRIX_NEMOCHONK_GPU)
     target_link_libraries(strix-nemochonk-run PRIVATE strix-weight strix_tekken)
     target_compile_features(nemochonk_gpu PRIVATE cxx_std_20)
     target_compile_features(strix-nemochonk-run PRIVATE cxx_std_20)
+    if(MSVC AND NOT STRIX_NEMOCHONK_HIP)
+        # CUDA 13+ CCCL headers require the conforming MSVC preprocessor.
+        foreach(_nc_cuda_tgt strix_row_mxfp4 nemochonk_gpu strix-nemochonk-run)
+            target_compile_options(${_nc_cuda_tgt} PRIVATE
+                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>)
+        endforeach()
+    endif()
     if(WIN32)
         target_compile_definitions(nemochonk_gpu PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
         target_compile_definitions(strix-nemochonk-run PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)

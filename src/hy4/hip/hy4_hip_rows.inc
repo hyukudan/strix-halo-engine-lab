@@ -1571,7 +1571,10 @@ void run_vrows_ffn_tp(std::uint32_t l, std::uint32_t R, VrowsGraphs::Programs* p
 
 // One verify pass: rows r = 0 .. R-1 = tokens[r] at positions pos + r; greedy id per row (vr.greedy), logits rows on the
 // host when asked (vr.logits_host [R][vocab]). Synchronises. commit_rows(k) must follow before the next pass / step.
-void forward_rows(std::span<const std::uint32_t> toks, bool want_logits, bool need_device_logits = false) {
+void forward_rows(std::span<const std::uint32_t> toks, bool want_logits, bool need_device_logits = false,
+                  bool skip_head = false) {
+    if (skip_head && (want_logits || need_device_logits))
+        throw std::logic_error("hy4 hip forward: skipped prompt head cannot supply logits");
     if (vr.max == 0U) throw std::logic_error("hy4 hip forward: forward_rows needs ForwardOptions::verify_rows");
     if (vr.rows != 0U) throw std::logic_error("hy4 hip forward: forward_rows before commit_rows of the previous pass");
     if (toks.empty() || toks.size() > std::min(vr.max, rows::kMaxVerifyRows))
@@ -1592,7 +1595,7 @@ void forward_rows(std::span<const std::uint32_t> toks, bool want_logits, bool ne
         std::copy(words.begin(), words.end(), vr.pos_host + 4U * r);
     }
     check(hipMemcpyAsync(vr.dpos, vr.pos_host, 16U * R, hipMemcpyHostToDevice, s), "verify position words upload");
-    vrows_run(toks.data(), R, want_logits, need_device_logits, start);
+    vrows_run(toks.data(), R, want_logits, need_device_logits, start, skip_head);
 }
 
 void enqueue_vrows_greedy(std::uint32_t count_rows, strix::HipGreedyRowsReply* out) {
@@ -1614,7 +1617,7 @@ void enqueue_vrows_greedy(std::uint32_t count_rows, strix::HipGreedyRowsReply* o
 // forward_groups). The row positions come from vr.p0 (one group) or vr.rpos / vr.grp (several); after the layers every
 // row's sequence position moves past its rows.
 void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, bool need_device_logits,
-               std::chrono::steady_clock::time_point start) {
+               std::chrono::steady_clock::time_point start, bool skip_head = false) {
     if (tp.ep2_sharded && (tp.world != 2U || !tp.ep2.active)) {
         throw std::logic_error(
             "hy4 hip forward: EP2-sharded trunk experts require active TP2 (all 512 experts not resident)");
@@ -1653,13 +1656,17 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         vrows_has_image = img && vr.p0 < img->override_until;
     }
     const bool split_head = tp.world == 2U && tp.verify_split_head && !want_logits && !need_device_logits;
+    const bool use_screened_head =
+        last == c.layers && !skip_head && verify_screened_head_on && !want_logits && !need_device_logits &&
+        tp.world == 1U && R >= 1U && R <= kVerifyScreenedMaxRows && (c.hidden % 4U) == 0U &&
+        screened_head && screened_head->usable() && R <= screened_head->max_lanes();
     if (tp.world == 2U) tp.flip = 0U;  // deterministic per-layer ping-pong buffer pointer for TP2 graph replay
     VrowsGraphs::Programs* programs = nullptr;
     if (vrows_graphs && (tp.world == 1U || tp.width_graphs) && !strix::moe_core::route_tap_active() && !vrows_has_image) {
         using strix::exec::WidthGraphKind;
         // FFN and output use flat rows independent of vr.ng (group partition). Keying without vr.ng avoids
         // multi-slot LRU thrashing across varying active lane counts with the same physical row width R.
-        const std::uint32_t mode = (tp.world == 2U && !split_head) ? 2U : 1U;
+        const std::uint32_t mode = (tp.world == 2U && !split_head) ? 2U : (use_screened_head ? 3U : 1U);
         programs = vrows_graphs->programs({{WidthGraphKind::verify, R, mode}, vr.x0, vr.expert_union, tp.world,
                                            tp.world == 2U && tp.ar85.active, tp.world == 2U && tp.ep2.active,
                                            tp.ownership_epoch});
@@ -1703,8 +1710,13 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         }
     else
         pos = vr.p0 + R;
-    if (last == c.layers) {
-        vr.logits_full = !split_head;
+    // The final FFN already produced vr.xn for prompt feeds. Keep the common status checks and sync.
+    if (skip_head) {
+        vr.logits_full = false;
+        vr.logits_host.clear();
+        vr.greedy.clear();
+    } else if (last == c.layers) {
+        vr.logits_full = !split_head && !use_screened_head;
         if (tp.world == 2U && split_head) {
             // Exact 8 B/row split argmax across TP2 ranks (each rank projects vocab/2 rows):
             // bitwise identical to full head + enqueue_hip_greedy_rows_device (lowest token on ties, NaN/Inf status).
@@ -1735,8 +1747,13 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
                                                 t("output_hc_scale.weight").f(), t("output_norm.weight").f(), R,
                                                 vr.mixh, vr.partial, vr.u, vr.xn, "head site verify rows");
                 }
-                linear_vrows("output.weight", vr.xn, c.hidden, c.vocab, R, vr.logits, false);
-                enqueue_vrows_greedy(R, vr.device_replies);
+                if (use_screened_head) {
+                    check(screened_head->enqueue_lanes(vr.xn, R, c.hidden, vr.device_replies, s),
+                          "verify screened head");
+                } else {
+                    linear_vrows("output.weight", vr.xn, c.hidden, c.vocab, R, vr.logits, false);
+                    enqueue_vrows_greedy(R, vr.device_replies);
+                }
             });
         }
         if (want_logits) {
@@ -1756,7 +1773,7 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
                                      std::to_string(stage->status[8U * l]) + " down " + std::to_string(stage->status[8U * l + 4U]));
     if (bad & bf16_wire::kInexactFlag) throw std::runtime_error("hy4 hip forward: a TP join value is not a bfloat16 (verify rows, exact wire refused)");
     if (bad) throw std::runtime_error("hy4 hip forward: non-finite value in a cache / operand row (verify rows)");
-    if (last != c.layers) return;
+    if (skip_head || last != c.layers) return;
     vr.greedy.resize(R);
     for (std::uint32_t r = 0; r < R; ++r) {
         if (vr.replies[r].status != 0U) throw std::runtime_error("hy4 hip forward: non-finite logit (verify rows greedy status)");
@@ -1808,7 +1825,7 @@ void forward_groups(const std::vector<strix::session::SlotBook::Group>& plan, co
     }
     check(hipMemcpyAsync(vr.dpos, vr.pos_host, 16U * R, hipMemcpyHostToDevice, s), "slot position words upload");
     check(hipMemcpyAsync(vr.rpos_dev, rows_host, 4U * R, hipMemcpyHostToDevice, s), "slot row positions upload");
-    vrows_run(toks, R, false, false, start);
+    vrows_run(toks, R, false, true, start);
 }
 
 // A prompt piece on the bound slot: prefill() (prompt_rows windows) or rows passes of verify_rows; with the next-token block
@@ -1839,7 +1856,7 @@ const float* slot_prompt(const std::uint32_t* toks, std::uint32_t n) {
         const auto width = std::min(vr.max, rows::kMaxVerifyRows);
         for (std::uint32_t off = 0; off < n; off += width) {
             const std::uint32_t k = std::min(width, n - off);
-            forward_rows({toks + off, k}, false);
+            forward_rows({toks + off, k}, false, off + k == n);
             if (keep)
                 check(hipMemcpyAsync(slot_ph + std::size_t{off} * h, vr.xn, std::size_t{k} * h * 4U, hipMemcpyDeviceToDevice, s),
                       "slot prompt hidden copy");
@@ -1956,7 +1973,7 @@ const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t
     try {
         if (plan.size() == 1U) {
             bind_slot(plan.front().slot);
-            forward_rows({toks, R}, false);
+            forward_rows({toks, R}, false, true);
         } else {
             forward_groups(plan, toks, R);
         }
@@ -2015,7 +2032,7 @@ void forward_slot_prompt(const strix::session::SlotRows& piece, const std::uint3
                     check(hipMemcpyAsync(vr.x0, seam_buf.data(), seam_buf.size() * sizeof(float), hipMemcpyHostToDevice, s),
                           "Hy4 slot prompt seam import");
                 }
-                forward_rows({toks + off, k}, false);
+                forward_rows({toks + off, k}, false, last == c.layers && off + k == R);
                 if (last != c.layers) {
                     seam_buf.resize(std::size_t{k} * 4U * c.hidden);
                     check(hipMemcpy(seam_buf.data(), vr.x0, seam_buf.size() * sizeof(float), hipMemcpyDeviceToHost),

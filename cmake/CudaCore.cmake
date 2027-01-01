@@ -125,6 +125,7 @@ if(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH)
     target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH=1)
 endif()
 target_link_libraries(strix_cuda_core_kernels PUBLIC strix_cuda_token_sampling strix_core_rows_plan strix_tiered_head_plan strix_cuda_rot_lut325)
+target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_HAS_SHARED_FLASH=1)
 target_include_directories(strix_cuda_core_kernels PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
 # Identity: no FMA contraction, IEEE division and sqrt, no flush-to-zero (as the existing Qwen CUDA build).
 target_compile_options(strix_cuda_core_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)

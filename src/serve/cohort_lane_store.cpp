@@ -49,6 +49,15 @@ std::uint64_t prefix_token_digest(const session::Identity& id, std::span<const s
     return h != 0U ? h : 1U;
 }
 
+session::Identity prompt_identity(const session::Identity& base, std::string_view variant) {
+    auto result = base;
+    if (!variant.empty()) {
+        result.profile += '/';
+        result.profile += variant;
+    }
+    return result;
+}
+
 void attach_route_chains(session::PrefixSnapshot& snap, const CohortRequest& request) {
     snap.route_chains = request.prefix_route_chains;
     snap.route_chains_tracked = request.prefix_route_chains_tracked;
@@ -310,9 +319,14 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
         notify_resident_overwritten();
         return 0;
     }
+    // Only ordinary in-memory prompt snapshots support per-request arithmetic.
+    std::optional<session::Identity> variant;
+    if (!request.turn && !request.prefill_variant.empty())
+        variant = prompt_identity(retention_.identity, request.prefill_variant);
+    const auto& identity = variant ? *variant : retention_.identity;
     if (key && !request.turn && prompt_mode()) {
-        auto hit = cache_.lookup_leaf(prompt, retention_.identity, *key);
-        if (hit && cache_.leaf_current(hit, prompt, retention_.identity, *key)) {
+        auto hit = cache_.lookup_leaf(prompt, identity, *key);
+        if (hit && cache_.leaf_current(hit, prompt, identity, *key)) {
             restore_rows_ = prompt.size();
             try {
                 // restore_prompt checks store provenance and installs every
@@ -395,35 +409,35 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
     if (turn && turn_mode() && request.turn->metadata.known()) {
         const auto align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
         if (!retention_.fixed_prefill_row_bytes) {
-            hit = cache_.lookup_turn(prompt, retention_.identity, request.turn->metadata);
+            hit = cache_.lookup_turn(prompt, identity, request.turn->metadata);
             if (hit && hit->state.tokens.size() % align != 0U) hit = {};
             if (hit) rows = hit->state.tokens.size();
         }
         if (!hit && (retention_.fixed_prefill_row_bytes || backend_.decode_rows_reusable())) {
             // A re-rendered turn can share only a prefix. A fixed positional
             // image may include a matching reply that was never prefilled.
-            auto [partial, shared] = cache_.lookup_turn_prefix(prompt, retention_.identity, request.turn->metadata);
+            auto [partial, shared] = cache_.lookup_turn_prefix(prompt, identity, request.turn->metadata);
             if (partial && retention_.fixed_prefill_row_bytes)
                 shared = std::min(shared, backend_.lane_prefill_rows(partial->state.ranks.front()));
             rows = CohortPrefillPrefix::aligned(shared, align);
             hit = std::move(partial);
         }
     } else if (!turn && prompt_mode()) {
-        hit = cache_.lookup(prompt, retention_.identity, key);
+        hit = cache_.lookup(prompt, identity, key);
         std::uint64_t ram_rows = hit ? hit->state.tokens.size() : 0U;
-        if (disk_root_enabled_ && request.stable_prefix != 0U) {
+        if (!variant && disk_root_enabled_ && request.stable_prefix != 0U) {
             const auto align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
             const auto disk_root_rows = CohortPrefillPrefix::aligned(
                 std::min<std::uint64_t>(request.stable_prefix, prompt.size() - 1U), align);
             if (disk_root_rows > ram_rows) {
                 const auto prefix = std::span(prompt).first(static_cast<std::size_t>(disk_root_rows));
                 const auto contract = root_contract_key(
-                    retention_.identity, retention_.fixed_prefill_row_bytes, align, request.cache_template, key);
+                    identity, retention_.fixed_prefill_row_bytes, align, request.cache_template, key);
                 const auto prefix_hash = root_prefix_hash(contract, prefix);
                 if (key) {
                     if (const auto it = leaf_root_ram_.find(prefix_hash); it != leaf_root_ram_.end()) {
                         if (auto cached = it->second.lock();
-                            cached && cached->identity == retention_.identity &&
+                            cached && cached->identity == identity &&
                             cached->state.tokens.size() == disk_root_rows &&
                             std::ranges::equal(cached->state.tokens, prefix)) {
                             hit = std::move(cached);
@@ -465,7 +479,7 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
                 }
                 leaf_root_ram_.erase(disk_root_hash);
             }
-            cache_.purge_prefixes(hit->state.tokens, retention_.identity);
+            cache_.purge_prefixes(hit->state.tokens, identity);
         }
         // the lease is poisoned and the backend lane unusable: the request fails, retire releases both
         ++stats_.restore_failed;
@@ -480,7 +494,7 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
                 }
                 leaf_root_ram_.erase(disk_root_hash);
             }
-            cache_.purge_prefixes(hit->state.tokens, retention_.identity);
+            cache_.purge_prefixes(hit->state.tokens, identity);
         }
         ++stats_.restore_declined;
         ++stats_.misses;
@@ -510,7 +524,7 @@ std::shared_ptr<session::PrefixSnapshot> CohortLaneStore::capture(std::uint32_t 
     sync(handle, committed);
     capture_rows_ = committed.size();
     auto snap = std::make_shared<session::PrefixSnapshot>();
-    snap->identity = retention_.identity;
+    snap->identity = prompt_identity(retention_.identity, backend_.lane_prefill_variant(lane));
     snap->state = store_.capture_prompt(handle);
     if (const auto width = retention_.fixed_prefill_row_bytes; width &&
         (capture_rows_ > UINT64_MAX / width || snap->state.bytes != capture_rows_ * width))
@@ -553,7 +567,7 @@ void CohortLaneStore::prompt_read(std::uint32_t lane, const CohortRequest& reque
         attach_route_chains(*snap, request);
         const bool admitted = cache_.admit(snap);
         if (admitted) ++stats_.checkpoints;
-        if (disk_root_enabled_ && request.stable_prefix != 0U) {
+        if (disk_root_enabled_ && snap->identity == retention_.identity && request.stable_prefix != 0U) {
             const auto expected_root = CohortPrefillPrefix::aligned(request.stable_prefix, align);
             if (expected_root != 0U && committed.size() == expected_root &&
                 committed.size() < request.prompt.size()) {

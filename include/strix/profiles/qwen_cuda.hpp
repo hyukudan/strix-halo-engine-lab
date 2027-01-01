@@ -41,7 +41,7 @@ inline constexpr Lever table[] = {
     {.name = "gdn_fp16_chunk", .env = "STRIX_QPF2K_GDN_FP16_CHUNK", .option = "--gdn-fp16-chunk",
      .value = {"", "1", ""}, .builtin = "0",
      .kind = Kind::bit_changing, .ready = {true, false, true}, .runnable = {false, false, false},
-     .target = "qwen-gdn-fp16-chunk", .off = "0", .source = "HIP chunked GDN prefill on FP16 WMMA; not implemented on CUDA",
+     .target = "qwen-gdn-fp16-chunk", .off = "0", .source = "HIP-only FP16 WMMA form. CUDA uses STRIX_QRTX_GDN_CHUNK (TURBO BF16 mode 3, otherwise serial mode 0)",
      .provisional = {false, true, false}, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     {.name = "output_head", .env = "", .option = "--output-head-profile",
      .value = {"", "fp16-output-head", ""}, .builtin = "default",

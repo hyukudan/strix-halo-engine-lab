@@ -159,6 +159,24 @@ Levers lever_values(const Options& o) {
 } // namespace
 
 int main() try {
+    {
+        Options options{};
+        HipLauncherCatalogConfig catalog{};
+        const auto recompute = [&](profile::Name name) {
+            options.product_profile.profile = name;
+            bind_prompt_capability(catalog, options);
+            return catalog.prefill_hc_recompute_default;
+        };
+        options.capability_prompt_f16 = kFastPrefillCapHc;
+        expect(!recompute(profile::Name::fast), "FAST HC recompute requires inject+norm");
+        options.capability_prompt_f16 |= kFastPrefillCapHcInjectNorm;
+        expect(recompute(profile::Name::fast) && recompute(profile::Name::turbo),
+               "FAST and TURBO default to recompute with HC inject+norm");
+        expect(!recompute(profile::Name::standard) && !recompute(profile::Name::quality),
+               "EXACT and quality retain the normalized image by default");
+        options.baseline = true;
+        expect(!recompute(profile::Name::fast), "baseline disables HC recompute default");
+    }
     const auto q4 = ModelContract::qwen4_35b_a3b();
     const auto fn = ModelContract::qwen38_flash_next();
     expect(q4.validate().empty(), "qwen4 contract validates");

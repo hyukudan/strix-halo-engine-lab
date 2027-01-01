@@ -41,6 +41,9 @@
 #include <iostream>
 #include <memory>
 #include <sstream>
+#if defined(STRIX_ROW_TIERSTREAM) && defined(STRIX_NANO_USE_CUBLAS)
+#include "strix/cuda_core/nvml_mem.hpp"
+#endif
 
 namespace strix::nemochonk {
 namespace gpu = exec::gpu_rows;
@@ -1925,13 +1928,72 @@ int main(int argc, char **argv) try {
                 tf << desc_doc.dump();
                 ts_desc_path = temp_desc_path;
             }
-            const size_t total_vram_budget = vram ? size_t(vram * gib) : gpu::available_device();
+            const bool use_nvml_vram = strix::envcfg::strict_flag("STRIX_F422_VRAM_NVML", false);
+            const bool vram_diag_on = strix::envcfg::strict_flag("STRIX_F422_VRAM_DIAG", false);
+            const size_t cuda_free_bytes = gpu::available_device();
+            strix::cuda_core::NvmlMemInfo nvml_mem{};
+            bool nvml_ok = false;
+            bool nvml_eligible = false;
+            if (use_nvml_vram || vram_diag_on) {
+                int dev_idx = 0;
+                char bus_id[64] = {};
+                if (cudaGetDevice(&dev_idx) == cudaSuccess) {
+#if defined(_WIN32)
+                    cudaDeviceProp prop{};
+                    const bool is_tcc = (cudaGetDeviceProperties(&prop, dev_idx) == cudaSuccess && prop.tccDriver != 0);
+#endif
+                    if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), dev_idx) == cudaSuccess && bus_id[0] != '\0') {
+                        strix::cuda_core::RuntimeNvml nvml(bus_id);
+                        nvml_ok = nvml.query(nvml_mem) &&
+                                  nvml_mem.total > 0 && nvml_mem.free <= nvml_mem.total;
+                    }
+#if defined(_WIN32)
+                    nvml_eligible = !is_tcc && nvml_ok;
+#else
+                    nvml_eligible = false;
+#endif
+                }
+            }
+            const size_t auto_vram_budget = (use_nvml_vram && nvml_eligible)
+                ? size_t(nvml_mem.free)
+                : cuda_free_bytes;
+            const char *vram_source = vram ? "explicit" : ((use_nvml_vram && nvml_eligible) ? "nvml" : "cuda");
+            const size_t total_vram_budget = vram ? size_t(vram * gib) : auto_vram_budget;
             const size_t total_ram_budget = ram ? size_t(ram * gib) : gpu::available_host();
             const size_t already_loaded_vram = vram
                 ? (fast_model.total_dense_bytes() + (fast_ragged ? fast_ragged->total_compact_bytes : 0ULL))
                 : 0ULL;
-            const size_t fixed_vram = already_loaded_vram + state;
+            // Reserve only excess prefill scratch beyond the default 2048-row workspace slack
+            // (1 GiB inside `state` + TierStream margin) so default 2048 residency is unchanged.
+            const size_t pf_scratch_vram = prefill_chunk > 2048U
+                ? fast_model.prefill_scratch_bytes(unsigned(prefill_chunk), !rot_lut_dir.empty())
+                : 0ULL;
+            const size_t pf_scratch_slack = size_t(1) * gib;
+            const size_t pf_scratch_extra = pf_scratch_vram > pf_scratch_slack
+                ? (pf_scratch_vram - pf_scratch_slack)
+                : 0ULL;
+            const size_t fixed_vram = already_loaded_vram + state + pf_scratch_extra;
             const size_t ts_vram = total_vram_budget > fixed_vram ? (total_vram_budget - fixed_vram) : 0;
+            if (use_nvml_vram || vram_diag_on) {
+                char vram_diag[256];
+                if (nvml_ok) {
+                    std::snprintf(vram_diag, sizeof(vram_diag),
+                                  "flash_fast_cuda vram: cuda_free_gib=%.2f nvml_free_gib=%.2f ts_vram_gib=%.2f source=%s flag=%d\n",
+                                  double(cuda_free_bytes) / double(gib),
+                                  double(nvml_mem.free) / double(gib),
+                                  double(ts_vram) / double(gib),
+                                  vram_source,
+                                  use_nvml_vram ? 1 : 0);
+                } else {
+                    std::snprintf(vram_diag, sizeof(vram_diag),
+                                  "flash_fast_cuda vram: cuda_free_gib=%.2f nvml_free_gib=n/a ts_vram_gib=%.2f source=%s flag=%d\n",
+                                  double(cuda_free_bytes) / double(gib),
+                                  double(ts_vram) / double(gib),
+                                  vram_source,
+                                  use_nvml_vram ? 1 : 0);
+                }
+                std::cerr << vram_diag;
+            }
             const size_t ts_ram = ram
                 ? (total_ram_budget > 2 * gib ? (total_ram_budget - 2 * gib) : 0)
                 : total_ram_budget;
@@ -1941,7 +2003,10 @@ int main(int argc, char **argv) try {
                 options.layer_weights = strix::nemochonk::tier_profile().layer_weights;
             if (mtp_k == 0U && options.layer_weights.size() == 37U)
                 options.layer_weights[36] = 1U; // min non-zero weight; frees ~3.1 GiB VRAM + ~160 RAM slots
-            options.rows = serial ? 1 : 1 + depth;
+            const bool no_mtp_single_row =
+                (mtp_k == 0U) &&
+                strix::envcfg::flag("STRIX_F422_NO_MTP_SINGLE_ROW", false, strix::EnvFlagMatch::exact);
+            options.rows = (serial || no_mtp_single_row) ? 1U : (1U + depth);
             options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);
             options.explicit_ram = (ram != 0);
             options.single_pass_tokens = fast_model.ts_1pass_enabled();
@@ -1969,7 +2034,9 @@ int main(int argc, char **argv) try {
                 std::cerr << "flash_fast_cuda budgets: dense=" << fast_model.dense_gib()
                           << " GiB head=" << fast_model.head_gib()
                           << " GiB ragged=" << double(fast_ragged ? fast_ragged->total_compact_bytes : 0ULL) / double(gib)
-                          << " GiB ts_vram=" << double(ts_vram) / double(gib)
+                          << " GiB pf_scratch=" << double(pf_scratch_vram) / double(gib)
+                          << " GiB prefill_chunk=" << prefill_chunk
+                          << " ts_vram=" << double(ts_vram) / double(gib)
                           << " GiB ts_ram=" << double(ts_ram) / double(gib)
                           << " GiB ts_layers=" << remaining_ts_layers
                           << " policy=(" << strix::tier::describe(tier_policy) << ")\n";
@@ -1980,7 +2047,7 @@ int main(int argc, char **argv) try {
                 std::error_code ec;
                 std::filesystem::remove(temp_desc_path, ec);
             }
-            fast_model.set_tierstream_bank(ts_bank.get());
+            fast_model.set_tierstream_bank(ts_bank.get(), options.rows);
             if (!rot_lut_widths.empty())
                 fast_model.set_rot_lut_ts_widths(rot_lut_widths);
         }

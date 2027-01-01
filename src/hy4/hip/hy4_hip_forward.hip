@@ -268,6 +268,7 @@ struct Forward::Impl {
     bool decode_fuse = strix::envcfg::flag("STRIX_DECODE_FUSE", true);
     // STRIX_HY4_VERIFY_WINDOW: Engram and indexer token keys of a verify window as one launch set per stage (rows bitwise ==
     // the per-row path, ROWS_BITWISE 15/15; R8 verify -1.6 ms on gfx1151); 0 = the per-row launches.
+    bool tail_verify = strix::envcfg::flag("STRIX_HY4_HIP_TAIL_VERIFY", false);
     bool verify_window = strix::envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true);
     bool verify_combine_fuse = strix::envcfg::flag("STRIX_HY4_VERIFY_COMBINE_FUSE", true);
     // STRIX_HY4_FUSED_HC: shared fused HC mix_final + collapse + RMSNorm (core/hc_collapse_rms.hpp, bit-identical to
@@ -822,6 +823,10 @@ struct Forward::Impl {
     // Active on single-node greedy decode when output.weight is Q8_0 or BF16 and free VRAM headroom allows;
     // reset on enable_tp().
     bool screened_head_on = false;
+    // Opt-in screened output head for verify passes of <= 4 rows (fast tier pending on-device exactness gate
+    // verifying argmax matches full FP32 dense head). Default OFF: STRIX_HY4_HIP_VERIFY_SCREENED_HEAD=1.
+    static constexpr std::uint32_t kVerifyScreenedMaxRows = 4U;
+    bool verify_screened_head_on = false;
     std::unique_ptr<strix::core::hip_screened_head::ResidentScreen> screened_head;
     // TURBO decode_iu4 (strix/profiles/hy4.hpp): calibrated IU4 g64 copies of the admitted Q8_0 projection classes, from the
     // pack beside each GGUF part (shared binding strix/hip_lowbit_iu4_copies.hpp), registered in the shared q6p::iu4
@@ -1798,9 +1803,16 @@ struct Forward::Impl {
         const std::uint64_t est_plane_bytes = (tw.type == 30U)
             ? (std::uint64_t{c.vocab} * c.hidden * 2ULL)
             : ((std::uint64_t{c.vocab} * c.hidden) / 2ULL);
-        const std::uint64_t est_scratch_bytes =
-            static_cast<std::uint64_t>(strix::core::screened_head_plan::scratch_layout(
-                c.vocab, strix::core::hip_screened_head::ResidentScreen::kCapacity).bytes);
+        const unsigned max_lanes =
+            (verify_screened_head_on && vr.max > 1U)
+                ? std::min<unsigned>(vr.max, kVerifyScreenedMaxRows)
+                : 1U;
+        const std::uint64_t est_scratch_bytes = static_cast<std::uint64_t>(
+            max_lanes == 1U
+                ? strix::core::screened_head_plan::scratch_layout(
+                      c.vocab, strix::core::hip_screened_head::ResidentScreen::kCapacity).bytes
+                : strix::core::screened_head_plan::lanes_layout(
+                      c.vocab, strix::core::hip_screened_head::ResidentScreen::kCapacity, max_lanes).bytes);
         constexpr std::uint64_t kMinVramHeadroomBytes = 1ULL << 30U;
         if (dev_ok && static_cast<std::uint64_t>(dev_free) < est_plane_bytes + est_scratch_bytes + kMinVramHeadroomBytes) {
             report.queue_line += "decode head screened_lm_head=off reason=insufficient_vram\n";
@@ -1814,17 +1826,18 @@ struct Forward::Impl {
                 const std::size_t q8_stride = row_bytes(8U, c.hidden);
                 screen = std::make_unique<strix::core::hip_screened_head::ResidentScreen>(
                     tw.p, q8_stride, c.vocab, c.hidden, 0.0F, s,
-                    strix::core::screened_head_plan::kQ8PlaneBits, 1U,
+                    strix::core::screened_head_plan::kQ8PlaneBits, max_lanes,
                     strix::core::tiered_head::Order::dense16);
             } else {
                 fmt_tag = "bf16";
                 screen = std::make_unique<strix::core::hip_screened_head::ResidentScreen>(
                     reinterpret_cast<const std::uint16_t*>(tw.p), c.vocab, c.hidden, 0.0F, s,
-                    strix::core::screened_head_plan::plane_bits(), 1U);
+                    strix::core::screened_head_plan::plane_bits(), max_lanes);
             }
             if (screen && screen->usable()) {
                 report.queue_line += std::string("decode head screened_lm_head=") + fmt_tag + " bits=" +
                                      std::to_string(screen->plane_bits()) +
+                                     " lanes=" + std::to_string(screen->max_lanes()) +
                                      " device_MiB=" +
                                      std::to_string(static_cast<double>(screen->device_bytes()) / 1048576.0) + "\n";
                 screened_head = std::move(screen);
@@ -5032,7 +5045,36 @@ struct Forward::Impl {
             if (head) out = &logits;
         }
         sum.total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        for (std::uint32_t k = 0; k < plan.tail; ++k) unit_step(prompt[i++]);
+        // Layer splits exchange one seam row per step. A whole-model pass can
+        // commit the entire causal window here, including its Engram history.
+        const auto width = std::min(vr.max, rows::kMaxVerifyRows);
+        const bool can_feed = !nx.sink || (nx.ph && rmax >= width);
+        if (tail_verify && !takes && !gives && width != 0U && can_feed && plan.tail < kPromptRule.min_rows) {
+            for (auto left = plan.tail; left != 0U;) {
+                const auto count = std::min(left, width);
+                const auto p0 = pos;
+                const bool final_pass = count == left;
+                // Require full device logits even with a split TP head.
+                forward_rows({prompt.data() + i, count}, false, final_pass);
+                commit_rows(count);
+                // The drafter can reuse vr.xn before it consumes the last teacher row.
+                if (nx.sink)
+                    check(hipMemcpyAsync(nx.ph, vr.xn, std::size_t{count} * c.hidden * sizeof(float),
+                                         hipMemcpyDeviceToDevice, s), "prompt tail hidden copy");
+                if (final_pass) {
+                    const auto* row = vr.logits + std::size_t{count - 1U} * c.vocab;
+                    check(hipMemcpyAsync(logits.data(), row, logits.size() * sizeof(float), hipMemcpyDeviceToHost, s),
+                          "prompt tail logits read");
+                    check(hipStreamSynchronize(s), "prompt tail logits sync");
+                    out = &logits;
+                }
+                if (nx.sink) nx.sink(nx.ph, p0, count);
+                i += count;
+                left -= count;
+            }
+        } else {
+            for (std::uint32_t k = 0; k < plan.tail; ++k) unit_step(prompt[i++]);
+        }
         times = sum;  // the windows' stage sums (the lead / tail steps are not included)
         return *out;
     }
@@ -6261,6 +6303,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->vr.max = o.verify_rows;
     impl_->head_q8_on = o.head_q8;
     impl_->screened_head_on = strix::envcfg::strict_flag("STRIX_HY4_SCREENED_LM_HEAD", true);
+    impl_->verify_screened_head_on = strix::envcfg::strict_flag("STRIX_HY4_HIP_VERIFY_SCREENED_HEAD", false);
     impl_->rot_binding = o.rot_lut;
     impl_->iu4_set = o.decode_iu4;
     impl_->pf_expert_a8 = o.prefill_expert_a8;
@@ -6303,9 +6346,9 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (impl_->nx.on) impl_->allocate_nextn(o.wide_cohort);
     if (!o.dfly.empty()) impl_->allocate_dfly(o.dfly, o.dfly_format);
 }
-void Forward::forward_rows(std::span<const std::uint32_t> tokens, bool logits, bool device_logits) {
+void Forward::forward_rows(std::span<const std::uint32_t> tokens, bool logits, bool device_logits, bool skip_head) {
     impl_->ensure_engram_reader();
-    impl_->forward_rows(tokens, logits, device_logits);
+    impl_->forward_rows(tokens, logits, device_logits, skip_head);
 }
 const float* Forward::rows_logits_device() const noexcept { return impl_->vr.logits; }
 bool Forward::sample_verify_rows(std::uint32_t row, TokenSampler& sampler, std::uint64_t first,

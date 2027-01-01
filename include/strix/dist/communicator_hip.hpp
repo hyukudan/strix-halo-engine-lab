@@ -84,7 +84,7 @@ public:
     // Per-communicator opt-in, without changing other engines/process environment.
     void enable_async_start() { async_start_ = true; }
     // Enable before the first collective. Per-communicator scheduling policy for messages above GPU ring capacity:
-    // start the first chunk before caller work; finish drains it and the tail.
+    // start the first chunk (or opted-in window) before caller work; finish drains it and the tail.
     // On by default; STRIX_DIST_GPU_CHUNK_OVERLAP=0 restores the late start for callers without an explicit opt-in.
     // Same bytes, chunk identities, route table and buffer lifetime as before.
     void enable_direct_chunk_overlap() { direct_chunk_overlap_ = true; }
@@ -316,6 +316,9 @@ private:
     std::unique_ptr<DeviceExchange> direct_;
     bool direct_started_ = false;
     bool direct_chunk_overlap_ = false;
+    bool sliding_window_ = false, window_started_ = false;
+    std::size_t predicted_after_chunks(std::size_t chunk) const;
+    bool start_direct_window(hipStream_t stream, std::size_t chunk);
     std::vector<Route> routes_;
     void configure_routes();
     void enable_lockstep_gpu_routes();

@@ -48,7 +48,7 @@ __global__ __launch_bounds__(256) void prologue_kernel(Rows v, std::uint32_t cle
 // which the AMD wave executes in lockstep). Also emits this port's tiles (runs of <= tcap assignments of one expert, cut at
 // multiples of tcap of the expert's run). tcap is a compile-time trait: tile_rows (64) for every route, kWideRows (128) for
 // the wide tensor-core form, so the tile arithmetic stays folded constants.
-template <unsigned tcap> __global__ __launch_bounds__(1024) void csr_kernel(Rows v, std::uint32_t rows) {
+template <unsigned tcap, bool parallel_duplicates> __global__ __launch_bounds__(1024) void csr_kernel(Rows v, std::uint32_t rows) {
     constexpr unsigned Waves = 32U, cap = hip_batch;
     const Csr& csr = v.csr;
     const unsigned t = threadIdx.x, lane = t & 31U, wave = t / 32U, count = rows * top_k, span = (count + Waves - 1U) / Waves;
@@ -118,9 +118,30 @@ template <unsigned tcap> __global__ __launch_bounds__(1024) void csr_kernel(Rows
                 atomicAdd(&hist[8U + min(8U, min(cap, n - b * cap)) - 1U], 1U);
             }
             for (unsigned b = 0; b < nt; ++b) { csr.tile_experts[tile + b] = t; csr.tile_begins[tile + b] = off + b * tcap; }
-            unsigned unique = 0U, previous = 0xffffffffU;
-            for (unsigned k = 0; k < n; ++k) { const unsigned r = csr.rows[off + k]; unique += r != previous; previous = r; }
-            atomicAdd(&hist[min(8U, unique) - 1U], 1U); atomicAdd(&duplicates, n - unique);
+            if constexpr (!parallel_duplicates) {
+                unsigned unique = 0U, previous = 0xffffffffU;
+                for (unsigned k = 0; k < n; ++k) { const unsigned r = csr.rows[off + k]; unique += r != previous; previous = r; }
+                atomicAdd(&hist[min(8U, unique) - 1U], 1U); atomicAdd(&duplicates, n - unique);
+            }
+        }
+    }
+    if constexpr (parallel_duplicates) {
+        // Stable scatter groups equal rows. Compare across chunk boundaries too,
+        // but never across experts. Every lane participates in every ballot.
+        for (unsigned e = wave; e < experts; e += Waves) {
+            const unsigned size = n_of[e];
+            if (!size) continue;
+            const unsigned off = scan[0][e] - size;
+            unsigned unique = 0U;
+            for (unsigned base = 0U; base < size; base += 32U) {
+                const unsigned k = base + lane;
+                const bool start = k < size && (k == 0U || csr.rows[off + k] != csr.rows[off + k - 1U]);
+                unique += static_cast<unsigned>(__popc(__ballot_sync(0xffffffffU, start)));
+            }
+            if (lane == 0U) {
+                atomicAdd(&hist[min(8U, unique) - 1U], 1U);
+                atomicAdd(&duplicates, size - unique);
+            }
         }
     }
     __syncthreads();
@@ -128,4 +149,14 @@ template <unsigned tcap> __global__ __launch_bounds__(1024) void csr_kernel(Rows
     if (t < 32U)
         csr.summary[t] = t == 0U ? status : t == 1U ? scan[1][511] : t == 2U ? scan[2][511] : t == 3U ? count : t == 4U ? duplicates
             : t == 5U ? maximum : t == 6U ? rows : t == 7U ? 1U : t >= 8U && t < 24U ? hist[t - 8U] : 0U;
+}
+
+inline bool parallel_csr_duplicates() {
+    static const bool enabled = envcfg::flag("STRIX_CUDA_CSR_SKIP_DUP_SCAN", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+template <unsigned tcap> void launch_csr(const Rows& v, std::uint32_t rows, cudaStream_t stream) {
+    if (parallel_csr_duplicates()) csr_kernel<tcap, true><<<1, 1024, 0, stream>>>(v, rows);
+    else csr_kernel<tcap, false><<<1, 1024, 0, stream>>>(v, rows);
 }

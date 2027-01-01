@@ -110,6 +110,8 @@ public:
             if (peer.trailer.magic != trailer_magic || !same_identity(mine, peer.trailer))
                 throw std::runtime_error("bulk channel: peer trailer differs at sequence " + std::to_string(mine.sequence));
             const auto* local = rx_crcs();
+            if (!local || !peer.crcs)
+                throw std::runtime_error("bulk channel: missing CRC list at sequence " + std::to_string(mine.sequence));
             if (std::memcmp(peer.crcs, local, count * 4U) != 0) {
                 std::size_t k = 0;
                 while (k < count && std::memcmp(peer.crcs + k * 4U, &local[k], 4U) == 0) ++k;

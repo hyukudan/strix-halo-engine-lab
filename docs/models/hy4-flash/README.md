@@ -113,6 +113,11 @@ A layer split uses the shared pipeline's copy proposer, since each rank owns onl
 | FAST (model preset) | Qualified batched prompt, Q8 head copy and one-node MHA prefill in the measured regimes | Bundled MTP and DFly2 when present, plus lookup on one node or TP. Copy on layer splits |
 | TURBO | Admitted FAST rows | Bundled MTP and DFly2 when present, plus lookup on one node or TP. Copy on layer splits |
 
+On HIP, `STRIX_HY4_HIP_TAIL_VERIFY=1` batches the final 1–15 prompt tokens
+on whole-model ranks with verify workspace. Each pass commits up to eight rows
+within the configured capacity. Set the same value on both TP ranks.
+The default is `0` (single steps) pending bitwise logits and state checks.
+
 The FAST one-node prompt schedule can use 2,048 or 4,096 rows according to the regime.
 Each distinct routed expert is read once per eligible multirow verification window in
 all tiers. `STRIX_HY4_ROWS_EXPERT_UNION=0` restores per-row dispatch. Verify
@@ -131,6 +136,12 @@ EXACT Cauchy-Schwarz screened greedy LM head is enabled by default on single-nod
 and HIP greedy decode when VRAM headroom allows (`STRIX_HY4_SCREENED_LM_HEAD=0` or
 `STRIX_SCREENED_HEAD=0` disables; reset under TP2). The proposed IU4 attention pack remains pending. Two whole-model workers can use the
 [replica router](../../engine/serving/serving.md#replica-routing).
+
+On single-node CUDA with `--slots` above one, `STRIX_HY4_CUDA_PREFILL_SLICE` caps prompt rows
+per pass while another slot decodes. Unset or `0` keeps full-context calls. For example,
+use `--prompt-rows 512` with `STRIX_HY4_CUDA_PREFILL_SLICE=1024` to yield after two
+512-row chunks. Positive caps must be multiples of the resolved CUDA chunk size.
+Caps at or above context leave scheduling unchanged. Device parity and latency are pending.
 
 For CUDA whole-graph trunk decode and verification, `STRIX_HY4_CUDA_SHORT_MLA_BUCKETS=1`
 rounds dense prefixes up to 128, 256, 384 or 512 keys. Each bound uses a separate
@@ -170,6 +181,10 @@ replaces the measured trip).
 
 For a windowed TP prompt, `--prefill-route auto` selects the shared layer-stage ring
 when its cost rule admits it. `--prefill-route one` prefills independently on each rank.
+Set `STRIX_HY4_TP2_LAST_ROW_ONLY=1` on both HIP ranks to try transferring only
+the final prompt hidden row for DFly2. A serial tail supplies that row locally.
+The default is off. MTP and combined feeds retain all rows on both ranks.
+
 The pair ring uses `--prompt-rows` by default. Set `STRIX_HY4_RING_AUTO_WIDTH=1` on
 both ranks to try equal windows of 256 to `--prompt-rows` rows, aligned to 8 rows.
 The ring tries the minimum window count per rank and then one more per rank.
@@ -279,6 +294,21 @@ receipt; EXACT refuses it, and a router compacted by `STRIX_HY4_ROUTER_BF16=1` k
 [2026-12-11 results](../../../README.md#results) report a FAST TP2 HTTP device run
 on USB4 with token IDs matching `--no-mtp`. The evidence applies to the reported greedy workload.
 Sampled-request parity on the device pair and broader serving qualification remain pending.
+
+### CUDA NVFP4 rounding
+
+On CUDA, `STRIX_HY4_CUDA_INLINE_ROUND` (default `1`; set `0` to fall back to separate launches) folds the
+requested BF16 rounding into the final NVFP4 projection store for TURBO decode and verification (1–8 rows).
+Column bias precedes rounding. Promoted in `W13-311` on RTX PRO 6000 (exact 256/256 parity:
+`0138c19fc734` Code / `8f15e1e159d0` Edits): Code Plain `+2.33%`, Edits Plain `+2.35%`, Edits DFly2
+`213.395 -> 215.855 tok/s` (`+1.15%`), Code verify pass `13.93 -> 13.54 ms`.
+
+### CUDA Engram worker priority
+
+On CUDA, `STRIX_HY4_CUDA_ENGRAM_RT_PRIORITY` (default `1`; set `0` to leave default OS thread priority)
+raises the async Engram worker thread priority (with a non-fatal warning on failure). Promoted in
+`W13-312` on RTX PRO 6000 (exact 256/256 parity: `0138c19fc734` Code / `8f15e1e159d0` Edits):
+Plain `102.55 / 102.50 tok/s`, Edits DFly2 `216.10 tok/s` (`+0.07 tok/s`).
 
 ### Rot-lut pack (explicit draft)
 

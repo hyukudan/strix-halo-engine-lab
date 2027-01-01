@@ -613,6 +613,7 @@ struct EngineOps {
         const auto result = packed_mtp(std::span(windows).first(count), 2);
         for (std::size_t i = 0; i < count; ++i) catchup_seed(windows[i], result[i]);
     }
+    bool skip_unused_draft = false;
     bool turbo_prefill_pair = false;
     strix::dist::Communicator* idle_communicator = nullptr;
     void quiesce_idle() {
@@ -670,9 +671,10 @@ struct EngineOps {
         eng.set_identity_mode(ge::IdentityMode::kR1);
         ge::Engine::MtpPrefillOut b;
         try {
+            const bool seed_needed = last || !skip_unused_draft;
             auto c = control.next(2);
-            b = eng.prefill_mtp(slot, tokens, pos0, c);
-            control.consume(c);
+            b = eng.prefill_mtp(slot, tokens, pos0, c, seed_needed);
+            if (seed_needed) control.consume(c);
         } catch (...) {
             eng.set_identity_mode(saved);
             throw;
@@ -1893,7 +1895,13 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         // Score dumps reuse the final-logits buffer before the serving call returns.
         const char* score_last = ::strix::levers::raw("STRIX_GLM_PF_SCORE_LAST");
         const bool sampling_vote = (!score_last || !*score_last) && sv::pair_sampling_replays_seeds();
-        const auto defer_regime = sv::defer_wide_draft_context_enabled() ? sv::lane_spec_regime_max_live() : 0U;
+        ops.skip_unused_draft = strix::envcfg::flag("STRIX_GLM_SKIP_UNUSED_DRAFT", false, strix::EnvFlagMatch::exact);
+        // Both ranks must agree before omitting the intermediate seed merge.
+        if (ops.skip_unused_draft && comm)
+            hello.identity_hash = gs::fnv1a64(std::string{"skip-unused-draft-v1"}, hello.identity_hash);
+        // Retain target rows for replay if the cohort shrinks back into the speculation regime.
+        const auto defer_regime = (sv::defer_wide_draft_context_enabled() || ops.skip_unused_draft)
+                                      ? sv::lane_spec_regime_max_live() : 0U;
         if (!cohort_route && defer_regime != 0U) sv::report_draft_context({0U, 0U, "shared-cohort-required"});
         if (cohort_route) {
             // The shared multi-request decoder (CohortDecoder) over the GLM decoder adapter; on a pair rank 0 replicates
@@ -1918,8 +1926,11 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             // rank CLI's geometry; STRIX_SERVE_SOLO_WHOLE_PROMPT=0 restores one chunk per call for every prompt. The
             // follower cuts its calls by the same rule, so the pair hello carries the switch (a mismatch is refused).
             cc.solo_whole_prompt = strix::envcfg::flag("STRIX_SERVE_SOLO_WHOLE_PROMPT", true, strix::EnvFlagMatch::exact);
+            cc.prefix_mode_key = strix::envcfg::flag("STRIX_GLM_PREFIX_MODE_KEY", false, strix::EnvFlagMatch::exact);
             cc.media = !vision_file.empty();
             if (comm) {
+                if (cc.prefix_mode_key)
+                    hello.identity_hash = gs::fnv1a64(gs::kWmmaPrefixVariant.data(), gs::kWmmaPrefixVariant.size(), hello.identity_hash);
                 const auto solo_whole = static_cast<std::uint8_t>(cc.solo_whole_prompt ? 1U : 0U);
                 hello.identity_hash = gs::fnv1a64(&solo_whole, sizeof solo_whole, hello.identity_hash);
             }
@@ -2020,15 +2031,19 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             // solo-prefill policy binds, which is the geometry that can admit the WMMA identity.
             const unsigned prepare_rows = sv::SoloPrefill{cc.prefill_chunk, cc.capacity, cc.solo_whole_prompt}.binds()
                 ? 0U : cc.prefill_chunk;
-            hooks.prepare = [&ops, enabled = cc.sampled_windows, sampler_options, prepare_rows]
+            hooks.prepare = [&ops, enabled = cc.sampled_windows, sampler_options, prepare_rows, mode_key = cc.prefix_mode_key]
                 (const sv::GenerationJob& job, sv::CohortRequest& req) {
-                // A profile-owned WMMA prompt and an exact prompt are different state identities. Until a cache
-                // identity binds that per-prompt selection, use cold execution for either side of such a reuse.
-                // The lane count is the decoder's own (one prompt prefilled alone), not the cohort's slot capacity.
-                if (strix::glm::pf::wmma_x::enabled() ||
-                    ops.select_turbo_prefill(job.prompt.size(), job.max_tokens, true, gs::kPromptPrefillLanes,
-                                             prepare_rows))
+                // Explicit arithmetic overrides stay cold. Profile selection predicts the lookup
+                // mode only. The decoder reports the actual mode at capture after scheduling.
+                if (strix::glm::pf::wmma_x::enabled()) {
                     req.reuse = req.retain = false;
+                } else if (ops.select_turbo_prefill(job.prompt.size(), job.max_tokens, true,
+                                                    gs::kPromptPrefillLanes, prepare_rows)) {
+                    if (mode_key) req.prefill_variant = gs::kWmmaPrefixVariant;
+                    else req.reuse = req.retain = false;
+                }
+                // Direct lane forks bypass the snapshot identity check.
+                if (mode_key) req.fork_frontier.reset();
                 if (job.embeds) {
                     req.reuse = req.retain = false;  // virtual handles belong to this media request only
                     ops.cohort_embeds[req.id] = job.embeds;

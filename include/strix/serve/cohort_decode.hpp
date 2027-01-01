@@ -891,6 +891,8 @@ public:
     [[nodiscard]] virtual std::uint64_t lane_reuse_limit(std::uint32_t) const { return UINT64_MAX; }
     // Rows a lane-state restore may end at so the lane's next prefill tiles like the cold one (ids equal the cold
     // run): the home cuts a restored prefix to a multiple of it. 1 = any row.
+    // Snapshot writes use the arithmetic actually executed, which may depend on scheduling.
+    [[nodiscard]] virtual std::string_view lane_prefill_variant(std::uint32_t) const { return {}; }
     [[nodiscard]] virtual std::uint64_t lane_restore_alignment() const { return 1U; }
     // Lane state files (the shared KV home's disk tier, CohortLaneStore::save_turn / load_turn): save_lane_state writes
     // THIS backend's share of a state capture_lane returned to `file` (serve/lane_state_file.hpp: the backend's layout
@@ -1069,6 +1071,7 @@ struct CohortRequest {
     bool retain_resident_reply = true;
     std::string cache_conversation = {}; // label for backend prefix retention of a full-history request
     std::shared_ptr<const session::EmbedTable> embeds = {};
+    std::string prefill_variant{};  // requested prompt snapshot arithmetic (empty = base profile)
     std::string cache_template = "rendered-ids-v1";
     bool prompt_scores = false;  // a final row cannot satisfy prompt logprobs
     std::function<double()> visible_age_ms{};  // negative for non-streaming consumers

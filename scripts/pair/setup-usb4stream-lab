@@ -9,13 +9,12 @@ calls usb4stream-describe to write /run/usb4stream-layout.json (version 2:
 original per-stream keys plus link/remote/topology information). If describe
 is missing or fails, the version-1 layout is written so consumers keep working.
 
-The default layout stays host-only; re-running this script resets gpu_direct=0
-on streams that expose it and leaves gpu_poll untouched unless
-USB4STREAM_GPU_POLL (0, 1, or -1) is set in the environment. For a separate,
-owner-provisioned Direct latency trial, leave a host stream on each cable and
+The default host-only layout resets gpu_direct=0 where available and leaves
+gpu_poll untouched. On GPU-direct streams, gpu_poll defaults to 1 where
+available. Set USB4STREAM_GPU_POLL (0, 1, or -1) to override it on those
+streams. For a Direct latency trial, leave a host stream on each cable and
 set gpu_direct=1 and gpu_poll=1 on the other endpoint before opening it on
-either rank (or run with USB4STREAM_GPU_POLL=1 to provision gpu_poll across
-configured endpoints). Check thunderbolt_stream.gpu_poll_budget=256 and record
+either rank. Check thunderbolt_stream.gpu_poll_budget=256 and record
 thunderbolt.clx on both hosts. Use thunderbolt_stream.gpu_stall_ms=0 only with
 bounded application and process deadlines because it disables the driver's
 stall check.

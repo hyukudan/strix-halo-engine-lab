@@ -443,6 +443,8 @@ public:
     virtual void install(std::span<const std::uint32_t> prompt) = 0;
     virtual void finish_prompt(std::uint32_t anchor) = 0;
     virtual void defer_prompt(std::size_t) {}
+    virtual bool last_row_only() const { return false; }
+    virtual void skip_prefix(std::uint32_t) { throw std::logic_error("prompt feed requires every row"); }
 };
 
 template <class Fwd>
@@ -604,6 +606,11 @@ public:
         size_ = static_cast<std::uint32_t>(prompt.size());
         base_ = f_.position();
         fed_ = 0;
+    }
+    bool last_row_only() const override { return true; }
+    void skip_prefix(std::uint32_t n) override {
+        if (fed_ != 0U || n >= size_) throw std::logic_error("hy4 dfly: invalid skipped prefix");
+        fed_ = n;
     }
     void feed(const float* rows, std::uint32_t p0, std::uint32_t n) {
         if (p0 != base_ + fed_ || fed_ + n > size_) throw std::logic_error("hy4 dfly: prompt rows out of order");
@@ -834,7 +841,8 @@ struct SpecOptions {
 };
 // Exact prompt rows are a Hy4 adapter over the same target used by both launchers.
 template <class Fwd>
-std::vector<float> prefill_verify_rows(Fwd& f, std::span<const std::uint32_t> prompt, std::uint32_t width, bool feed) {
+std::vector<float> prefill_verify_rows(Fwd& f, std::span<const std::uint32_t> prompt, std::uint32_t width, bool feed,
+                                       bool skip_dead_heads = false) {
     const auto& c = f.config();
     struct Staging {
         Fwd& f;
@@ -846,7 +854,7 @@ std::vector<float> prefill_verify_rows(Fwd& f, std::span<const std::uint32_t> pr
     for (std::uint32_t pos = 0; pos < size;) {
         const auto n = std::min(width, size - pos);
         const bool tail = pos + n == size;
-        f.forward_rows(prompt.subspan(pos, n), tail);
+        f.forward_rows(prompt.subspan(pos, n), tail, false, skip_dead_heads && !tail);
         if (feed) f.copy_f32_async(staged.rows, f.rows_hidden(), std::size_t{n} * c.hidden);
         if (tail) {
             const auto& logits = f.rows_logits();
