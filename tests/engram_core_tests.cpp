@@ -1972,6 +1972,9 @@ void test_hot_snapshot_comprehensive() {
 
 void test_step_prefetch_async_exactness_and_safety() {
     using namespace strix::engram;
+    // This test asserts strict uncached speculative-miss discard semantics (pre-K1 behavior).
+    ScopedEnv spec_rejected_guard("STRIX_ENGRAM_CACHE_SPEC_REJECTED");
+    set_test_env("STRIX_ENGRAM_CACHE_SPEC_REJECTED", "0");
     constexpr std::uint32_t kOrds = 4U;
     constexpr std::uint32_t kHeads = 16U;
     constexpr std::uint32_t kRowsPerShard = 128U;
@@ -2418,6 +2421,9 @@ void test_step_prefetch_async_exactness_and_safety() {
 
 void test_step_prefetch_tp2_parity_shard() {
     using namespace strix::engram;
+    // This test asserts strict uncached speculative-miss discard semantics (pre-K1 behavior).
+    ScopedEnv spec_rejected_guard("STRIX_ENGRAM_CACHE_SPEC_REJECTED");
+    set_test_env("STRIX_ENGRAM_CACHE_SPEC_REJECTED", "0");
     constexpr std::uint32_t kOrds = 4U;
     constexpr std::uint32_t kRowsPerTable = 64U;
     constexpr std::uint32_t kHeads = 4U;
