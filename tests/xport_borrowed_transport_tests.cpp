@@ -226,7 +226,8 @@ void pipeline() {
         backend.events.clear();
         BulkPipeline run(borrowed, borrowed.pipelined_exchange(), {tx.data(), 130});
         auto wire = [&](auto out, auto in) { run.exchange(out, in); };
-        auto crcs = []() -> std::uint32_t* { return nullptr; };
+        std::array<std::uint32_t, 3> no_crcs{};
+        auto crcs = [&]() -> std::uint32_t* { return no_crcs.data(); };
         (void)frame.exchange(wire, form, Header{1, 2, {}}, 3, tx, rx, 130, 64, false,
                              [](auto a, auto b) { return a.sequence == b.sequence; }, [] {},
                              [&](std::size_t k) { if (k == 3) require(backend.events.back() == 'S'); }, crcs, crcs);
