@@ -3661,7 +3661,7 @@ void test_speculative_cache_rejected_opt_in() {
 
     ScopedEnv guard("STRIX_ENGRAM_CACHE_SPEC_REJECTED");
     set_test_env("STRIX_ENGRAM_CACHE_SPEC_REJECTED", nullptr);
-    expect(!cache_spec_rejected_enabled(), "STRIX_ENGRAM_CACHE_SPEC_REJECTED defaults to OFF");
+    expect(cache_spec_rejected_enabled(), "STRIX_ENGRAM_CACHE_SPEC_REJECTED defaults to ON");
     set_test_env("STRIX_ENGRAM_CACHE_SPEC_REJECTED", "bogus");
     expect(throws([&] { (void)cache_spec_rejected_enabled(); }),
            "STRIX_ENGRAM_CACHE_SPEC_REJECTED rejects invalid boolean values");
